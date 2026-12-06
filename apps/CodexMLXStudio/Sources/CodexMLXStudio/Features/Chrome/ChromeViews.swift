@@ -254,19 +254,23 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @State private var apiKeyDraft = ""
     @State private var keySaved = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field { case host, port, apiKey, repo, project }
 
     var body: some View {
         @Bindable var s = app.settings
         ScrollView {
-            VStack(alignment: .leading, spacing: Space.l) {
+            VStack(alignment: .leading, spacing: Space.m) {
                 // Server Connection
-                VStack(alignment: .leading, spacing: Space.m) {
+                VStack(alignment: .leading, spacing: 10) {
                     Text("Server Connection & Startup Profile").sectionLabelStyle()
 
                     HStack(spacing: Space.m) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Host").font(.caption).foregroundStyle(Palette.text2)
                             TextField("127.0.0.1", text: $s.host)
+                                .focused($focusedField, equals: .host)
                                 .font(Typo.monoSmall)
                                 .textFieldStyle(.plain)
                                 .padding(.horizontal, Space.s).padding(.vertical, 6)
@@ -275,6 +279,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Port").font(.caption).foregroundStyle(Palette.text2)
                             TextField("8000", value: $s.port, format: .number.grouping(.never))
+                                .focused($focusedField, equals: .port)
                                 .font(Typo.monoSmall.monospacedDigit())
                                 .textFieldStyle(.plain)
                                 .padding(.horizontal, Space.s).padding(.vertical, 6)
@@ -282,6 +287,8 @@ struct SettingsView: View {
                                 .insetCodeWell(fallbackRadius: Radius.control)
                         }
                     }
+
+                    Hairline()
 
                     HStack {
                         Text("Startup Profile").font(.callout.weight(.medium))
@@ -293,34 +300,35 @@ struct SettingsView: View {
                         .frame(maxWidth: 260, alignment: .trailing)
                     }
 
-                    HStack(spacing: Space.s) {
-                        SecureField("API Key (Keychain, optional)", text: $apiKeyDraft)
-                            .font(Typo.monoSmall)
-                            .textFieldStyle(.plain)
-                            .padding(.horizontal, Space.s).padding(.vertical, 6)
-                            .insetCodeWell(fallbackRadius: Radius.control)
-                        Button(keySaved ? "Saved" : "Save Key") {
-                            app.settings.apiKey = apiKeyDraft.isEmpty ? nil : apiKeyDraft
-                            app.applyConnectionSettings()
-                            keySaved = true
+                    Hairline()
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("API Key (optional)").font(.caption).foregroundStyle(Palette.text2)
+                        HStack(spacing: Space.s) {
+                            SecureField("Stored in macOS Keychain", text: $apiKeyDraft)
+                                .focused($focusedField, equals: .apiKey)
+                                .font(Typo.monoSmall)
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, Space.s).padding(.vertical, 6)
+                                .insetCodeWell(fallbackRadius: Radius.control)
+                            Button(keySaved ? "Saved" : "Save Key") {
+                                app.settings.apiKey = apiKeyDraft.isEmpty ? nil : apiKeyDraft
+                                app.applyConnectionSettings()
+                                keySaved = true
+                            }
+                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                            Button("Reconnect") { app.applyConnectionSettings() }
+                                .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
                         }
-                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                        Button("Reconnect") { app.applyConnectionSettings() }
-                            .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
                     }
                 }
-                .padding(Space.l)
+                .padding(14)
                 .elevatedCard(radius: Radius.card)
 
                 // Shared Model Library
-                VStack(alignment: .leading, spacing: Space.m) {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        EmblemBadge(symbol: "externaldrive.fill", tint: Palette.accent, size: 28)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Shared Model Library").sectionLabelStyle()
-                            Text("Used by Alloy.app, oMLX, CLI downloads, and Alloy MCP")
-                                .font(.caption).foregroundStyle(Palette.text2)
-                        }
+                        Text("Shared Model Library").sectionLabelStyle()
                         Spacer()
                         Button("Open in Finder") { app.revealInFinder(app.modelsLibraryDir) }
                             .buttonStyle(AlloySecondaryButtonStyle(compact: true))
@@ -340,20 +348,18 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, Space.m).padding(.vertical, Space.s)
                     .insetCodeWell(fallbackRadius: Radius.control)
-
-                    Text("Delete any model cleanly via the sidebar right-click menu, the model ••• menu, or the Discover sheet (reversibly moved to macOS Trash).")
-                        .font(.caption).foregroundStyle(Palette.text3)
                 }
-                .padding(Space.l)
+                .padding(14)
                 .elevatedCard(radius: Radius.card)
 
                 // Workspace & Terminal
-                VStack(alignment: .leading, spacing: Space.m) {
+                VStack(alignment: .leading, spacing: 10) {
                     Text("Workspace & Terminal").sectionLabelStyle()
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Repo Path").font(.caption).foregroundStyle(Palette.text2)
                         TextField("Repository path", text: $s.repoPath)
+                            .focused($focusedField, equals: .repo)
                             .font(Typo.monoSmall)
                             .textFieldStyle(.plain)
                             .padding(.horizontal, Space.s).padding(.vertical, 6)
@@ -363,11 +369,14 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Default Project Directory").font(.caption).foregroundStyle(Palette.text2)
                         TextField("Default project directory", text: $s.projectDirectory)
+                            .focused($focusedField, equals: .project)
                             .font(Typo.monoSmall)
                             .textFieldStyle(.plain)
                             .padding(.horizontal, Space.s).padding(.vertical, 6)
                             .insetCodeWell(fallbackRadius: Radius.control)
                     }
+
+                    Hairline()
 
                     HStack {
                         Text("Terminal App").font(.callout.weight(.medium))
@@ -379,27 +388,33 @@ struct SettingsView: View {
                         .frame(maxWidth: 200, alignment: .trailing)
                     }
                 }
-                .padding(Space.l)
+                .padding(14)
                 .elevatedCard(radius: Radius.card)
 
                 // Behavior
-                VStack(alignment: .leading, spacing: Space.s) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Behavior").sectionLabelStyle()
                     settingsToggle("Auto-save Speed Check results", isOn: $s.autoSaveSpeedChecks)
+                    Hairline()
                     settingsToggle("Confirm before restarting with active requests", isOn: $s.confirmBeforeRestart)
+                    Hairline()
                     settingsToggle("Open Diagnostics if server exits unexpectedly", isOn: $s.showLogOnFailure)
                     if s.canLaunchAtLogin {
+                        Hairline()
                         settingsToggle("Launch Alloy at login", isOn: $s.launchAtLogin)
                     }
                 }
-                .padding(Space.l)
+                .padding(14)
                 .elevatedCard(radius: Radius.card)
             }
             .padding(Space.l)
         }
         .background(Palette.surface)
-        .frame(minWidth: 560, idealWidth: 620, minHeight: 560, idealHeight: 680)
-        .onAppear { apiKeyDraft = app.settings.apiKey ?? "" }
+        .frame(minWidth: 560, idealWidth: 620, minHeight: 620, idealHeight: 660)
+        .onAppear {
+            apiKeyDraft = app.settings.apiKey ?? ""
+            DispatchQueue.main.async { focusedField = nil }
+        }
     }
 
     private func settingsToggle(_ title: String, isOn: Binding<Bool>) -> some View {

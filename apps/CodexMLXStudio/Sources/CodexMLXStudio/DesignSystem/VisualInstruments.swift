@@ -11,6 +11,7 @@ struct AlloyPrimaryButtonStyle: ButtonStyle {
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let cornerRadius: CGFloat = compact ? 6 : Radius.control
         configuration.label
             .font(compact ? .caption.weight(.semibold) : .callout.weight(.semibold))
             .foregroundStyle(isEnabled ? Palette.onAccent : Palette.text2)
@@ -20,10 +21,10 @@ struct AlloyPrimaryButtonStyle: ButtonStyle {
                 isEnabled
                     ? Palette.accent.opacity(configuration.isPressed ? 0.84 : (hovered ? 0.92 : 1.0))
                     : Palette.fill,
-                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(Color.white.opacity(isEnabled ? 0.16 : 0.0), lineWidth: 0.5)
             )
             .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
@@ -40,6 +41,7 @@ struct AlloySecondaryButtonStyle: ButtonStyle {
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let cornerRadius: CGFloat = compact ? 6 : Radius.control
         configuration.label
             .font(compact ? .caption.weight(.medium) : .callout.weight(.medium))
             .foregroundStyle(isEnabled ? (tint ?? Palette.text) : Palette.text3)
@@ -47,10 +49,10 @@ struct AlloySecondaryButtonStyle: ButtonStyle {
             .padding(.vertical, compact ? 5 : 6.5)
             .background(
                 hovered && isEnabled ? Palette.cardElevated : Palette.fill,
-                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder((tint ?? Palette.hairline).opacity(tint != nil ? 0.38 : 0.85), lineWidth: 0.75)
             )
             .scaleEffect(configuration.isPressed ? 0.985 : 1.0)

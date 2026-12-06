@@ -245,4 +245,31 @@ struct StudioTests {
         #expect(abs((Double(-unloadedOver.signedRemainingBytes) / Double(gib)) - 15.3) < 0.05)
         #expect(unloadedOver.primaryFraction + unloadedOver.otherFraction >= 0.999)
     }
+
+    @Test("TelemetryStore hides models moved to Trash immediately and restores them if put back")
+    func trashedModelFiltering() {
+        let kept = ModelEntry(json: .object(["id": .string("kept-model"), "model_path": .string("/models/kept-model")]))
+        let trashed = ModelEntry(json: .object(["id": .string("trashed-model"), "model_path": .string("/models/trashed-model")]))
+        var trashedMap: [String: String] = ["trashed-model": "/models/trashed-model"]
+        var onDisk: Set<String> = ["/models/kept-model"]
+
+        let afterTrash = TelemetryStore.filterVisibleModels(
+            [kept, trashed],
+            checkLocalDisk: true,
+            trashedPaths: &trashedMap,
+            fileExists: { onDisk.contains($0) }
+        )
+        #expect(afterTrash.map(\.id) == ["kept-model"])
+
+        // If user clicks "Put Back" in macOS Trash, model reappears automatically
+        onDisk.insert("/models/trashed-model")
+        let afterPutBack = TelemetryStore.filterVisibleModels(
+            [kept, trashed],
+            checkLocalDisk: true,
+            trashedPaths: &trashedMap,
+            fileExists: { onDisk.contains($0) }
+        )
+        #expect(afterPutBack.map(\.id) == ["kept-model", "trashed-model"])
+        #expect(trashedMap.isEmpty)
+    }
 }

@@ -90,6 +90,7 @@ struct HFModelBrowserSheet: View {
     @State private var searchGeneration = 0
     @State private var debounceTask: Task<Void, Never>?
     @State private var hoveredRepo: String?
+    @State private var hoveredTrashRepo: String?
     @State private var error: String?
     @State private var pollTask: Task<Void, Never>?
 
@@ -262,7 +263,7 @@ struct HFModelBrowserSheet: View {
             HStack(spacing: Space.s) {
                 Image(systemName: "folder.fill")
                     .font(.caption)
-                    .foregroundStyle(Palette.accent)
+                    .foregroundStyle(Palette.text2)
                 Text("Shared library:")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Palette.text2)
@@ -270,7 +271,7 @@ struct HFModelBrowserSheet: View {
                     .font(Typo.monoCaption)
                     .foregroundStyle(Palette.text)
                 if let free = app.modelsVolumeFreeBytes {
-                    Text("· \(Fmt.bytes(free)) free on disk")
+                    Text("· \(Fmt.bytes(free)) free")
                         .font(Typo.monoCaption.monospacedDigit())
                         .foregroundStyle(Palette.text2)
                 }
@@ -384,9 +385,13 @@ struct HFModelBrowserSheet: View {
                         app.selectModel(entry.id, navigateToModels: true)
                         dismiss()
                     } label: {
-                        Label("Show in Models", systemImage: "checkmark.circle.fill")
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Palette.live)
+                            Text("Show in Models")
+                        }
                     }
-                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.live))
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                     .accessibilityIdentifier(AccessibilityID.hfRowAction(item.repoID))
 
                     Button {
@@ -394,8 +399,10 @@ struct HFModelBrowserSheet: View {
                     } label: {
                         Image(systemName: "trash")
                             .font(.caption)
+                            .foregroundStyle(hoveredTrashRepo == item.repoID ? Palette.Status.bad : Palette.text2)
                     }
-                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.Status.bad))
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .onHover { hovering in hoveredTrashRepo = hovering ? item.repoID : (hoveredTrashRepo == item.repoID ? nil : hoveredTrashRepo) }
                     .help("Move \(entry.alias) to Trash")
                 } else if match.onDisk {
                     Badge(text: "On disk", tint: Palette.live)

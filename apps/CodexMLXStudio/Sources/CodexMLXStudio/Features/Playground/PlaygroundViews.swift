@@ -338,57 +338,15 @@ struct PlaygroundView: View {
                         Circle()
                             .fill(model.loaded ? Palette.live : Color.clear)
                             .overlay(Circle().stroke(model.loaded ? Palette.live : Palette.text3, lineWidth: 1.25))
-                            .frame(width: 7.5, height: 7.5)
+                            .frame(width: 7, height: 7)
                         Text(model.alias).font(.callout.weight(.semibold))
-                        Text(ModelMetadataBadge.quant(for: model.id))
-                            .font(Typo.monoCaption)
-                            .foregroundStyle(Palette.text2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Palette.fill, in: Capsule())
-                        if let ctx = model.contextWindow {
-                            Text(Fmt.context(ctx))
-                                .font(Typo.monoCaption)
-                                .foregroundStyle(Palette.text2)
+                        if let spec = model.speculativeBadge {
+                            Text(spec).font(Typo.monoCaption).foregroundStyle(Palette.text3)
                         }
                     }
                     .accessibilityIdentifier(AccessibilityID.chatModelPill)
                 }
                 Spacer(minLength: Space.m)
-
-                Menu {
-                    ForEach(TestPresets.all) { preset in
-                        Button(preset.title) { pm.runPreset(preset, app: app) }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles").font(.caption).foregroundStyle(Palette.accent)
-                        Text("Run Sample").font(.caption.weight(.medium)).foregroundStyle(Palette.text)
-                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Palette.text2)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(Palette.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.75))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityIdentifier(AccessibilityID.chatRunSampleMenu)
-                .disabled(!app.phase.isRunning || pm.isStreaming || pm.isLoadingModel)
-
-                Button {
-                    if !pm.entries.isEmpty {
-                        app.templates.importFromPlayground(pm.entries)
-                    }
-                    app.showTemplateInspector = true
-                } label: {
-                    Label("Inspect Prompt…", systemImage: "doc.text.magnifyingglass")
-                }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                .fixedSize()
-                .accessibilityIdentifier(AccessibilityID.chatInspectPromptButton)
-                .disabled(model == nil)
 
                 if !pm.entries.isEmpty {
                     Button {
@@ -400,9 +358,38 @@ struct PlaygroundView: View {
                     .fixedSize()
                     .accessibilityIdentifier(AccessibilityID.chatNewChatButton)
                 }
+
+                Menu {
+                    Menu("Run Sample") {
+                        ForEach(TestPresets.all) { preset in
+                            Button(preset.title) { pm.runPreset(preset, app: app) }
+                        }
+                    }
+                    .disabled(!app.phase.isRunning || pm.isStreaming || pm.isLoadingModel)
+                    Divider()
+                    Button("Inspect Prompt Template…") {
+                        if !pm.entries.isEmpty {
+                            app.templates.importFromPlayground(pm.entries)
+                        }
+                        app.showTemplateInspector = true
+                    }
+                    .disabled(model == nil)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Palette.text2)
+                        .frame(width: 28, height: 26)
+                        .background(Palette.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline.opacity(0.85), lineWidth: 0.75))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityIdentifier(AccessibilityID.chatRunSampleMenu)
+                .help("Sample checks and prompt inspector")
             }
             .padding(.horizontal, Space.xl)
-            .padding(.vertical, Space.m)
+            .padding(.vertical, Space.s + 2)
             Hairline()
 
             if !app.phase.isRunning {
@@ -415,8 +402,10 @@ struct PlaygroundView: View {
                         ScrollViewReader { proxy in
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: Space.xl) {
+                                    let lastAssistantID = pm.entries.last(where: { $0.role == "assistant" })?.id
                                     ForEach(pm.entries) { entry in
-                                        ChatMessageRow(entry: entry).id(entry.id)
+                                        ChatMessageRow(entry: entry, canRetry: entry.id == lastAssistantID && !pm.isStreaming)
+                                            .id(entry.id)
                                     }
                                     Color.clear.frame(height: 1).id("__bottom__")
                                 }
@@ -470,84 +459,65 @@ struct PlaygroundView: View {
     }
 }
 
-// MARK: - T3-Inspired Inviting 2×2 Chat Starter Deck
+// MARK: - Minimal T3 / Claude-style Empty Chat State
 
 private struct ChatStarterDeck: View {
-    @Environment(AppModel.self) private var app
-    @Environment(\.colorScheme) private var scheme
     let model: ModelEntry?
     let pm: PlaygroundModel
     @State private var hoveredIdx: Int?
 
-    private struct StarterItem: Identifiable {
+    private struct StarterChip: Identifiable {
         let id: Int
-        let title: String
-        let subtitle: String
-        let symbol: String
-        let tint: Color
-        let action: @MainActor (AppModel, PlaygroundModel) -> Void
+        let label: String
+        let prompt: String
     }
 
-    var body: some View {
-        let starters = makeStarters()
-        let cols = [GridItem(.flexible(), spacing: Space.m), GridItem(.flexible(), spacing: Space.m)]
+    private let starters: [StarterChip] = [
+        StarterChip(
+            id: 0,
+            label: "Python LRU cache",
+            prompt: "Write a concise Python LRU cache class with O(1) get and put using OrderedDict, plus a short pytest test."
+        ),
+        StarterChip(
+            id: 1,
+            label: "Review a Swift concurrency bug",
+            prompt: "Explain the most common Swift 6 MainActor isolation pitfalls when mixing SwiftUI @Observable models with async actors, with concise fixes."
+        ),
+        StarterChip(
+            id: 2,
+            label: "Design a SQLite migration",
+            prompt: "Write an idempotent SQLite schema migration helper in Python that tracks schema_version inside a transaction."
+        ),
+    ]
 
-        VStack(spacing: Space.xl) {
+    var body: some View {
+        VStack(spacing: Space.l) {
             Spacer(minLength: Space.m)
 
-            // Clean Model Crest (zero ambient radial halo)
-            VStack(spacing: Space.s) {
-                EmblemBadge(
-                    monogram: model.map { ModelMetadataBadge.quant(for: $0.id) } ?? "MLX",
-                    size: 46
-                )
-                Text(model?.alias ?? "Chat with your model")
+            VStack(spacing: 6) {
+                Text(model?.alias ?? "Start a conversation")
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(Palette.text)
-                HStack(spacing: Space.s) {
-                    if let spec = model?.speculativeBadge {
-                        Text(spec).font(Typo.monoCaption).foregroundStyle(Palette.text2)
-                        Text("·").foregroundStyle(Palette.text3)
-                    }
-                    if let ctx = model?.contextWindow {
-                        Text("\(Fmt.context(ctx)) context").font(Typo.monoCaption).foregroundStyle(Palette.text2)
-                        Text("·").foregroundStyle(Palette.text3)
-                    }
-                    Text("Thinking: \(pm.thinking.label)").font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                if let ctx = model?.contextWindow {
+                    Text("\(Fmt.context(ctx)) context · local on Apple Silicon")
+                        .font(Typo.monoCaption)
+                        .foregroundStyle(Palette.text3)
                 }
             }
 
-            // 2×2 Tactile Prompt Cards
-            LazyVGrid(columns: cols, spacing: Space.m) {
+            HStack(spacing: Space.s) {
                 ForEach(starters) { item in
                     let hovered = hoveredIdx == item.id
                     Button {
-                        item.action(app, pm)
+                        pm.draftText = item.prompt
                     } label: {
-                        HStack(alignment: .center, spacing: Space.m) {
-                            EmblemBadge(symbol: item.symbol, tint: item.tint, size: 32)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title)
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(Palette.text)
-                                    .lineLimit(1)
-                                Text(item.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(Palette.text2)
-                                    .lineLimit(2)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(Space.m)
-                        .frame(minHeight: 68, alignment: .leading)
-                        .background(
-                            hovered ? Palette.cardElevated : Palette.cardFill,
-                            in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                                .strokeBorder(hovered ? item.tint.opacity(0.45) : Palette.hairline, lineWidth: 0.75)
-                        )
+                        Text(item.label)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(hovered ? Palette.text : Palette.text2)
+                            .padding(.horizontal, Space.m)
+                            .padding(.vertical, 7)
+                            .background(hovered ? Palette.cardElevated : Palette.cardFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier(AccessibilityID.chatStarterCard(item.id))
@@ -555,65 +525,18 @@ private struct ChatStarterDeck: View {
                     .disabled(pm.isStreaming || pm.isLoadingModel)
                 }
             }
-            .frame(maxWidth: 660)
 
             Spacer(minLength: Space.m)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, Space.xl)
     }
-
-    private func makeStarters() -> [StarterItem] {
-        let presets = TestPresets.all
-        return [
-            StarterItem(
-                id: 0,
-                title: "Write a Python LRU cache",
-                subtitle: "Implement O(1) get/put with clean type hints & tests",
-                symbol: "chevron.left.forwardslash.chevron.right",
-                tint: Palette.accent
-            ) { _, pm in
-                pm.draftText = "Write a concise Python LRU cache class with O(1) get and put using OrderedDict, plus a short pytest test."
-            },
-            StarterItem(
-                id: 1,
-                title: "Check tool-call JSON",
-                subtitle: "Verify strict function-calling schema & argument parsing",
-                symbol: "curlybraces",
-                tint: Palette.offload
-            ) { app, pm in
-                if let p = presets.first(where: { $0.id == "tool-sanity" }) ?? presets.first {
-                    pm.runPreset(p, app: app)
-                }
-            },
-            StarterItem(
-                id: 2,
-                title: "Compare cold & warm cache",
-                subtitle: "Multi-turn prompt verifying oMLX KV prefix cache hit",
-                symbol: "bolt.fill",
-                tint: Palette.live
-            ) { app, pm in
-                if let p = presets.first(where: { $0.id == "cache-hit" }) ?? presets.last {
-                    pm.runPreset(p, app: app)
-                }
-            },
-            StarterItem(
-                id: 3,
-                title: "Try Codex Responses API",
-                subtitle: "Test /v1/responses reasoning + coding round-trip",
-                symbol: "brain.head.profile",
-                tint: Palette.thinking
-            ) { app, pm in
-                if let p = presets.first(where: { $0.endpoint == .responses }) ?? presets.dropFirst().first {
-                    pm.runPreset(p, app: app)
-                }
-            },
-        ]
-    }
 }
 
 private struct ChatMessageRow: View {
+    @Environment(AppModel.self) private var app
     let entry: ChatEntry
+    var canRetry: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedThinking = false
     @State private var expandedLongPrompt = false
@@ -647,23 +570,8 @@ private struct ChatMessageRow: View {
                 .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.75))
             }
         } else {
-            // Editorial open assistant prose directly on the canvas
+            // Editorial open assistant prose directly on the canvas (zero repeated model badge/hairline per turn)
             VStack(alignment: .leading, spacing: Space.s) {
-                HStack(spacing: Space.s) {
-                    EmblemBadge(
-                        monogram: entry.modelID.map { ModelMetadataBadge.quant(for: $0) } ?? "AI",
-                        tint: Palette.compute,
-                        size: 20
-                    )
-                    Text(entry.modelID.map { ModelAliases.alias(for: $0) } ?? "Assistant")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Palette.text)
-                    if let mid = entry.modelID, ModelAliases.alias(for: mid) != mid {
-                        Text(mid).font(Typo.monoCaption).foregroundStyle(Palette.text3)
-                    }
-                    Hairline()
-                }
-
                 if entry.isStreaming && entry.content.isEmpty && entry.reasoning.isEmpty {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
@@ -749,6 +657,17 @@ private struct ChatMessageRow: View {
                             Badge(text: "\(pct)% KV cached (\(Fmt.grouped(entry.cachedTokens)))", tint: Palette.live)
                         }
                         Spacer()
+                        if canRetry {
+                            Button {
+                                app.playground.rerunLast(app: app)
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption)
+                                    .foregroundStyle(Palette.text2)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Regenerate reply")
+                        }
                         CopyButton(value: entry.content)
                     }
                 }
@@ -903,6 +822,16 @@ private struct FloatingComposer: View {
                 .font(.body)
                 .lineLimit(1...6)
                 .focused($fieldFocused)
+                .onKeyPress(.return) {
+                    if NSEvent.modifierFlags.contains(.shift) {
+                        return .ignored
+                    }
+                    if canSend && !pm.isStreaming {
+                        pm.send(app: app)
+                        return .handled
+                    }
+                    return .ignored
+                }
                 .accessibilityIdentifier(AccessibilityID.chatComposerInput)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -911,13 +840,12 @@ private struct FloatingComposer: View {
                         showOptions.toggle()
                     } label: {
                         HStack(spacing: 5) {
-                            Circle().fill(Palette.thinking).frame(width: 6, height: 6)
-                            Text("Thinking · \(pm.thinking.label)")
+                            Text(composerOptionsSummary(pm))
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(Palette.text)
+                                .foregroundStyle(Palette.text2)
                             Image(systemName: "slider.horizontal.3")
                                 .font(.caption2)
-                                .foregroundStyle(Palette.text2)
+                                .foregroundStyle(Palette.text3)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
@@ -938,24 +866,10 @@ private struct FloatingComposer: View {
                                 .font(Typo.monoCaption)
                                 .foregroundStyle(Palette.text2)
                         }
-                    } else if pm.isStreaming {
-                        HStack(spacing: 5) {
-                            Circle().fill(Palette.live).frame(width: 6, height: 6)
-                            if let ttft = pm.liveTTFT {
-                                Text("First output \(Fmt.duration(ttft)) · generating")
-                                    .font(Typo.monoCaption.monospacedDigit())
-                                    .foregroundStyle(Palette.compute)
-                                    .contentTransition(.numericText())
-                            } else {
-                                Text("Prefilling…")
-                                    .font(Typo.monoCaption)
-                                    .foregroundStyle(Palette.text2)
-                            }
-                        }
-                    } else {
-                        Text("⌘↩")
-                            .font(Typo.kbdCap)
-                            .foregroundStyle(Palette.text.opacity(canSend ? 0.72 : 0.45))
+                    } else if !pm.isStreaming {
+                        Text("↩ send · ⇧↩ newline")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.text3)
                     }
 
                     if pm.isStreaming || pm.isLoadingModel {
@@ -1013,6 +927,14 @@ private struct FloatingComposer: View {
         }
         .frame(maxWidth: 740)
         .onAppear { fieldFocused = true }
+    }
+
+    private func composerOptionsSummary(_ pm: PlaygroundModel) -> String {
+        var parts = ["Thinking · \(pm.thinking.label)"]
+        if pm.endpoint == .responses { parts.append("Responses") }
+        if pm.useSampleTools { parts.append("Tools") }
+        if pm.overrides.temperature != nil || pm.overrides.maxTokens != nil { parts.append("Custom") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -1118,6 +1040,8 @@ struct SpeedCheckView: View {
         @Bindable var sc = app.speedCheck
         let selected = app.effectiveSelectedModelID ?? ""
         let baseline = app.experiments.baseline(for: selected)
+        let latest = app.experiments.latest(for: selected)
+        let isLoaded = app.selectedModel?.loaded == true
 
         ScrollView {
             VStack(alignment: .leading, spacing: Space.l) {
@@ -1140,13 +1064,13 @@ struct SpeedCheckView: View {
                     } else {
                         Button("Run Speed Check") { app.runSpeedCheck(model: selected) }
                             .buttonStyle(AlloyPrimaryButtonStyle())
+                            .disabled(!isLoaded)
                     }
                 }
 
-                Hairline()
-
-                VStack(alignment: .leading, spacing: Space.s) {
-                    ForEach(sc.steps) { step in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(sc.steps.enumerated()), id: \.element.id) { idx, step in
+                        if idx > 0 { Hairline() }
                         HStack(spacing: Space.s) {
                             stepIcon(step.state)
                             Text(step.title).font(.callout)
@@ -1155,22 +1079,42 @@ struct SpeedCheckView: View {
                                 Text(detail).font(Typo.monoSmall).foregroundStyle(Palette.text2)
                             }
                         }
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, Space.m)
+                        .padding(.vertical, 9)
                     }
                 }
+                .elevatedCard(radius: Radius.card)
 
                 if let res = sc.result {
-                    Hairline()
-                    HStack(spacing: Space.xl) {
-                        MetricCell(label: "Decode", value: Fmt.tps(res.metrics.decodeTPSMedian), unit: "tok/s",
-                                   delta: Fmt.delta(res.metrics.decodeTPSMedian, vs: baseline?.metrics.decodeTPSMedian))
-                        MetricCell(label: "Prefill 8K", value: Fmt.tps(res.metrics.prefillTPS8K), unit: "tok/s",
-                                   delta: Fmt.delta(res.metrics.prefillTPS8K, vs: baseline?.metrics.prefillTPS8K))
-                        MetricCell(label: "TTFT Warm", value: Fmt.duration(res.metrics.ttftWarmS),
-                                   delta: Fmt.delta(res.metrics.ttftWarmS, vs: baseline?.metrics.ttftWarmS), deltaPositiveIsGood: false)
-                        MetricCell(label: "Peak RAM", value: res.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB",
-                                   delta: Fmt.delta(res.metrics.ramGiBPeak, vs: baseline?.metrics.ramGiBPeak), deltaPositiveIsGood: false)
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        Text("Latest Run").sectionLabelStyle()
+                        HStack(spacing: Space.xl) {
+                            MetricCell(label: "Decode", value: Fmt.tps(res.metrics.decodeTPSMedian), unit: "tok/s",
+                                       delta: Fmt.delta(res.metrics.decodeTPSMedian, vs: baseline?.metrics.decodeTPSMedian))
+                            MetricCell(label: "Prefill 8K", value: Fmt.tps(res.metrics.prefillTPS8K), unit: "tok/s",
+                                       delta: Fmt.delta(res.metrics.prefillTPS8K, vs: baseline?.metrics.prefillTPS8K))
+                            MetricCell(label: "TTFT Warm", value: Fmt.duration(res.metrics.ttftWarmS),
+                                       delta: Fmt.delta(res.metrics.ttftWarmS, vs: baseline?.metrics.ttftWarmS), deltaPositiveIsGood: false)
+                            MetricCell(label: "Peak RAM", value: res.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB",
+                                       delta: Fmt.delta(res.metrics.ramGiBPeak, vs: baseline?.metrics.ramGiBPeak), deltaPositiveIsGood: false)
+                        }
                     }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .elevatedCard(radius: Radius.card)
+                } else if let latest {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        Text("Last Recorded · \(Fmt.dayTime(latest.ts))").sectionLabelStyle()
+                        HStack(spacing: Space.xl) {
+                            MetricCell(label: "Decode", value: Fmt.tps(latest.metrics.decodeTPSMedian), unit: "tok/s")
+                            MetricCell(label: "Prefill 8K", value: Fmt.tps(latest.metrics.prefillTPS8K), unit: "tok/s")
+                            MetricCell(label: "TTFT Warm", value: Fmt.duration(latest.metrics.ttftWarmS))
+                            MetricCell(label: "Peak RAM", value: latest.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB")
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .elevatedCard(radius: Radius.card)
                 }
             }
             .padding(Space.xl)
@@ -1212,10 +1156,11 @@ struct BenchmarkView: View {
                     Spacer()
                     Stepper("Gen: \(bm.generationLength)", value: $bm.generationLength, in: 32...1024, step: 32)
                     if bm.isRunning {
-                        Button("Cancel") { bm.cancel(app: app) }.chromeButton()
+                        Button("Cancel") { bm.cancel(app: app) }
+                            .buttonStyle(AlloySecondaryButtonStyle(tint: Palette.Status.bad))
                     } else {
                         Button("Start Benchmark…") { bm.requestStart(app: app) }
-                            .primaryChromeButton()
+                            .buttonStyle(AlloyPrimaryButtonStyle())
                             .disabled(bm.promptLengths.isEmpty || app.selectedModel == nil)
                     }
                 }
