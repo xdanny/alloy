@@ -156,8 +156,8 @@ actor ServerSupervisor {
         return p.processIdentifier
     }
 
-    /// SIGTERM, wait up to 10 s, then SIGKILL. Always revokes any pending restart.
-    func stop() async {
+    /// SIGTERM, wait up to `timeout` seconds, then SIGKILL. Always revokes any pending restart.
+    func stop(timeout: TimeInterval = 10) async {
         restarting = false
         guard let process, process.isRunning else {
             stopping = false
@@ -166,8 +166,8 @@ actor ServerSupervisor {
         stopping = true
         let pid = process.processIdentifier
         kill(pid, SIGTERM)
-        if await !Self.waitForExit(pid: pid, timeout: 10) {
-            onOutput("[studio] pid \(pid) ignored SIGTERM for 10 s — sending SIGKILL\n", true)
+        if await !Self.waitForExit(pid: pid, timeout: timeout) {
+            onOutput("[alloy] pid \(pid) ignored SIGTERM for \(Int(timeout.rounded())) s — sending SIGKILL\n", true)
             kill(pid, SIGKILL)
         }
     }

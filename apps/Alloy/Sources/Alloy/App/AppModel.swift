@@ -91,6 +91,7 @@ final class AppModel {
     private var startWatchdog: Task<Void, Never>?
     private var autoSyncTask: Task<Void, Never>?
     private var started = false
+    private var shutdownStarted = false
 
     init() {
         let settings = StudioSettings()
@@ -419,6 +420,7 @@ final class AppModel {
     private func handleSupervisorExit(_ exit: SupervisorExit) {
         switch exit {
         case .stopped:
+            if shutdownStarted { telemetry.childPID = nil }
             log.appendSystem("oMLX stopped")
         case .restarting:
             guard supervisedStartAttemptID == startAttemptID else { return }
@@ -439,10 +441,45 @@ final class AppModel {
         }
     }
 
-    /// Called from `applicationWillTerminate`.
-    func shutdown() {
+    var needsAsyncShutdown: Bool { playground.hasActiveCLIRun || telemetry.childPID != nil || startTask != nil }
+
+    private func beginShutdown() -> Bool {
+        guard !shutdownStarted else { return false }
+        shutdownStarted = true
         startTask?.cancel()
         startWatchdog?.cancel()
+        return true
+    }
+
+    func shutdownAsync(timeout: Duration) async {
+        guard beginShutdown() else { return }
+        let (completion, signal) = AsyncStream<Bool>.makeStream()
+        Task {
+            async let harness: Void = playground.stopAndWait()
+            async let templateWorker: Void = worker.shutdown()
+            await startTask?.value
+            await supervisor.stop(timeout: 2.5)
+            _ = await (harness, templateWorker)
+            signal.yield(true)
+        }
+        let timer = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            signal.yield(false)
+        }
+        for await finished in completion {
+            if !finished, let pid = telemetry.childPID {
+                // Escalate to SIGKILL if the 2.5s SIGTERM window timed out before AppKit exits.
+                kill(pid, SIGKILL)
+            }
+            break
+        }
+        timer.cancel()
+        signal.finish()
+    }
+
+    /// Called from `applicationWillTerminate`.
+    func shutdown() {
+        guard beginShutdown() else { return }
         playground.stop()
         let pid = telemetry.childPID
         if let pid { ServerSupervisor.terminateSync(pid: pid) }
@@ -453,6 +490,43 @@ final class AppModel {
     }
 
     // MARK: Model actions
+
+    func unloadAndWait(_ id: String, generation: Int) async throws {
+        try await waitForModelUnloaded(id, generation: generation, issueUnload: true)
+    }
+
+    func waitForModelUnloaded(_ id: String, generation: Int, issueUnload: Bool = false) async throws {
+        guard generation == endpointGeneration else { throw CancellationError() }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(15)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { @Sendable [self, client] in
+                if issueUnload {
+                    try await client.unload(id)
+                }
+                while await endpointGeneration == generation {
+                    let models = try await client.models()
+                    guard await endpointGeneration == generation else { throw CancellationError() }
+                    let model = models.first(where: { $0.id == id })
+                    if model == nil || (model?.loaded == false && model?.isLoading == false) { return }
+                    try await Task.sleep(for: .milliseconds(350))
+                }
+                throw CancellationError()
+            }
+            group.addTask { @Sendable [self] in
+                // Cancel an in-flight unload/models request if the deadline or connection changes.
+                while await endpointGeneration == generation {
+                    guard clock.now < deadline else {
+                        throw OMLXError.invalidResponse("\(ModelAliases.alias(for: id)) did not finish unloading within 15 seconds.")
+                    }
+                    try await clock.sleep(until: min(deadline, clock.now + .milliseconds(350)))
+                }
+                throw CancellationError()
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+    }
 
     func load(_ id: String) {
         loadModel(id)

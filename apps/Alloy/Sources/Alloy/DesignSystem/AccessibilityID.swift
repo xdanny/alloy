@@ -63,4 +63,10 @@ nonisolated enum AccessibilityID {
     static let hfFilterInstalled        = "alloy.hf.filter.installed"
     static func hfModelRow(_ repoID: String) -> String { "alloy.hf.row.\(repoID)" }
     static func hfRowAction(_ repoID: String) -> String { "alloy.hf.rowAction.\(repoID)" }
+
+    // Compare Harnesses
+    static let chatCompareHarnesses = "chat.compare.harnesses"
+    static let compareSheet = "compare.sheet"
+    static let compareRunButton = "compare.run"
+    static let comparePromptField = "compare.prompt"
 }

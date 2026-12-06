@@ -8,6 +8,8 @@
 //   5. HF Discover sheet (⌘⇧A) opens, focuses search field, lists recommended models (including installed Show in Models), and dismisses cleanly.
 //   6. Connect screen switches across all 5 harnesses (T3 Code, Pi, Codex, OpenCode, Claude Code) and preserves server default model isolation.
 //   7. No crashes or hung windows across the entire walkthrough.
+//   8. Chat executor selection, palette dismissal, and staged model-setting discard.
+//   9. Primary controls fit at the minimum window width across all three screens.
 
 import AppKit
 import ApplicationServices
@@ -59,8 +61,10 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-func walkAX(_ root: AXUIElement, maxDepth: Int = 32) -> [(el: AXUIElement, role: String, id: String, title: String, frame: CGRect?)] {
-    var result: [(AXUIElement, String, String, String, CGRect?)] = []
+typealias AXNode = (el: AXUIElement, role: String, id: String, title: String, frame: CGRect?)
+
+func walkAX(_ root: AXUIElement, maxDepth: Int = 32) -> [AXNode] {
+    var result: [AXNode] = []
     func visit(_ node: AXUIElement, depth: Int) {
         if depth > maxDepth { return }
         let role = axString(node, kAXRoleAttribute) ?? ""
@@ -76,7 +80,7 @@ func walkAX(_ root: AXUIElement, maxDepth: Int = 32) -> [(el: AXUIElement, role:
 func sendKey(_ key: String, modifiers: String = "command down") {
     let script = """
     tell application "System Events"
-        set frontmost of process "Alloy" to true
+        set frontmost of (first process whose unix id is \(running.processIdentifier)) to true
         delay 0.15
         keystroke "\(key)" using \(modifiers)
     end tell
@@ -87,7 +91,7 @@ func sendKey(_ key: String, modifiers: String = "command down") {
 func sendKeyCode(_ code: Int) {
     let script = """
     tell application "System Events"
-        set frontmost of process "Alloy" to true
+        set frontmost of (first process whose unix id is \(running.processIdentifier)) to true
         delay 0.15
         key code \(code)
     end tell
@@ -120,7 +124,8 @@ let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileU
 let repoRoot = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
 let installedApp = "/Applications/Alloy.app"
 let builtApp = repoRoot.appendingPathComponent("apps/Alloy/.build/Alloy.app").path
-let appBundle = FileManager.default.fileExists(atPath: installedApp) ? installedApp : builtApp
+let testApp = ProcessInfo.processInfo.environment["ALLOY_UI_TEST_APP"]
+let appBundle = testApp ?? (FileManager.default.fileExists(atPath: installedApp) ? installedApp : builtApp)
 guard FileManager.default.fileExists(atPath: appBundle) else {
     print("✘ Missing Alloy.app at \(appBundle)")
     exit(1)
@@ -133,15 +138,38 @@ guard AXIsProcessTrusted() else {
 
 let initialDefault = fetchServerDefault()
 
-// Launch fresh Alloy.app
-_ = runShell("killall Alloy 2>/dev/null || true")
-Thread.sleep(forTimeInterval: 0.4)
-_ = runShell("open -a '\(appBundle)'")
+// A staged build can run beside the installed app for this suite.
+if testApp == nil {
+    _ = runShell("killall Alloy 2>/dev/null || true")
+    Thread.sleep(forTimeInterval: 0.4)
+}
+let preexistingPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+let launch = Process()
+launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+launch.arguments = ["-n", "-a", appBundle]
+try launch.run()
+launch.waitUntilExit()
 Thread.sleep(forTimeInterval: 2.8)
 
-guard let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "Alloy" || $0.executableURL?.lastPathComponent == "Alloy" }) else {
-    print("✘ Alloy.app failed to launch")
-    exit(1)
+let running: NSRunningApplication = {
+    let path = URL(fileURLWithPath: appBundle).resolvingSymlinksInPath().path
+    guard let app = NSWorkspace.shared.runningApplications.first(where: {
+        $0.bundleURL?.resolvingSymlinksInPath().path == path && !preexistingPIDs.contains($0.processIdentifier)
+    }) else {
+        print("✘ Alloy.app failed to launch")
+        exit(1)
+    }
+    return app
+}()
+if testApp != nil {
+    atexit {
+        running.terminate()
+        let deadline = Date().addingTimeInterval(4)
+        while !running.isTerminated && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        if !running.isTerminated { running.forceTerminate() }
+    }
 }
 
 let appAX = AXUIElementCreateApplication(running.processIdentifier)
@@ -158,6 +186,46 @@ func mainWindow() throws -> AXUIElement {
         Thread.sleep(forTimeInterval: 0.25)
     }
     throw TestFailure(description: "No main window found for Alloy.app (AX error \(lastErr.rawValue))")
+}
+
+func waitForAX(_ description: String, until condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(3)
+    repeat {
+        if condition() { return }
+        Thread.sleep(forTimeInterval: 0.1)
+    } while Date() < deadline
+    throw TestFailure(description: description)
+}
+
+func findAX(_ description: String, in root: AXUIElement, matching: (AXNode) -> Bool) throws -> AXNode {
+    var match: AXNode?
+    try waitForAX("Missing \(description)") {
+        match = walkAX(root).first(where: matching)
+        return match != nil
+    }
+    guard let match else { throw TestFailure(description: "Missing \(description)") }
+    return match
+}
+
+func pressAX(_ node: AXNode) throws {
+    let error = AXUIElementPerformAction(node.el, kAXPressAction as CFString)
+    try assertTrue(error == .success, "Could not press '\(node.title)' (\(node.id)): AX error \(error.rawValue)")
+}
+
+func axNumber(_ el: AXUIElement, _ attribute: String) throws -> NSNumber {
+    var value: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, attribute as CFString, &value) == .success,
+          let number = value as? NSNumber else {
+        throw TestFailure(description: "Missing numeric AX attribute \(attribute)")
+    }
+    return number
+}
+
+@discardableResult
+func setAXSize(_ window: AXUIElement, _ size: CGSize) -> AXError {
+    var size = size
+    guard let value = AXValueCreate(.cgSize, &size) else { return .illegalArgument }
+    return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
 }
 
 step("1. Main window launches cleanly & meets 940×640 minimum geometry") {
@@ -321,4 +389,134 @@ step("9. Return to Models (⌘1) & confirm server default model was never silent
     try assertTrue(!running.isTerminated, "Alloy.app crashed during E2E walkthrough")
 }
 
-print("✅ All \(passed)/9 live macOS Accessibility E2E UI tests passed!")
+step("10. Chat CLI executor reveals Workspace and Direct hides it") {
+    sendKey("2")
+    let win = try mainWindow()
+    let isExecutor: (AXNode) -> Bool = {
+        $0.id == "alloy.chat.executor.menu" || $0.id == "alloy.chat.composer.options"
+    }
+    let isWorkspace: (AXNode) -> Bool = {
+        $0.id == "alloy.chat.workspace.menu"
+            || axString($0.el, kAXHelpAttribute)?.hasPrefix("Working directory for ") == true
+    }
+    try pressAX(findAX("Chat executor menu", in: win, matching: isExecutor))
+    for label in ["Pi", "Codex", "OpenCode", "Claude"] {
+        _ = try findAX("\(label) executor option", in: appAX) {
+            $0.role == kAXMenuItemRole as String && ($0.title == label || $0.title.hasPrefix("\(label) ("))
+        }
+    }
+    try pressAX(findAX("Pi executor option", in: appAX) {
+        $0.role == kAXMenuItemRole as String && ($0.title == "Pi" || $0.title.hasPrefix("Pi ("))
+    })
+    _ = try findAX("Workspace menu after selecting Pi", in: win, matching: isWorkspace)
+
+    try pressAX(findAX("Chat executor menu", in: win, matching: isExecutor))
+    try pressAX(findAX("Direct executor option", in: appAX) {
+        $0.role == kAXMenuItemRole as String && $0.title == "Direct"
+    })
+    try waitForAX("Workspace menu stayed visible after selecting Direct") {
+        !walkAX(win).contains(where: isWorkspace)
+    }
+}
+
+step("11. Command Palette Down and Escape leave a Chat draft unsent") {
+    let win = try mainWindow()
+    let composer = try findAX("Chat composer", in: win) { $0.id == "alloy.chat.composer.input" }
+    let original = axString(composer.el, kAXValueAttribute) ?? ""
+    let draft = "AX palette draft"
+    func setDraft(_ value: String) throws {
+        let error = AXUIElementSetAttributeValue(composer.el, kAXValueAttribute as CFString, value as CFString)
+        try assertTrue(error == .success, "Could not edit Chat draft: AX error \(error.rawValue)")
+    }
+    try setDraft(draft)
+    defer { try? setDraft(original) }
+    try waitForAX("Chat draft did not appear") { axString(composer.el, kAXValueAttribute) == draft }
+
+    sendKey("k")
+    let paletteID = "alloy.palette.searchField"
+    _ = try findAX("Command Palette search", in: win) { $0.id == paletteID }
+    sendKeyCode(125) // Down
+    sendKeyCode(53) // Escape
+    try waitForAX("Command Palette stayed open after Escape") { !walkAX(win).contains { $0.id == paletteID } }
+    let currentComposer = try findAX("Chat composer after Escape", in: win) { $0.id == "alloy.chat.composer.input" }
+    try assertTrue(axString(currentComposer.el, kAXValueAttribute) == draft, "Palette keys changed or sent the Chat draft")
+    try assertTrue(!walkAX(win).contains { $0.id == "alloy.chat.composer.stop" }, "Palette keys started a Chat send")
+}
+
+step("12. Model Settings confirms unsaved edits and discards them") {
+    sendKey("1")
+    let win = try mainWindow()
+    let doneID = "alloy.tweaks.done"
+    let sliderID = "alloy.tweaks.contextWindow"
+    let changeBarID = "alloy.tweaks.changeBar"
+    func openSettings() throws {
+        try pressAX(findAX("Model Settings button", in: win) { $0.id == "alloy.models.cta.settings" })
+    }
+    func done() throws {
+        try pressAX(findAX("Model Settings Done button", in: win) { $0.id == doneID })
+    }
+    func waitForClose() throws {
+        try waitForAX("Model Settings sheet stayed open") { !walkAX(win).contains { $0.id == doneID } }
+    }
+    try openSettings()
+    let slider = try findAX("Context Window slider", in: win) { $0.id == sliderID }
+    let original = try axNumber(slider.el, kAXValueAttribute)
+    let minimum = try axNumber(slider.el, kAXMinValueAttribute)
+    let action = original == minimum ? kAXIncrementAction : kAXDecrementAction
+    let error = AXUIElementPerformAction(slider.el, action as CFString)
+    try assertTrue(error == .success, "Could not stage a context-window edit: AX error \(error.rawValue)")
+    _ = try findAX("staged changes bar", in: win) { $0.id == changeBarID }
+
+    try done()
+    _ = try findAX("unsaved-settings confirmation", in: appAX) { $0.title.hasPrefix("Unsaved settings for ") }
+    try pressAX(findAX("Discard & Close", in: appAX) {
+        $0.role == kAXButtonRole as String && $0.title == "Discard & Close"
+    })
+    try waitForClose()
+
+    try openSettings()
+    let reopenedSlider = try findAX("Context Window slider after discard", in: win) { $0.id == sliderID }
+    let reopenedValue = try axNumber(reopenedSlider.el, kAXValueAttribute)
+    try assertTrue(reopenedValue == original, "Discard & Close saved the context-window change")
+    try assertTrue(!walkAX(win).contains { $0.id == changeBarID }, "Discarded settings remained staged")
+    try done()
+    try waitForClose()
+}
+
+step("13. Primary controls fit in Models, Chat, and Connect at minimum width") {
+    let win = try mainWindow()
+    guard let original = axFrame(win) else { throw TestFailure(description: "Missing original window frame") }
+    let narrowSize = CGSize(width: 940, height: 640)
+    let error = setAXSize(win, narrowSize)
+    try assertTrue(error == .success, "Could not resize the window: AX error \(error.rawValue)")
+    defer { setAXSize(win, original.size) }
+    try waitForAX("Window did not reach its 940-point minimum width") {
+        axFrame(win).map { abs($0.width - narrowSize.width) <= 4 } ?? false
+    }
+    if let frame = axFrame(win), abs(frame.height - narrowSize.height) > 4 {
+        print("    AppKit resized the 940×640 request to \(Int(frame.width))×\(Int(frame.height)).")
+    }
+
+    let screens = [
+        ("1", "Models", [["alloy.models.cta.settings"], ["alloy.models.cta.primary", "alloy.models.cta.chat"]]),
+        ("2", "Chat", [["alloy.chat.composer.input"], ["alloy.chat.executor.menu", "alloy.chat.composer.options"], ["alloy.chat.composer.send"]]),
+        ("3", "Connect", [["alloy.connect.client.t3"], ["alloy.connect.client.claude"], ["alloy.connect.refresh"]]),
+    ]
+    for (shortcut, screen, controls) in screens {
+        sendKey(shortcut)
+        for ids in controls {
+            let control = try findAX("\(screen) primary control \(ids[0])", in: win) {
+                ids.contains($0.id) && $0.frame.map { $0.width > 0 && $0.height > 0 } == true
+            }
+            guard let frame = control.frame, let bounds = axFrame(win) else {
+                throw TestFailure(description: "Missing frame for \(screen) control \(control.id)")
+            }
+            try assertTrue(frame.minY < bounds.maxY && frame.maxY > bounds.minY,
+                           "\(screen) control \(control.id) is outside the visible window height")
+            try assertTrue(frame.minX >= bounds.minX - 4 && frame.maxX <= bounds.maxX + 4,
+                           "\(screen) control \(control.id) overflowed window horizontally: \(frame) outside \(bounds)")
+        }
+    }
+}
+
+print("✅ All \(passed)/13 live macOS Accessibility E2E UI tests passed!")

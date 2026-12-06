@@ -242,7 +242,7 @@ private struct ModelHeroCockpitCard: View {
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMemoryRing)
                     if otherLoadedBytes > 0 {
-                        Text("\(Fmt.gibString(model.estimatedRamBytes, decimals: 1)) + \(Fmt.gibString(otherLoadedBytes, decimals: 1)) loaded")
+                        Text("\(Fmt.gibString(model.estimatedRamBytes, decimals: 1)) + \(Fmt.gibString(otherLoadedBytes, decimals: 1)) \(otherLoaded == nil ? "server" : "loaded")")
                             .font(Typo.monoCaption.monospacedDigit())
                             .foregroundStyle(Palette.text3)
                             .help("This model plus models currently loaded in oMLX against the \(Fmt.gibString(guardBytes, decimals: 0)) GiB server cap")
@@ -313,8 +313,7 @@ private struct ModelHeroCockpitCard: View {
             }
             guard app.endpointGeneration == startGen else { return }
             do {
-                _ = try await app.client.unload(unloadID)
-                try await Task.sleep(for: .milliseconds(700))
+                try await app.unloadAndWait(unloadID, generation: startGen)
                 guard app.endpointGeneration == startGen else { return }
                 _ = try await app.client.load(targetID)
                 guard app.endpointGeneration == startGen else { return }
@@ -411,52 +410,59 @@ private struct ModelTelemetryPanel: View {
                 .help("Open Speed Check, benchmarks, history, and logs")
             }
 
-            // 4 Open Typographic Metric Columns (no box-in-box nesting)
-            HStack(spacing: Space.l) {
-                InstrumentTile(
-                    label: "Decode",
-                    value: m?.decodeTPSMedian.map { Fmt.tps($0) } ?? "—",
-                    unit: "tok/s",
-                    tint: Palette.text,
-                    isPlaceholder: m?.decodeTPSMedian == nil
-                )
-                .accessibilityIdentifier(AccessibilityID.modelsMetricTile("decode"))
+            if m == nil && !runningThis {
+                Text("No speed check recorded yet. Open Diagnostics to measure decode, 8K prefill, warm TTFT, and tool calling.")
+                    .font(.callout)
+                    .foregroundStyle(Palette.text2)
+                    .padding(.top, 2)
+            } else {
+                // 4 Open Typographic Metric Columns (no box-in-box nesting)
+                HStack(spacing: Space.l) {
+                    InstrumentTile(
+                        label: "Decode",
+                        value: m?.decodeTPSMedian.map { Fmt.tps($0) } ?? "—",
+                        unit: "tok/s",
+                        tint: Palette.text,
+                        isPlaceholder: m?.decodeTPSMedian == nil
+                    )
+                    .accessibilityIdentifier(AccessibilityID.modelsMetricTile("decode"))
 
-                Hairline(vertical: true).frame(height: 34)
+                    Hairline(vertical: true).frame(height: 34)
 
-                InstrumentTile(
-                    label: "8K Prefill",
-                    value: m?.prefillTPS8K.map { Fmt.tps($0) } ?? "—",
-                    unit: "tok/s",
-                    tint: Palette.text,
-                    isPlaceholder: m?.prefillTPS8K == nil
-                )
-                .accessibilityIdentifier(AccessibilityID.modelsMetricTile("prefill"))
+                    InstrumentTile(
+                        label: "8K Prefill",
+                        value: m?.prefillTPS8K.map { Fmt.tps($0) } ?? "—",
+                        unit: "tok/s",
+                        tint: Palette.text,
+                        isPlaceholder: m?.prefillTPS8K == nil
+                    )
+                    .accessibilityIdentifier(AccessibilityID.modelsMetricTile("prefill"))
 
-                Hairline(vertical: true).frame(height: 34)
+                    Hairline(vertical: true).frame(height: 34)
 
-                let ttft = Fmt.durationParts(m?.ttftWarmS)
-                InstrumentTile(
-                    label: "Warm TTFT",
-                    value: ttft.value,
-                    unit: ttft.unit,
-                    tint: Palette.text,
-                    isPlaceholder: m?.ttftWarmS == nil
-                )
-                .accessibilityIdentifier(AccessibilityID.modelsMetricTile("ttft"))
+                    let ttft = Fmt.durationParts(m?.ttftWarmS)
+                    InstrumentTile(
+                        label: "Warm TTFT",
+                        value: ttft.value,
+                        unit: ttft.unit,
+                        tint: Palette.text,
+                        isPlaceholder: m?.ttftWarmS == nil
+                    )
+                    .accessibilityIdentifier(AccessibilityID.modelsMetricTile("ttft"))
 
-                Hairline(vertical: true).frame(height: 34)
+                    Hairline(vertical: true).frame(height: 34)
 
-                InstrumentTile(
-                    label: "Tool Call",
-                    value: m?.toolCallOK == true ? "Pass" : (m?.toolCallOK == false ? "Fail" : "—"),
-                    unit: nil,
-                    tint: m?.toolCallOK == true ? Palette.live : (m?.toolCallOK == false ? Palette.Status.bad : Palette.text),
-                    isPlaceholder: m?.toolCallOK == nil
-                )
-                .accessibilityIdentifier(AccessibilityID.modelsMetricTile("tools"))
+                    InstrumentTile(
+                        label: "Tool Call",
+                        value: m?.toolCallOK == true ? "Pass" : (m?.toolCallOK == false ? "Fail" : "—"),
+                        unit: nil,
+                        tint: m?.toolCallOK == true ? Palette.live : (m?.toolCallOK == false ? Palette.Status.bad : Palette.text),
+                        isPlaceholder: m?.toolCallOK == nil
+                    )
+                    .accessibilityIdentifier(AccessibilityID.modelsMetricTile("tools"))
+                }
+                .padding(.top, 2)
             }
-            .padding(.top, 2)
 
             // Show live decode sparkline ONLY when THIS model is loaded & actively streaming (or sole loaded model)
             let thisModelActive = model.loaded && (
@@ -663,6 +669,7 @@ struct ModelSettingsSheet: View {
                 .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 .keyboardShortcut(.escape, modifiers: [])
                 .disabled(tm.isApplying)
+                .accessibilityIdentifier("alloy.tweaks.done")
             }
             .padding(.horizontal, Space.xl)
             .padding(.vertical, Space.m)

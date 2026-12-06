@@ -72,6 +72,7 @@ final class ConnectModel {
             probing.removeAll()
             mcpVerify = nil
             verifyingMCP = false
+            pendingProposal = nil
         }
         inspectionID &+= 1
         let requestID = inspectionID
@@ -126,7 +127,8 @@ final class ConnectModel {
                         repo: capturedRepo,
                         clients: previewedClients,
                         baseURL: capturedBaseURL,
-                        dryRun: false
+                        dryRun: false,
+                        expectedHash: plan.previewHash
                     )
                     let names = applied.syncedClients.joined(separator: ", ")
                     app.toasts.show("Synced local models to \(names.isEmpty ? "harnesses" : names)", kind: .success)
@@ -167,14 +169,16 @@ final class ConnectModel {
                             repo: capturedRepo,
                             clients: targets,
                             baseURL: capturedBaseURL,
-                            dryRun: false
+                            dryRun: false,
+                            expectedHash: plan.previewHash
                         )
                     } else {
                         _ = try await BridgeRunner.configureT3(
                             repo: capturedRepo,
                             driver: "pi",
                             enabled: enablePi,
-                            dryRun: false
+                            dryRun: false,
+                            expectedHash: plan.previewHash
                         )
                     }
                     app.toasts.show(enablePi ? "Enabled Pi local bridge in T3 Code" : "Disabled Pi provider in T3 Code", kind: .success)
@@ -216,7 +220,7 @@ final class ConnectModel {
                         thinking: capturedThinking, context: ctx,
                         baseURL: capturedBaseURL,
                         makeDefault: makeDef,
-                        t3: false, dryRun: false
+                        t3: false, dryRun: false, expectedHash: plan.previewHash
                     )
                     app.toasts.show("Updated \(tab.label) configuration cleanly", kind: .success)
                     self?.refresh(app: app)
@@ -247,7 +251,7 @@ final class ConnectModel {
                 pendingProposal = ConfigureProposal(plan: plan) { [weak self] in
                     _ = try await BridgeRunner.configureMCP(
                         repo: capturedRepo, client: clientID,
-                        baseURL: capturedBaseURL, dryRun: false
+                        baseURL: capturedBaseURL, dryRun: false, expectedHash: plan.previewHash
                     )
                     app.toasts.show("Registered Alloy MCP in \(clientID)", kind: .success)
                     self?.refresh(app: app)
@@ -473,7 +477,7 @@ struct ConnectView: View {
                                     .foregroundStyle(Palette.text2)
                             }
                             Spacer()
-                            Button("Review Changes…") {
+                            Button("Review All Changes…") {
                                 cm.previewSyncAll(app: app)
                             }
                             .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
@@ -1068,6 +1072,7 @@ private struct MCPSetupSection: View {
 
 private struct ConfigureDiffSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var app
     let proposal: ConfigureProposal
     @State private var showFullFile = false
     @State private var isWriting = false
@@ -1142,12 +1147,20 @@ private struct ConfigureDiffSheet: View {
                     .keyboardShortcut(.escape, modifiers: [])
                     .disabled(isWriting)
                 Button {
+                    guard plan.previewHash != nil else {
+                        writeError = "Update the Alloy bridge and open a new preview before writing changes."
+                        return
+                    }
                     isWriting = true
                     writeError = nil
                     Task {
                         do {
                             try await proposal.apply()
                             dismiss()
+                        } catch let error as BridgeError where error.code == "ConfigurationPreviewChanged" {
+                            dismiss()
+                            app.connect.refresh(app: app)
+                            app.toasts.show(error.localizedDescription, kind: .warning, duration: .seconds(6))
                         } catch {
                             writeError = error.localizedDescription
                         }
