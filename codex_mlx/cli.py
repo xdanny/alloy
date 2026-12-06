@@ -343,7 +343,7 @@ def _gui(args: argparse.Namespace) -> None:
     if not build_script.is_file():
         raise RuntimeError(
             f"Alloy.app is not installed and build sources were not found at {build_script}. "
-            "Reinstall with: curl -fsSL https://raw.githubusercontent.com/xdanny/codex-mlx-bench/main/scripts/install-alloy.sh | bash"
+            "Reinstall with: curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash"
         )
     cmd = ["/bin/bash", str(build_script)]
     if args.rebuild:

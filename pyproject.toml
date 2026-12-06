@@ -4,10 +4,17 @@ build-backend = "uv_build"
 
 [project]
 name = "alloy-mlx"
-version = "0.2.0"
-description = "Alloy: Apple Silicon MLX serving studio, benchmarks, and multi-harness hub (T3 Code, Pi, Codex, OpenCode, Claude Code)"
+version = "0.3.0"
+description = "Alloy: native macOS app, CLI, and 13-tool MCP server for local MLX coding models on Apple Silicon"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.14"
 dependencies = ["huggingface-hub>=2.4.0"]
+
+[project.urls]
+Homepage = "https://github.com/xdanny/alloy"
+Repository = "https://github.com/xdanny/alloy"
+Issues = "https://github.com/xdanny/alloy/issues"
 
 [project.scripts]
 alloy = "codex_mlx.cli:main"
