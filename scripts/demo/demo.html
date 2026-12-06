@@ -1,0 +1,1614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1600, initial-scale=1" />
+<title>Alloy — Local MLX Models for T3 Code with Pi</title>
+<style>
+  :root {
+    --bg-stage: #07080a;
+    --alloy-canvas: #111214;
+    --alloy-sidebar: #0d0e10;
+    --alloy-card: #18191c;
+    --alloy-elev: #23252a;
+    --alloy-well: #121316;
+    --t3-canvas: #0b0b0d;
+    --t3-sidebar: #0e0e11;
+    --t3-card: #141418;
+    --t3-bubble: #202024;
+    --ink-1: #f4f4f5;
+    --ink-2: #a1a1aa;
+    --ink-3: #71717a;
+    --hairline: rgba(255, 255, 255, 0.085);
+    --hairline-strong: rgba(255, 255, 255, 0.14);
+    --green: #3fb950;
+    --amber: #d29922;
+    --blue: #7c9ac4;
+    --indigo: #5b5fc7;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background: var(--bg-stage);
+    color: var(--ink-1);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    user-select: none;
+  }
+
+  /* Director Studio Stage */
+  #stage {
+    position: relative;
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background:
+      radial-gradient(1200px 680px at 50% 42%, rgba(91, 95, 199, 0.085), transparent 72%),
+      radial-gradient(900px 540px at 28% 58%, rgba(124, 154, 196, 0.055), transparent 70%),
+      radial-gradient(circle at 1px 1px, rgba(255,255,255,0.032) 1px, transparent 0) 0 0 / 28px 28px,
+      var(--bg-stage);
+  }
+
+  /* Camera Rig (2D pan + zoom driven deterministically by JS) */
+  #camera {
+    position: absolute;
+    inset: 0;
+    transform-origin: 800px 450px;
+    will-change: transform;
+  }
+
+  /* Top Director Step Pill */
+  #director-hud {
+    position: absolute;
+    top: 26px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 16px;
+    border-radius: 999px;
+    background: rgba(20, 21, 25, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(14px);
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--ink-1);
+  }
+  #hud-step-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09);
+    color: var(--ink-1);
+  }
+  #hud-caption { color: #e4e4e7; }
+
+  /* Bottom Timeline Hairline */
+  #timeline-track {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    width: 1600px;
+    height: 3px;
+    background: rgba(255,255,255,0.05);
+    z-index: 95;
+  }
+  #timeline-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #7c9ac4, #5b5fc7);
+  }
+
+  /* Shared macOS Window Chrome */
+  .mac-window {
+    position: absolute;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow:
+      0 34px 90px rgba(0, 0, 0, 0.72),
+      0 10px 28px rgba(0, 0, 0, 0.45),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    will-change: transform, opacity;
+  }
+  .traffic-lights {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .tl { width: 12px; height: 12px; border-radius: 50%; }
+  .tl.red { background: #ff5f57; }
+  .tl.yellow { background: #febc2e; }
+  .tl.green { background: #28c840; }
+
+  /* =====================================================================
+     WINDOW 1: ALLOY.APP (Pixel-by-Pixel 2D Reproduction)
+     ===================================================================== */
+  #alloy-win {
+    width: 1140px;
+    height: 700px;
+    left: 230px;
+    top: 112px;
+    background: var(--alloy-canvas);
+    display: flex;
+    flex-direction: row;
+  }
+
+  .alloy-sidebar {
+    width: 224px;
+    height: 100%;
+    background: var(--alloy-sidebar);
+    border-right: 1px solid var(--hairline);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px 14px;
+    flex-shrink: 0;
+  }
+  .alloy-sb-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 6px 18px;
+  }
+  .alloy-sb-toggle {
+    width: 26px; height: 22px; border-radius: 6px;
+    border: 1px solid var(--hairline);
+    background: rgba(255,255,255,0.03);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--ink-2); font-size: 11px;
+  }
+
+  .alloy-nav-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px;
+    font-size: 13.5px; font-weight: 500; color: var(--ink-2);
+    margin-bottom: 2px;
+  }
+  .alloy-nav-item.active {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--ink-1);
+    font-weight: 600;
+  }
+  .alloy-nav-left { display: flex; align-items: center; gap: 9px; }
+  .alloy-kbd { font-family: var(--font-mono); font-size: 11px; color: var(--ink-3); }
+
+  .alloy-lib-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 18px 10px 8px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em;
+    color: var(--ink-3);
+  }
+  .alloy-lib-list { display: flex; flex-direction: column; gap: 3px; }
+  .alloy-model-row {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px;
+  }
+  .alloy-model-row.selected { background: rgba(255, 255, 255, 0.075); }
+  .alloy-m-left { display: flex; align-items: flex-start; gap: 8px; }
+  .alloy-m-dot {
+    width: 7px; height: 7px; border-radius: 50%; margin-top: 5px;
+    border: 1.4px solid var(--ink-3); background: transparent;
+  }
+  .alloy-m-dot.loaded { border-color: var(--green); background: var(--green); }
+  .alloy-m-name { font-size: 13px; font-weight: 600; color: var(--ink-1); line-height: 1.25; }
+  .alloy-m-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-3); margin-top: 2px; }
+  .alloy-m-size { font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); margin-top: 1px; }
+
+  .alloy-sb-footer {
+    margin-top: auto;
+    padding: 10px 8px 2px;
+    border-top: 1px solid var(--hairline);
+  }
+  .alloy-mem-head {
+    display: flex; justify-content: space-between;
+    font-size: 11px; color: var(--ink-2); margin-bottom: 6px;
+  }
+  .alloy-mem-num { font-family: var(--font-mono); color: var(--ink-1); }
+  .alloy-mem-bar {
+    height: 4px; border-radius: 99px; background: rgba(255,255,255,0.08); overflow: hidden;
+  }
+  .alloy-mem-fill { height: 100%; width: 1%; background: var(--blue); border-radius: 99px; }
+
+  /* Alloy Main Pane */
+  .alloy-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    background: var(--alloy-canvas);
+    position: relative;
+  }
+  .alloy-toolbar {
+    height: 52px;
+    padding: 0 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+    flex-shrink: 0;
+  }
+  .alloy-tb-title { font-size: 15px; font-weight: 600; color: var(--ink-1); }
+  .alloy-tb-right { display: flex; align-items: center; gap: 10px; }
+  .alloy-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 30px; padding: 0 12px; border-radius: 999px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.10);
+    font-size: 12.5px; font-weight: 500; color: var(--ink-1);
+  }
+  .alloy-pill.icon-only { width: 32px; padding: 0; justify-content: center; color: var(--ink-2); }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); }
+  .status-dot.starting { background: var(--amber); }
+  .status-dot.ready { background: var(--green); }
+  .pill-label-fixed { display: inline-block; width: 52px; text-align: left; }
+
+  .alloy-content {
+    flex: 1;
+    position: relative;
+    padding: 30px 44px;
+    overflow: hidden;
+  }
+
+  /* Alloy Buttons & Cards */
+  .alloy-card {
+    background: var(--alloy-card);
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    padding: 24px 26px;
+  }
+  .btn-primary {
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 34px; padding: 0 16px; border-radius: 8px;
+    background: #f4f4f5; color: #111113;
+    font-size: 13px; font-weight: 600; border: none;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.25);
+  }
+  .btn-secondary {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 34px; padding: 0 14px; border-radius: 8px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.10);
+    color: var(--ink-1); font-size: 13px; font-weight: 500;
+  }
+  .btn-compact { height: 28px; padding: 0 11px; font-size: 12px; border-radius: 7px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 500;
+    background: rgba(255,255,255,0.07); color: var(--ink-2);
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .badge.green { background: rgba(63, 185, 80, 0.14); color: #56d364; }
+  .badge.amber { background: rgba(210, 153, 34, 0.15); color: #e3b341; }
+
+  /* Alloy Sub-screens */
+  .alloy-screen {
+    position: absolute;
+    inset: 0;
+    padding: 30px 44px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Offline / Starting Screen */
+  #alloy-offline {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center;
+  }
+  .offline-icon {
+    width: 48px; height: 48px; border-radius: 50%;
+    border: 1.5px solid rgba(255,255,255,0.16);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--ink-2); font-size: 22px; margin-bottom: 14px;
+  }
+  .offline-title { font-size: 19px; font-weight: 600; margin-bottom: 6px; }
+  .offline-sub { font-size: 13.5px; color: var(--ink-2); margin-bottom: 20px; }
+  .spinner {
+    width: 24px; height: 24px; border-radius: 50%;
+    border: 2.5px solid rgba(255,255,255,0.14);
+    border-top-color: #f4f4f5;
+    margin-bottom: 14px;
+  }
+  .mini-spinner {
+    display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid rgba(17,17,19,0.22); border-top-color: #111113;
+  }
+
+  /* Models Screen */
+  .hero-top {
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .hero-title-row { display: flex; align-items: center; gap: 9px; margin-bottom: 5px; }
+  .hero-title { font-size: 28px; font-weight: 700; letter-spacing: -0.025em; }
+  .hero-slug { font-family: var(--font-mono); font-size: 12.5px; color: var(--ink-2); margin-bottom: 18px; }
+  .hero-actions { display: flex; align-items: center; gap: 9px; }
+  .hero-ring-wrap {
+    display: flex; flex-direction: column; align-items: center; gap: 7px;
+  }
+  .hero-ring-caption { font-size: 11px; color: var(--ink-2); }
+  .hero-divider { height: 1px; background: var(--hairline); margin: 18px 0 13px; }
+  .hero-footnote { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); }
+  .hero-footnote span { color: var(--ink-3); }
+
+  .perf-card { margin-top: 18px; }
+  .perf-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 18px;
+  }
+  .section-cap {
+    font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--ink-3);
+  }
+  .perf-grid {
+    display: grid; grid-template-columns: 1fr 1px 1fr 1px 1fr 1px 1fr;
+    align-items: center; gap: 18px;
+  }
+  .perf-sep { height: 36px; background: var(--hairline); }
+  .metric-lbl { font-size: 11.5px; color: var(--ink-3); margin-bottom: 4px; }
+  .metric-val { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .metric-unit { font-size: 12.5px; font-weight: 500; color: var(--ink-2); margin-left: 3px; }
+
+  /* Connect Screen */
+  .connect-strip-row { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+  .connect-seg {
+    flex: 1; display: flex; align-items: center; gap: 3px; padding: 4px;
+    background: var(--alloy-well); border: 1px solid var(--hairline); border-radius: 10px;
+  }
+  .seg-tab {
+    flex: 1; height: 30px; border-radius: 7px;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    font-size: 13px; font-weight: 500; color: var(--ink-2);
+  }
+  .seg-tab.active {
+    background: var(--alloy-elev); color: var(--ink-1); font-weight: 600;
+    border: 1px solid rgba(255,255,255,0.09);
+  }
+  .seg-dot { width: 6px; height: 6px; border-radius: 50%; }
+  .seg-sep { width: 1px; height: 18px; background: var(--hairline-strong); margin: 0 4px; }
+
+  .drift-banner {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-radius: 11px; margin-bottom: 16px;
+    background: rgba(210, 153, 34, 0.10);
+    border: 1px solid rgba(210, 153, 34, 0.30);
+    overflow: hidden;
+  }
+  .drift-left { display: flex; align-items: center; gap: 11px; }
+  .drift-title { font-size: 13px; font-weight: 600; color: var(--ink-1); }
+  .drift-sub { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
+
+  .t3-bridge-list { display: flex; flex-direction: column; gap: 7px; margin: 12px 0 16px; }
+  .t3-bridge-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; border-radius: 9px;
+    background: var(--alloy-well); border: 1px solid var(--hairline);
+  }
+  .bridge-left { display: flex; align-items: center; gap: 10px; }
+  .bridge-title-line { display: flex; align-items: center; gap: 8px; }
+  .bridge-name { font-size: 13px; font-weight: 600; color: var(--ink-1); }
+  .bridge-name.muted { color: var(--ink-2); font-weight: 500; }
+  .bridge-desc { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+
+  /* Diff Confirmation Modal Overlay inside Alloy */
+  #diff-modal {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.56);
+    display: flex; align-items: center; justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 30;
+  }
+  .diff-sheet {
+    width: 600px;
+    background: #1a1b1f;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 14px;
+    padding: 20px 22px;
+    box-shadow: 0 28px 70px rgba(0,0,0,0.7);
+  }
+  .diff-box {
+    margin: 12px 0 16px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: #101114;
+    border: 1px solid var(--hairline);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.65;
+  }
+  .d-rem { color: #f85149; background: rgba(248, 81, 73, 0.11); padding: 1px 6px; border-radius: 4px; }
+  .d-add { color: #56d364; background: rgba(63, 185, 80, 0.12); padding: 1px 6px; border-radius: 4px; }
+
+  /* =====================================================================
+     WINDOW 2: T3 CODE (Pixel-by-Pixel 2D Reproduction from Live Capture)
+     ===================================================================== */
+  #t3-win {
+    width: 1160px;
+    height: 716px;
+    left: 220px;
+    top: 104px;
+    background: var(--t3-canvas);
+    display: flex;
+    flex-direction: row;
+    opacity: 0;
+  }
+
+  .t3-sidebar {
+    width: 244px;
+    height: 100%;
+    background:
+      radial-gradient(240px 110px at 40% 0%, rgba(96, 78, 212, 0.28), transparent 72%),
+      var(--t3-sidebar);
+    border-right: 1px solid rgba(255,255,255,0.075);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .t3-sb-header {
+    height: 46px;
+    padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .t3-brand {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 13.5px; font-weight: 700; color: #ffffff;
+  }
+  .t3-brand span { font-weight: 400; color: #c4c4cc; }
+  .t3-search {
+    margin: 6px 12px 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 10px; border-radius: 8px;
+    color: var(--ink-3); font-size: 12.5px;
+  }
+  .t3-section-lbl {
+    display: flex; justify-content: space-between;
+    padding: 8px 16px 6px;
+    font-size: 11px; font-weight: 500; color: var(--ink-3);
+  }
+  .t3-thread-item {
+    margin: 2px 10px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .t3-thread-item.active {
+    background: rgba(255,255,255,0.065);
+    border: 1px solid rgba(255,255,255,0.07);
+  }
+  .t3-th-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-3); }
+  .t3-th-title { font-size: 12.5px; font-weight: 550; color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t3-th-foot { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--ink-3); }
+  .pi-glyph {
+    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+    color: #c4b5fd; background: rgba(139, 92, 246, 0.16);
+    padding: 1px 6px; border-radius: 5px;
+  }
+  .t3-sb-bottom {
+    margin-top: auto;
+    height: 44px;
+    padding: 0 16px;
+    border-top: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    color: var(--ink-3); font-size: 14px;
+  }
+
+  /* T3 Code Main Thread Pane */
+  .t3-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    background: var(--t3-canvas);
+    position: relative;
+  }
+  .t3-topbar {
+    height: 46px;
+    padding: 0 22px;
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px;
+  }
+  .t3-crumb { display: flex; align-items: center; gap: 8px; }
+  .t3-crumb-proj { color: var(--ink-3); }
+  .t3-crumb-title { color: var(--ink-1); font-weight: 600; }
+
+  .t3-chat-area {
+    flex: 1;
+    padding: 26px 46px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    overflow: hidden;
+  }
+  .t3-user-msg {
+    align-self: flex-end;
+    max-width: 560px;
+    padding: 13px 17px;
+    border-radius: 13px;
+    background: var(--t3-bubble);
+    border: 1px solid rgba(255,255,255,0.06);
+    font-size: 14px; line-height: 1.5; color: var(--ink-1);
+    opacity: 0;
+  }
+  .t3-assistant-stream {
+    display: flex; flex-direction: column; gap: 11px;
+    opacity: 0;
+  }
+  .t3-work-hdr { font-size: 13px; color: var(--ink-2); font-weight: 500; }
+  .t3-step-line {
+    display: flex; align-items: center; gap: 9px;
+    font-size: 13px; color: var(--ink-2);
+  }
+  .t3-code-block {
+    background: #111216;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 10px;
+    padding: 13px 16px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.62;
+    color: #d4d4d8;
+    white-space: pre;
+    overflow: hidden;
+  }
+  .tok-kw { color: #c084fc; }
+  .tok-fn { color: #7c9ac4; }
+  .tok-str { color: #56d364; }
+  .tok-cmt { color: #71717a; }
+  .t3-local-foot {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-3);
+    margin-top: 2px;
+  }
+  .t3-local-foot strong { color: var(--green); font-weight: 600; }
+
+  /* T3 Code Bottom Floating Composer */
+  .t3-composer-wrap {
+    padding: 0 36px 24px;
+    position: relative;
+  }
+  .t3-composer {
+    background: var(--t3-card);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 15px;
+    padding: 15px 16px 12px;
+    display: flex; flex-direction: column; gap: 18px;
+  }
+  .t3-input-text {
+    min-height: 24px;
+    font-size: 14px;
+    color: var(--ink-1);
+    line-height: 1.45;
+  }
+  .t3-placeholder { color: var(--ink-3); }
+  .t3-caret {
+    display: inline-block; width: 2px; height: 16px;
+    background: #f4f4f5; vertical-align: -2px; margin-left: 1px;
+  }
+  .t3-composer-bar {
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .t3-comp-right { display: flex; align-items: center; gap: 10px; }
+  .t3-model-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 11px; border-radius: 8px;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.09);
+    font-size: 12.5px; font-weight: 500; color: var(--ink-1);
+  }
+  .t3-send-btn {
+    width: 32px; height: 32px; border-radius: 50%;
+    background: var(--indigo);
+    color: #ffffff;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 15px; font-weight: 700;
+  }
+
+  /* T3 Model Picker Popover */
+  #t3-picker-menu {
+    position: absolute;
+    right: 84px;
+    bottom: 72px;
+    width: 340px;
+    background: #17171c;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 12px;
+    padding: 8px;
+    box-shadow: 0 22px 54px rgba(0,0,0,0.75);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 25;
+  }
+  .picker-group-lbl {
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--ink-3);
+    padding: 5px 9px 6px;
+  }
+  .picker-opt {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px;
+    font-size: 12.5px; color: var(--ink-2);
+  }
+  .picker-opt.hover {
+    background: rgba(91, 95, 199, 0.22);
+    color: #ffffff;
+    border: 1px solid rgba(139, 92, 246, 0.35);
+  }
+  .picker-opt-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-3); }
+
+  /* Floating Live Alloy Telemetry Badge during T3 Streaming */
+  #live-alloy-pip {
+    position: absolute;
+    right: 34px;
+    top: 20px;
+    z-index: 92;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-radius: 12px;
+    background: rgba(20, 21, 25, 0.94);
+    border: 1px solid rgba(63, 185, 80, 0.34);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+  }
+  .ico { width: 14px; height: 14px; display: inline-block; vertical-align: -2px; flex-shrink: 0; }
+  .ico-lg { width: 22px; height: 22px; display: inline-block; }
+
+  /* End Card */
+  #end-card {
+    position: absolute;
+    inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 80;
+  }
+  .end-title { font-size: 56px; font-weight: 700; letter-spacing: -0.035em; margin-bottom: 12px; }
+  .end-sub { font-size: 19px; color: var(--ink-2); max-width: 680px; line-height: 1.5; margin-bottom: 28px; }
+  .end-cmd {
+    font-family: var(--font-mono); font-size: 13.5px; color: var(--ink-1);
+    padding: 13px 20px; border-radius: 10px;
+    background: #141519; border: 1px solid rgba(255,255,255,0.12);
+    margin-bottom: 18px;
+  }
+  .end-url { font-family: var(--font-mono); font-size: 13px; color: var(--ink-3); }
+
+  /* Precision macOS Pointer + Click Ripple */
+  #cursor {
+    position: absolute;
+    left: 0; top: 0;
+    z-index: 100;
+    pointer-events: none;
+    filter: drop-shadow(0 3px 6px rgba(0,0,0,0.65));
+  }
+  #ripple {
+    position: absolute;
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.85);
+    transform: translate(-50%, -50%) scale(0.2);
+    opacity: 0;
+    z-index: 99;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="director-hud">
+    <span id="hud-step-num">1 / 4</span>
+    <span id="hud-caption">Start oMLX directly in Alloy — auto 48 GB memory limit</span>
+  </div>
+
+  <div id="camera">
+    <!-- ==================== ALLOY.APP WINDOW ==================== -->
+    <div id="alloy-win" class="mac-window">
+      <div class="alloy-sidebar">
+        <div class="alloy-sb-top">
+          <div class="traffic-lights"><div class="tl red"></div><div class="tl yellow"></div><div class="tl green"></div></div>
+          <div class="alloy-sb-toggle">◧</div>
+        </div>
+
+        <div id="nav-models" class="alloy-nav-item active">
+          <div class="alloy-nav-left"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 13.5 5v6L8 14.2 2.5 11V5L8 1.8Z"/><path d="M2.5 5 8 8.2 13.5 5M8 8.2v6"/></svg><span>Models</span></div>
+          <span class="alloy-kbd">⌘1</span>
+        </div>
+        <div id="nav-chat" class="alloy-nav-item">
+          <div class="alloy-nav-left"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5l-3 2.5v-2.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z"/></svg><span>Chat</span></div>
+          <span class="alloy-kbd">⌘2</span>
+        </div>
+        <div id="nav-connect" class="alloy-nav-item">
+          <div class="alloy-nav-left"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="4" cy="4" r="1.8"/><circle cx="12" cy="4" r="1.8"/><circle cx="8" cy="12" r="1.8"/><path d="M5.5 5 7.2 10.3M10.5 5 8.8 10.3"/></svg><span>Connect</span></div>
+          <span class="alloy-kbd">⌘3</span>
+        </div>
+
+        <div class="alloy-lib-header">
+          <span id="lib-count">LIBRARY 0/3</span>
+          <span style="font-size:15px;color:var(--ink-2)">+</span>
+        </div>
+
+        <div id="alloy-lib-list" class="alloy-lib-list" style="opacity:0.25">
+          <div class="alloy-model-row">
+            <div class="alloy-m-left">
+              <div class="alloy-m-dot"></div>
+              <div>
+                <div class="alloy-m-name">inkling</div>
+                <div class="alloy-m-sub">oQ4e</div>
+              </div>
+            </div>
+            <div class="alloy-m-size">~16 GiB</div>
+          </div>
+          <div class="alloy-model-row">
+            <div class="alloy-m-left">
+              <div class="alloy-m-dot"></div>
+              <div>
+                <div class="alloy-m-name">qwen4</div>
+                <div class="alloy-m-sub">oQ4e</div>
+              </div>
+            </div>
+            <div class="alloy-m-size">~34 GiB</div>
+          </div>
+          <div class="alloy-model-row selected">
+            <div class="alloy-m-left">
+              <div id="sb-q6-dot" class="alloy-m-dot"></div>
+              <div>
+                <div class="alloy-m-name">qwen4-6bit</div>
+                <div class="alloy-m-sub">oQ6e · Default</div>
+              </div>
+            </div>
+            <div class="alloy-m-size">~30.1 GiB</div>
+          </div>
+        </div>
+
+        <div class="alloy-sb-footer">
+          <div class="alloy-mem-head">
+            <span>Memory</span>
+            <span id="sb-mem-text" class="alloy-mem-num">0.0 / 48 GiB</span>
+          </div>
+          <div class="alloy-mem-bar"><div id="sb-mem-fill" class="alloy-mem-fill"></div></div>
+        </div>
+      </div>
+
+      <div class="alloy-main">
+        <div class="alloy-toolbar">
+          <div id="alloy-tb-title" class="alloy-tb-title">Models</div>
+          <div class="alloy-tb-right">
+            <div class="alloy-pill icon-only">⌕</div>
+            <div class="alloy-pill">
+              <div id="tb-status-dot" class="status-dot"></div>
+              <span id="tb-status-text" class="pill-label-fixed">Offline</span>
+              <span style="font-size:10px;color:var(--ink-3)">⌄</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="alloy-content">
+          <!-- Screen A: Offline / Starting -->
+          <div id="alloy-offline" class="alloy-screen" style="opacity:1">
+            <div id="offline-idle-group" style="display:flex;flex-direction:column;align-items:center">
+              <div class="offline-icon"><svg class="ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg></div>
+              <div class="offline-title">oMLX isn't running</div>
+              <div class="offline-sub">Ready to start local MLX serving on :8000 · Auto (48 GB).</div>
+              <div style="display:flex;gap:10px">
+                <button id="btn-start-server" class="btn-primary"><svg class="ico" style="width:12px;height:12px" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.8v10.4L13 8 4 2.8Z"/></svg>Start Server</button>
+                <button class="btn-secondary">Check :8000</button>
+              </div>
+            </div>
+            <div id="offline-starting-group" style="display:none;flex-direction:column;align-items:center">
+              <div id="start-spinner" class="spinner"></div>
+              <div class="offline-title">Starting oMLX…</div>
+              <div class="offline-sub" style="font-family:var(--font-mono);font-size:12px">limit 48 GB · :8000 · preserving model_settings.json</div>
+            </div>
+          </div>
+
+          <!-- Screen B: Models Cockpit -->
+          <div id="alloy-models" class="alloy-screen">
+            <div class="alloy-card">
+              <div class="hero-top">
+                <div>
+                  <div class="hero-title-row">
+                    <div class="hero-title">qwen4-6bit</div>
+                    <span id="hero-loaded-badge" class="badge">Not loaded</span>
+                    <span class="badge">Default</span>
+                  </div>
+                  <div class="hero-slug">qwen4-35b-oq6e-mtp</div>
+                  <div class="hero-actions">
+                    <button id="btn-load-model" class="btn-primary"><svg class="ico" style="width:13px;height:13px" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg>Load Model</button>
+                    <button class="btn-secondary"><svg class="ico" style="width:13px;height:13px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="5.5" cy="4" r="1.4" fill="#18191c"/><circle cx="10.5" cy="8" r="1.4" fill="#18191c"/><circle cx="6.5" cy="12" r="1.4" fill="#18191c"/></svg>Settings</button>
+                    <button class="btn-secondary" style="padding:0 11px">•••</button>
+                  </div>
+                </div>
+
+                <div class="hero-ring-wrap">
+                  <svg width="112" height="112" viewBox="0 0 112 112">
+                    <circle cx="56" cy="56" r="46" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="9.5" />
+                    <circle id="ring-arc" cx="56" cy="56" r="46" fill="none" stroke="#71717a" stroke-width="9.5"
+                            stroke-linecap="round" stroke-dasharray="289.03" stroke-dashoffset="107.8"
+                            transform="rotate(-90 56 56)" />
+                    <text id="ring-val" x="56" y="51" text-anchor="middle" fill="#f4f4f5" font-size="22" font-weight="700" font-family="-apple-system,sans-serif">30.1</text>
+                    <text x="56" y="66" text-anchor="middle" fill="#a1a1aa" font-size="10.5" font-family="SF Mono,monospace">of 48 GiB</text>
+                    <text id="ring-rem" x="56" y="79" text-anchor="middle" fill="#71717a" font-size="10" font-family="SF Mono,monospace">17.9 left</text>
+                  </svg>
+                  <div id="ring-caption" class="hero-ring-caption">Est. RAM after loading</div>
+                </div>
+              </div>
+              <div class="hero-divider"></div>
+              <div class="hero-footnote">47.6 GiB on disk <span>· 17.5 GiB offloaded to SSD via PLE</span></div>
+            </div>
+
+            <div class="alloy-card perf-card">
+              <div class="perf-header">
+                <div class="section-cap">Performance on This Mac · M5 Pro 64 GiB</div>
+                <button class="btn-secondary btn-compact">Diagnostics ›</button>
+              </div>
+              <div class="perf-grid">
+                <div>
+                  <div class="metric-lbl">Decode</div>
+                  <div class="metric-val">93.5<span class="metric-unit">tok/s</span></div>
+                </div>
+                <div class="perf-sep"></div>
+                <div>
+                  <div class="metric-lbl">8K Prefill</div>
+                  <div class="metric-val">2,975<span class="metric-unit">tok/s</span></div>
+                </div>
+                <div class="perf-sep"></div>
+                <div>
+                  <div class="metric-lbl">Warm TTFT</div>
+                  <div class="metric-val">0.14<span class="metric-unit">s</span></div>
+                </div>
+                <div class="perf-sep"></div>
+                <div>
+                  <div class="metric-lbl">Tool Call</div>
+                  <div class="metric-val" style="color:var(--green)">Pass</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Screen C: Connect (T3 Code Metaharness) -->
+          <div id="alloy-connect" class="alloy-screen">
+            <div class="connect-strip-row">
+              <div class="connect-seg">
+                <div class="seg-tab active"><span id="tab-dot-t3" class="seg-dot" style="background:var(--amber)"></span>T3 Code</div>
+                <div class="seg-sep"></div>
+                <div class="seg-tab"><span id="tab-dot-pi" class="seg-dot" style="background:var(--amber)"></span>Pi</div>
+                <div class="seg-tab"><span class="seg-dot" style="background:var(--green)"></span>Codex</div>
+                <div class="seg-tab"><span class="seg-dot" style="background:var(--amber)"></span>OpenCode</div>
+                <div class="seg-tab"><span class="seg-dot" style="background:var(--green)"></span>Claude Code</div>
+              </div>
+              <button class="btn-secondary btn-compact" style="height:36px;width:36px;padding:0;justify-content:center">↻</button>
+            </div>
+
+            <div id="drift-banner" class="drift-banner">
+              <div class="drift-left">
+                <span style="color:var(--amber);font-size:15px">↻</span>
+                <div>
+                  <div class="drift-title">Local model catalog changed</div>
+                  <div class="drift-sub">Pi: -3 removed models</div>
+                </div>
+              </div>
+              <button id="btn-sync-all" class="btn-primary btn-compact">Review &amp; Sync All…</button>
+            </div>
+
+            <div class="alloy-card" style="padding:18px 22px">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start">
+                <div>
+                  <div style="font-size:15px;font-weight:650;margin-bottom:3px">T3 Code</div>
+                  <div id="t3-card-sub" style="font-size:12.5px;color:var(--ink-2)">Metaharness with Pi local bridge (6 models) · Pick Pi → omlx/qwen4-35b-oq6e-mtp in T3 Code.</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:10px">
+                  <span style="font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">http://127.0.0.1:8000/v1</span>
+                  <span id="t3-status-badge" class="badge amber">● Needs sync</span>
+                </div>
+              </div>
+
+              <div class="section-cap" style="margin-top:14px">Provider Bridges in ~/.t3/userdata/settings.json</div>
+              <div class="t3-bridge-list">
+                <div class="t3-bridge-row">
+                  <div class="bridge-left">
+                    <span class="seg-dot" style="background:var(--green)"></span>
+                    <div>
+                      <div class="bridge-title-line">
+                        <span class="bridge-name">Pi (Local oMLX Bridge)</span>
+                        <span id="pi-bridge-count" class="badge green">● 6 local models</span>
+                      </div>
+                      <div id="pi-bridge-desc" class="bridge-desc">Bridges 6 local oMLX model(s) from ~/.pi/agent/models.json</div>
+                    </div>
+                  </div>
+                  <button class="btn-secondary btn-compact">Pi Settings →</button>
+                </div>
+                <div class="t3-bridge-row">
+                  <div class="bridge-left">
+                    <span class="seg-dot" style="background:var(--ink-3)"></span>
+                    <div>
+                      <div class="bridge-title-line">
+                        <span class="bridge-name muted">Codex CLI</span>
+                        <span style="font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">Enabled</span>
+                      </div>
+                      <div class="bridge-desc">Cloud-managed in ~/.codex/config.toml (untouched by Alloy)</div>
+                    </div>
+                  </div>
+                </div>
+                <div class="t3-bridge-row">
+                  <div class="bridge-left">
+                    <span class="seg-dot" style="background:var(--ink-3)"></span>
+                    <div>
+                      <div class="bridge-title-line">
+                        <span class="bridge-name muted">Claude Code</span>
+                        <span style="font-family:var(--font-mono);font-size:11px;color:var(--ink-3)">Disabled</span>
+                      </div>
+                      <div class="bridge-desc">Cloud-managed in Claude Code (use omlx launch claude for local CLI sessions)</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <button id="btn-sync-t3" class="btn-primary">Sync Local Catalog…</button>
+                <button class="btn-secondary">Test API</button>
+              </div>
+            </div>
+
+            <div class="alloy-card" style="margin-top:14px;padding:15px 22px;display:flex;align-items:center;justify-content:space-between">
+              <div>
+                <div style="font-size:14px;font-weight:650">Alloy MCP Server</div>
+                <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-3);margin-top:2px">13 stdio tools · inspect, tune, speed-check, and sync from any agent</div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <button class="btn-secondary btn-compact">› Details</button>
+                <button class="btn-secondary btn-compact" style="border-color:rgba(63,185,80,0.35);color:#56d364">✓ Verified</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Diff Preview Modal -->
+          <div id="diff-modal">
+            <div class="diff-sheet">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <div>
+                  <div style="font-size:15px;font-weight:650">Review Configuration Changes (sync)</div>
+                  <div style="font-size:12px;color:var(--ink-2);margin-top:2px">Backs up existing files (.pre-alloy.bak + .alloy.bak) before atomic write.</div>
+                </div>
+                <span class="badge green">WILL UPDATE</span>
+              </div>
+              <div class="diff-box">
+                <div style="color:var(--ink-3);margin-bottom:5px">~/.pi/agent/models.json</div>
+                <div class="d-rem">− "qwen4-35b-oq5e-mtp", "qwen3.5-35b-optiq-4bit", "qwen4-35b-unsloth-4bit"</div>
+                <div class="d-add" style="margin-top:4px">+ Synced 3 live local models (1M ctx · vision · thinking preserved)</div>
+                <div style="color:var(--ink-3);margin-top:6px">  defaultProvider &amp; cloud configs untouched</div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:9px">
+                <button class="btn-secondary btn-compact">Cancel</button>
+                <button id="btn-write-changes" class="btn-primary btn-compact">Write Changes</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== T3 CODE WINDOW ==================== -->
+    <div id="t3-win" class="mac-window">
+      <div class="t3-sidebar">
+        <div class="t3-sb-header">
+          <div class="traffic-lights"><div class="tl red"></div><div class="tl yellow"></div><div class="tl green"></div></div>
+          <div class="t3-brand">T3 <span>Code</span></div>
+          <div style="color:var(--ink-3);font-size:12px;letter-spacing:3px">← →</div>
+        </div>
+
+        <div class="t3-search">
+          <span style="display:inline-flex;align-items:center;gap:7px"><svg class="ico" style="width:13px;height:13px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>Search</span>
+          <span style="display:inline-flex;align-items:center;gap:10px"><svg class="ico" style="width:13px;height:13px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-7.5Z"/></svg><svg class="ico" style="width:13px;height:13px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M11.5 2.5 13.5 4.5 5.5 12.5H3.5v-2l8-8Z"/></svg></span>
+        </div>
+
+        <div class="t3-section-lbl"><span>Working</span><span>1 ⌄</span></div>
+
+        <div class="t3-thread-item active">
+          <div class="t3-th-meta"><span>my-api</span><span id="t3-sb-status" style="color:#7c9ac4">Ready</span></div>
+          <div class="t3-th-title">Fix catalog pagination edge case</div>
+          <div class="t3-th-foot"><span style="display:inline-flex;align-items:center;gap:5px"><svg class="ico" style="width:11px;height:11px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="8" rx="1.2"/><path d="M1 13h14"/></svg>MacBook Pro</span><span class="pi-glyph">π</span></div>
+        </div>
+
+        <div class="t3-section-lbl" style="margin-top:8px"><span>Settled</span><span>14 ⌄</span></div>
+
+        <div class="t3-thread-item">
+          <div class="t3-th-meta"><span>my-api</span><span>2h</span></div>
+          <div class="t3-th-title" style="color:var(--ink-2)">Add NDJSON stream parser tests</div>
+          <div class="t3-th-foot"><span style="display:inline-flex;align-items:center;gap:5px"><svg class="ico" style="width:11px;height:11px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="8" rx="1.2"/><path d="M1 13h14"/></svg>MacBook Pro</span><span class="pi-glyph">π</span></div>
+        </div>
+        <div class="t3-thread-item">
+          <div class="t3-th-meta"><span>web-app</span><span>5h</span></div>
+          <div class="t3-th-title" style="color:var(--ink-2)">Audit UTF-8 byte offsets in Rust</div>
+          <div class="t3-th-foot"><span style="display:inline-flex;align-items:center;gap:5px"><svg class="ico" style="width:11px;height:11px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="8" rx="1.2"/><path d="M1 13h14"/></svg>MacBook Pro</span><span style="font-size:11px;color:var(--ink-3)">◎</span></div>
+        </div>
+        <div class="t3-thread-item">
+          <div class="t3-th-meta"><span>web-app</span><span>1d</span></div>
+          <div class="t3-th-title" style="color:var(--ink-2)">Profile SQLite write lock retry</div>
+          <div class="t3-th-foot"><span style="display:inline-flex;align-items:center;gap:5px"><svg class="ico" style="width:11px;height:11px" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="8" rx="1.2"/><path d="M1 13h14"/></svg>MacBook Pro</span><span style="font-size:11px;color:var(--ink-3)">◎</span></div>
+        </div>
+
+        <div class="t3-sb-bottom">
+          <span>⚙</span><span>⑂</span><span>◎</span><span>⫫</span><span>↑</span>
+        </div>
+      </div>
+
+      <div class="t3-main">
+        <div class="t3-topbar">
+          <div class="t3-crumb">
+            <span class="t3-crumb-proj">my-api</span>
+            <span style="color:var(--ink-3)">/</span>
+            <span class="t3-crumb-title">Fix catalog pagination edge case</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;color:var(--ink-3);font-size:12px">
+            <span class="badge green" style="font-size:11px">● Local oMLX via Pi</span>
+            <span>☰</span>
+          </div>
+        </div>
+
+        <div class="t3-chat-area">
+          <div id="t3-user-msg" class="t3-user-msg">
+            Fix catalog pagination so it yields items on the final page, then run the unit test suite.
+          </div>
+
+          <div id="t3-assistant-stream" class="t3-assistant-stream">
+            <div id="t3-work-hdr" class="t3-work-hdr">Working for 1s</div>
+            <div id="t3-step-1" class="t3-step-line" style="opacity:0"><span>⚒</span><span>Read <code style="font-family:var(--font-mono);color:var(--ink-1)">src/catalog.py</code> and <code style="font-family:var(--font-mono);color:var(--ink-1)">tests/test_catalog.py</code></span></div>
+            <div id="t3-step-2" class="t3-step-line" style="opacity:0"><span>✎</span><span>Patched cursor boundary check in <code style="font-family:var(--font-mono);color:var(--ink-1)">iter_pages()</code></span></div>
+            <div id="t3-step-3" class="t3-step-line" style="opacity:0"><span style="color:var(--green)">✓</span><span style="color:#d4d4d8">Ran <code style="font-family:var(--font-mono)">python3 -m unittest</code> — 12/12 passed</span></div>
+
+            <div id="t3-code-wrap" style="opacity:0">
+              <div class="t3-code-block"><span class="tok-kw">def</span> <span class="tok-fn">iter_pages</span>(client, cursor=<span class="tok-kw">None</span>):
+    <span class="tok-kw">while</span> <span class="tok-kw">True</span>:
+        page = client.fetch(cursor=cursor)
+        <span class="tok-kw">yield from</span> page.items          <span class="tok-cmt"># emit final page before stopping</span>
+        <span class="tok-kw">if not</span> page.next_cursor:
+            <span class="tok-kw">break</span>
+        cursor = page.next_cursor</div>
+              <div class="t3-local-foot" style="margin-top:8px">
+                <strong>93.5 tok/s</strong> · 0.14s warm TTFT · 1M context · 100% local on Apple Silicon
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- T3 Model Picker Popover -->
+        <div id="t3-picker-menu">
+          <div class="picker-group-lbl">Pi · Local oMLX (~/.pi/agent)</div>
+          <div id="picker-opt-q6" class="picker-opt">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="pi-glyph">π</span>
+              <div>
+                <div style="font-weight:600">omlx/qwen4-35b-oq6e-mtp</div>
+                <div class="picker-opt-sub">1M ctx · Vision · High thinking</div>
+              </div>
+            </div>
+            <span style="font-family:var(--font-mono);font-size:11px;color:var(--green)">Loaded</span>
+          </div>
+          <div class="picker-opt">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="pi-glyph" style="opacity:0.7">π</span>
+              <div>
+                <div>omlx/qwen4-35b-oq4e-mtp</div>
+                <div class="picker-opt-sub">1M ctx · Vision</div>
+              </div>
+            </div>
+          </div>
+          <div class="picker-opt">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="pi-glyph" style="opacity:0.7">π</span>
+              <div>
+                <div>omlx/inkling-2-mini-oq4e-mtp</div>
+                <div class="picker-opt-sub">1M ctx · Compact reasoning</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- T3 Bottom Floating Composer -->
+        <div class="t3-composer-wrap">
+          <div class="t3-composer">
+            <div id="t3-input-text" class="t3-input-text">
+              <span class="t3-placeholder">Ask anything. @ files, $ skills, / commands</span>
+            </div>
+            <div class="t3-composer-bar">
+              <svg class="ico" style="width:15px;height:15px;color:var(--ink-3)" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M11.8 4.8 6.3 10.3a1.8 1.8 0 0 1-2.5-2.5l6-6a3 3 0 0 1 4.2 4.2l-6.2 6.2a4.2 4.2 0 0 1-6-6L7.5 2.5"/></svg>
+              <div class="t3-comp-right">
+                <div id="t3-model-pill" class="t3-model-pill">
+                  <span style="color:var(--ink-3)">◎</span>
+                  <span id="t3-model-pill-txt">Select model</span>
+                  <span style="font-size:10px;color:var(--ink-3)">⌄</span>
+                </div>
+                <svg class="ico" style="width:14px;height:14px;color:var(--ink-3)" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="5.5" y="2" width="5" height="8" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5"/></svg>
+                <div id="t3-send-btn" class="t3-send-btn">↑</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Live Alloy Telemetry PiP outside Camera Rig (Broadcast Telemetry Bug) -->
+  </div>
+
+  <div id="live-alloy-pip">
+    <div class="status-dot ready"></div>
+    <div>
+      <div style="font-size:11.5px;font-weight:600;color:var(--ink-1)">Alloy · Generating</div>
+      <div style="font-family:var(--font-mono);font-size:11px;color:var(--ink-2)"><span id="pip-tps">93.5</span> tok/s · 30.1 / 48 GiB</div>
+    </div>
+    <svg width="78" height="24" viewBox="0 0 78 24">
+      <path id="pip-spark" d="M 2 18 L 76 18" fill="none" stroke="#7c9ac4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  </div>
+
+  <!-- End Card -->
+  <div id="end-card">
+    <div class="end-title">Alloy</div>
+    <div class="end-sub">Local MLX coding models on Apple Silicon — ready for T3 Code, Pi, Codex CLI, OpenCode, and Claude Code.</div>
+    <div class="end-cmd">curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash</div>
+    <div class="end-url">github.com/xdanny/alloy</div>
+  </div>
+
+  <!-- Precision macOS Pointer + Click Ripple -->
+  <div id="ripple"></div>
+  <svg id="cursor" width="24" height="28" viewBox="0 0 24 28">
+    <path d="M2 2 L2 21.5 L7.2 16.8 L11.4 25 L14.4 23.5 L10.2 15.4 L17.4 15.4 Z"
+          fill="#ffffff" stroke="#0b0b0d" stroke-width="1.8" stroke-linejoin="round" />
+  </svg>
+
+  <div id="timeline-track"><div id="timeline-fill"></div></div>
+</div>
+
+<script>
+(() => {
+  const DURATION = 24.0;
+
+  // Easing & math helpers
+  const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a));
+  const easeOutCubic = t => 1 - Math.pow(1 - clamp(t), 3);
+  const easeInOutCubic = t => {
+    t = clamp(t);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  };
+  const easeOutQuart = t => 1 - Math.pow(1 - clamp(t), 4);
+
+  // DOM refs
+  const camera = document.getElementById("camera");
+  const hud = document.getElementById("director-hud");
+  const hudNum = document.getElementById("hud-step-num");
+  const hudCap = document.getElementById("hud-caption");
+  const timelineFill = document.getElementById("timeline-fill");
+  const alloyWin = document.getElementById("alloy-win");
+  const t3Win = document.getElementById("t3-win");
+  const endCard = document.getElementById("end-card");
+  const cursor = document.getElementById("cursor");
+  const ripple = document.getElementById("ripple");
+
+  const navModels = document.getElementById("nav-models");
+  const navConnect = document.getElementById("nav-connect");
+  const alloyTbTitle = document.getElementById("alloy-tb-title");
+  const tbDot = document.getElementById("tb-status-dot");
+  const tbText = document.getElementById("tb-status-text");
+  const libList = document.getElementById("alloy-lib-list");
+  const libCount = document.getElementById("lib-count");
+  const sbQ6Dot = document.getElementById("sb-q6-dot");
+  const sbMemText = document.getElementById("sb-mem-text");
+  const sbMemFill = document.getElementById("sb-mem-fill");
+
+  const screenOffline = document.getElementById("alloy-offline");
+  const offlineIdle = document.getElementById("offline-idle-group");
+  const offlineStarting = document.getElementById("offline-starting-group");
+  const startSpinner = document.getElementById("start-spinner");
+  const screenModels = document.getElementById("alloy-models");
+  const screenConnect = document.getElementById("alloy-connect");
+
+  const heroBadge = document.getElementById("hero-loaded-badge");
+  const btnLoad = document.getElementById("btn-load-model");
+  const ringArc = document.getElementById("ring-arc");
+  const ringCaption = document.getElementById("ring-caption");
+
+  const driftBanner = document.getElementById("drift-banner");
+  const diffModal = document.getElementById("diff-modal");
+  const tabDotT3 = document.getElementById("tab-dot-t3");
+  const tabDotPi = document.getElementById("tab-dot-pi");
+  const t3StatusBadge = document.getElementById("t3-status-badge");
+  const t3CardSub = document.getElementById("t3-card-sub");
+  const piBridgeCount = document.getElementById("pi-bridge-count");
+  const piBridgeDesc = document.getElementById("pi-bridge-desc");
+  const btnSyncT3 = document.getElementById("btn-sync-t3");
+
+  const t3PickerMenu = document.getElementById("t3-picker-menu");
+  const pickerOptQ6 = document.getElementById("picker-opt-q6");
+  const t3ModelPill = document.getElementById("t3-model-pill");
+  const t3InputText = document.getElementById("t3-input-text");
+  const t3SendBtn = document.getElementById("t3-send-btn");
+  const t3UserMsg = document.getElementById("t3-user-msg");
+  const t3Assistant = document.getElementById("t3-assistant-stream");
+  const t3WorkHdr = document.getElementById("t3-work-hdr");
+  const t3Step1 = document.getElementById("t3-step-1");
+  const t3Step2 = document.getElementById("t3-step-2");
+  const t3Step3 = document.getElementById("t3-step-3");
+  const t3CodeWrap = document.getElementById("t3-code-wrap");
+  const t3SbStatus = document.getElementById("t3-sb-status");
+  const livePip = document.getElementById("live-alloy-pip");
+  const pipTps = document.getElementById("pip-tps");
+  const pipSpark = document.getElementById("pip-spark");
+
+  const PROMPT_TEXT = "Fix catalog pagination so it yields items on the final page, then run the unit test suite.";
+
+  // Keyframed camera helper: returns { scale, tx, ty }
+  function evalCamera(t) {
+    const keys = [
+      { t: 0.0,  s: 1.00, x: 0,    y: 0   },
+      { t: 1.1,  s: 1.00, x: 0,    y: 0   },
+      { t: 2.1,  s: 1.12, x: -70,  y: -24 }, // focus Start Server
+      { t: 3.6,  s: 1.00, x: 0,    y: 0   }, // settle on Ready + Models
+      { t: 4.8,  s: 1.00, x: 0,    y: 0   },
+      { t: 5.9,  s: 1.14, x: -95,  y: 72  }, // focus Load Model + Memory Ring
+      { t: 7.7,  s: 1.10, x: -90,  y: 65  }, // hold Loaded celebration
+      { t: 8.8,  s: 1.00, x: 0,    y: 0   },
+      { t: 10.3, s: 1.00, x: 0,    y: 0   },
+      { t: 11.4, s: 1.10, x: -75,  y: 55  }, // focus Drift Banner + Pi Bridge
+      { t: 12.9, s: 1.02, x: -20,  y: 12  }, // synced emerald badge
+      { t: 13.8, s: 1.00, x: 0,    y: 0   }, // transition into T3 Code
+      { t: 15.0, s: 1.00, x: 0,    y: 0   },
+      { t: 16.0, s: 1.18, x: -160, y: -155}, // push into T3 composer + Pi model picker
+      { t: 17.3, s: 1.14, x: -120, y: -135}, // typing prompt
+      { t: 18.8, s: 1.02, x: -10,  y: -12 }, // frame full T3 stream + Alloy live PiP
+      { t: 21.7, s: 1.00, x: 0,    y: 0   },
+      { t: 24.0, s: 1.00, x: 0,    y: 0   },
+    ];
+    for (let i = 0; i < keys.length - 1; i++) {
+      const a = keys[i], b = keys[i + 1];
+      if (t >= a.t && t <= b.t) {
+        const p = easeInOutCubic((t - a.t) / (b.t - a.t));
+        return { s: lerp(a.s, b.s, p), x: lerp(a.x, b.x, p), y: lerp(a.y, b.y, p) };
+      }
+    }
+    return { s: 1, x: 0, y: 0 };
+  }
+
+  // Auto-measure exact target button centers in unzoomed stage space (1600x900)
+  function centerOf(el, fallback) {
+    if (!el) return fallback;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return fallback;
+    return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+  }
+
+  let TARGETS = null;
+  function ensureTargets() {
+    if (TARGETS) return TARGETS;
+    // Measure each element while windows/screens are in identity transform
+    const prevCam = camera.style.transform;
+    const prevAlloy = alloyWin.style.transform;
+    const prevT3 = t3Win.style.transform;
+    camera.style.transform = "none";
+    alloyWin.style.transform = "none";
+    t3Win.style.transform = "none";
+    TARGETS = {
+      startServer: centerOf(document.getElementById("btn-start-server"), { x: 855, y: 540 }),
+      loadModel: centerOf(document.getElementById("btn-load-model"), { x: 585, y: 356 }),
+      navConnect: centerOf(document.getElementById("nav-connect"), { x: 326, y: 266 }),
+      syncAll: centerOf(document.getElementById("btn-sync-all"), { x: 1218, y: 277 }),
+      writeChanges: centerOf(document.getElementById("btn-write-changes"), { x: 1142, y: 556 }),
+      t3ModelPill: centerOf(document.getElementById("t3-model-pill"), { x: 1168, y: 760 }),
+      pickerQ6: centerOf(document.getElementById("picker-opt-q6"), { x: 1110, y: 560 }),
+      t3Input: centerOf(document.getElementById("t3-input-text"), { x: 760, y: 720 }),
+      t3Send: centerOf(document.getElementById("t3-send-btn"), { x: 1310, y: 760 }),
+    };
+    camera.style.transform = prevCam;
+    alloyWin.style.transform = prevAlloy;
+    t3Win.style.transform = prevT3;
+    return TARGETS;
+  }
+
+  // Keyframed cursor in stage coordinates (1600x900)
+  function evalCursor(t) {
+    const T = ensureTargets();
+    const pts = [
+      { t: 0.0,   x: 1120,             y: 690,             op: 0 },
+      { t: 0.9,   x: 1120,             y: 690,             op: 1 },
+      { t: 2.05,  x: T.startServer.x,  y: T.startServer.y, op: 1 },
+      { t: 4.7,   x: T.startServer.x,  y: T.startServer.y, op: 1 },
+      { t: 5.75,  x: T.loadModel.x,    y: T.loadModel.y,   op: 1 },
+      { t: 8.6,   x: T.loadModel.x,    y: T.loadModel.y,   op: 1 },
+      { t: 9.5,   x: T.navConnect.x,   y: T.navConnect.y,  op: 1 },
+      { t: 10.3,  x: T.navConnect.x,   y: T.navConnect.y,  op: 1 },
+      { t: 11.4,  x: T.syncAll.x,      y: T.syncAll.y,     op: 1 },
+      { t: 12.25, x: T.writeChanges.x, y: T.writeChanges.y,op: 1 },
+      { t: 13.7,  x: T.writeChanges.x, y: T.writeChanges.y,op: 1 },
+      { t: 15.55, x: T.t3ModelPill.x,  y: T.t3ModelPill.y, op: 1 },
+      { t: 16.55, x: T.pickerQ6.x,     y: T.pickerQ6.y,    op: 1 },
+      { t: 17.3,  x: T.t3Input.x - 120,y: T.t3Input.y,     op: 1 },
+      { t: 18.45, x: T.t3Send.x,       y: T.t3Send.y,      op: 1 },
+      { t: 20.4,  x: T.t3Send.x + 28,  y: T.t3Send.y + 18, op: 0.7 },
+      { t: 21.5,  x: T.t3Send.x + 28,  y: T.t3Send.y + 18, op: 0 },
+      { t: 24.0,  x: T.t3Send.x + 28,  y: T.t3Send.y + 18, op: 0 },
+    ];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      if (t >= a.t && t <= b.t) {
+        const p = easeInOutCubic((t - a.t) / (b.t - a.t));
+        return { x: lerp(a.x, b.x, p), y: lerp(a.y, b.y, p), op: lerp(a.op, b.op, p) };
+      }
+    }
+    return { x: 800, y: 450, op: 0 };
+  }
+
+  const CLICKS = [2.15, 5.85, 9.60, 11.50, 12.35, 15.65, 16.65, 18.55];
+
+  function renderFrame(tRaw) {
+    const t = clamp(tRaw, 0, DURATION);
+    timelineFill.style.width = `${(t / DURATION) * 100}%`;
+
+    // 1. Director HUD
+    if (t < 4.5) {
+      hudNum.textContent = "1 / 4";
+      hudCap.textContent = "Start oMLX directly in Alloy — auto 48 GB guard, preserves model_settings.json";
+    } else if (t < 8.9) {
+      hudNum.textContent = "2 / 4";
+      hudCap.textContent = "Load Qwen4 35B oQ6e — 30.1 GiB RAM with automatic PLE SSD offload";
+    } else if (t < 13.8) {
+      hudNum.textContent = "3 / 4";
+      hudCap.textContent = "Connect T3 Code via its Pi bridge — syncs local models, leaves cloud configs intact";
+    } else {
+      hudNum.textContent = "4 / 4";
+      hudCap.textContent = "Pick Pi → omlx/qwen4-35b-oq6e-mtp in T3 Code and code at 93.5 tok/s locally";
+    }
+    const hudOp = t < 0.4 ? easeOutCubic(t / 0.4) : (t > 21.4 ? 1 - easeInOutCubic(invLerp(21.4, 22.1, t)) : 1);
+    hud.style.opacity = hudOp.toFixed(3);
+
+    // 2. Camera Rig
+    const cam = evalCamera(t);
+    camera.style.transform = `translate(${cam.x.toFixed(2)}px, ${cam.y.toFixed(2)}px) scale(${cam.s.toFixed(4)})`;
+
+    // 3. Alloy Window entrance & transition to background left during Beat 4
+    const enterP = easeOutQuart(invLerp(0.0, 0.85, t));
+    const cutP = easeInOutCubic(invLerp(13.8, 15.0, t));
+    const alloyDimP = easeOutCubic(invLerp(13.8, 14.35, t));
+    const t3AppearP = easeOutCubic(invLerp(13.9, 14.4, t));
+    const endFade = easeInOutCubic(invLerp(21.5, 22.3, t));
+
+    const alloyTx = lerp(0, -340, cutP);
+    const alloyTy = lerp(26, 0, enterP);
+    const alloyScale = lerp(0.94, 1.0, enterP) * lerp(1.0, 0.82, cutP);
+    const alloyOp = enterP * lerp(1.0, 0.22, alloyDimP) * (1 - endFade);
+    alloyWin.style.transform = `translate(${alloyTx.toFixed(2)}px, ${alloyTy.toFixed(2)}px) scale(${alloyScale.toFixed(4)})`;
+    alloyWin.style.opacity = alloyOp.toFixed(3);
+
+    // 4. Alloy Internal States
+    if (t < 2.18) {
+      tbDot.className = "status-dot";
+      tbText.textContent = "Offline";
+      offlineIdle.style.display = "flex";
+      offlineStarting.style.display = "none";
+      libList.style.opacity = "0.25";
+    } else if (t < 3.65) {
+      tbDot.className = "status-dot starting";
+      const pulse = 0.45 + 0.55 * Math.abs(Math.sin((t - 2.18) * 6.5));
+      tbDot.style.opacity = pulse.toFixed(2);
+      tbText.textContent = "Starting";
+      offlineIdle.style.display = "none";
+      offlineStarting.style.display = "flex";
+      startSpinner.style.transform = `rotate(${((t - 2.18) * 420) % 360}deg)`;
+      libList.style.opacity = "0.4";
+    } else {
+      tbDot.className = "status-dot ready";
+      tbDot.style.opacity = "1";
+      tbText.textContent = "Ready";
+      libList.style.opacity = "1";
+    }
+
+    // Screen crossfades inside Alloy
+    const showModels = easeOutCubic(invLerp(3.65, 4.15, t));
+    const showConnect = easeOutCubic(invLerp(9.62, 9.95, t));
+    screenOffline.style.opacity = (1 - showModels).toFixed(3);
+    screenModels.style.opacity = (showModels * (1 - showConnect)).toFixed(3);
+    screenConnect.style.opacity = showConnect.toFixed(3);
+
+    if (t >= 9.62) {
+      navModels.classList.remove("active");
+      navConnect.classList.add("active");
+      alloyTbTitle.textContent = "Connect";
+    } else {
+      navModels.classList.add("active");
+      navConnect.classList.remove("active");
+      alloyTbTitle.textContent = "Models";
+    }
+
+    // Load Model progress animation (5.88s -> 7.45s)
+    const loadP = easeInOutCubic(invLerp(5.88, 7.45, t));
+    const isLoaded = t >= 7.45;
+    const isLoading = t >= 5.88 && t < 7.45;
+    const memUsed = t < 3.65 ? 0.0 : lerp(0.4, 30.1, loadP);
+    sbMemText.textContent = `${memUsed.toFixed(1)} / 48 GiB`;
+    sbMemFill.style.width = `${Math.max(1.2, (memUsed / 48) * 100).toFixed(1)}%`;
+
+    if (isLoading) {
+      btnLoad.innerHTML = `<span class="mini-spinner" style="transform:rotate(${((t - 5.88) * 540) % 360}deg)"></span> Loading…`;
+      heroBadge.className = "badge";
+      heroBadge.textContent = "Loading…";
+      ringArc.setAttribute("stroke", "#7c9ac4");
+      ringArc.setAttribute("stroke-dashoffset", (289.03 * (1 - 0.627 * loadP)).toFixed(2));
+      ringCaption.textContent = "Loading weights into unified memory…";
+    } else if (isLoaded) {
+      btnLoad.innerHTML = `<svg class="ico" style="width:13px;height:13px" viewBox="0 0 16 16" fill="currentColor"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5l-3 2.5v-2.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z"/></svg>Open in Chat`;
+      heroBadge.className = "badge green";
+      heroBadge.textContent = "Loaded";
+      sbQ6Dot.className = "alloy-m-dot loaded";
+      libCount.textContent = "LIBRARY 1/3";
+      ringArc.setAttribute("stroke", "#7c9ac4");
+      ringArc.setAttribute("stroke-dashoffset", (289.03 * (1 - 0.627)).toFixed(2));
+      ringCaption.textContent = "Active in unified memory";
+    } else {
+      btnLoad.innerHTML = `<svg class="ico" style="width:13px;height:13px" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/></svg>Load Model`;
+      heroBadge.className = "badge";
+      heroBadge.textContent = "Not loaded";
+      sbQ6Dot.className = "alloy-m-dot";
+      libCount.textContent = "LIBRARY 0/3";
+      ringArc.setAttribute("stroke", "#71717a");
+      ringArc.setAttribute("stroke-dashoffset", (289.03 * (1 - 0.627)).toFixed(2));
+      ringCaption.textContent = "Est. RAM after loading";
+    }
+
+    // Connect Drift -> Diff Modal -> Synced state (11.52s -> 12.42s)
+    const modalOpen = easeOutCubic(invLerp(11.52, 11.75, t)) * (1 - easeOutCubic(invLerp(12.36, 12.56, t)));
+    diffModal.style.opacity = modalOpen.toFixed(3);
+    const synced = t >= 12.45;
+    const collapseP = easeInOutCubic(invLerp(12.48, 12.90, t));
+    if (synced) {
+      driftBanner.style.maxHeight = `${lerp(66, 0, collapseP).toFixed(1)}px`;
+      driftBanner.style.opacity = (1 - collapseP).toFixed(3);
+      driftBanner.style.marginBottom = `${lerp(16, 0, collapseP).toFixed(1)}px`;
+      driftBanner.style.paddingTop = `${lerp(12, 0, collapseP).toFixed(1)}px`;
+      driftBanner.style.paddingBottom = `${lerp(12, 0, collapseP).toFixed(1)}px`;
+      driftBanner.style.borderWidth = collapseP > 0.8 ? "0px" : "1px";
+      tabDotT3.style.background = "var(--green)";
+      tabDotPi.style.background = "var(--green)";
+      t3StatusBadge.className = "badge green";
+      t3StatusBadge.textContent = "● Pi bridge active";
+      t3CardSub.textContent = "Metaharness with Pi local bridge (3 models) · Pick Pi → omlx/qwen4-35b-oq6e-mtp in T3 Code.";
+      piBridgeCount.textContent = "● 3 local models";
+      piBridgeDesc.textContent = "Bridges 3 local oMLX model(s) from ~/.pi/agent/models.json";
+      btnSyncT3.textContent = "Review T3 Bridge Config…";
+    } else {
+      driftBanner.style.maxHeight = "66px";
+      driftBanner.style.opacity = "1";
+      driftBanner.style.marginBottom = "16px";
+      driftBanner.style.paddingTop = "12px";
+      driftBanner.style.paddingBottom = "12px";
+      driftBanner.style.borderWidth = "1px";
+      tabDotT3.style.background = "var(--amber)";
+      tabDotPi.style.background = "var(--amber)";
+      t3StatusBadge.className = "badge amber";
+      t3StatusBadge.textContent = "● Needs sync";
+      t3CardSub.textContent = "Metaharness with Pi local bridge (6 models) · Pick Pi → omlx/qwen4-35b-oq6e-mtp in T3 Code.";
+      piBridgeCount.textContent = "● 6 local models";
+      piBridgeDesc.textContent = "Bridges 6 local oMLX model(s) from ~/.pi/agent/models.json";
+      btnSyncT3.textContent = "Sync Local Catalog…";
+    }
+
+    // 5. T3 Code Window Entrance & Interactive Flow (13.8s -> 21.8s)
+    const t3Tx = lerp(380, 0, cutP);
+    const t3Scale = lerp(0.92, 1.0, cutP);
+    const t3Op = t3AppearP * (1 - endFade);
+    t3Win.style.transform = `translate(${t3Tx.toFixed(2)}px, 0px) scale(${t3Scale.toFixed(4)})`;
+    t3Win.style.opacity = t3Op.toFixed(3);
+
+    // Picker menu open (15.68s -> 16.70s)
+    const pickerOp = easeOutCubic(invLerp(15.68, 15.88, t)) * (1 - easeOutCubic(invLerp(16.68, 16.84, t)));
+    t3PickerMenu.style.opacity = pickerOp.toFixed(3);
+    t3PickerMenu.style.transform = `translateY(${lerp(8, 0, easeOutCubic(invLerp(15.68, 15.88, t))).toFixed(1)}px)`;
+    pickerOptQ6.className = (t >= 16.15 && t <= 16.85) ? "picker-opt hover" : "picker-opt";
+
+    if (t >= 16.68) {
+      t3ModelPill.innerHTML = `<span class="pi-glyph">π</span><span>omlx/qwen4-35b-oq6e-mtp</span><span style="color:var(--ink-3)">High</span>`;
+    } else {
+      t3ModelPill.innerHTML = `<span style="color:var(--ink-3)">◎</span><span>Select model</span><span style="font-size:10px;color:var(--ink-3)">⌄</span>`;
+    }
+
+    // Prompt typing (17.20s -> 18.35s) & submit (18.58s)
+    if (t < 17.20 || t >= 18.58) {
+      t3InputText.innerHTML = `<span class="t3-placeholder">Ask anything. @ files, $ skills, / commands</span>`;
+    } else {
+      const chars = Math.floor(invLerp(17.20, 18.35, t) * PROMPT_TEXT.length);
+      t3InputText.innerHTML = `${PROMPT_TEXT.slice(0, chars)}<span class="t3-caret"></span>`;
+    }
+
+    const sent = t >= 18.58;
+    t3SendBtn.style.background = (sent && t < 20.9) ? "#e5484d" : "var(--indigo)";
+    t3SendBtn.textContent = (sent && t < 20.9) ? "■" : "↑";
+    t3SbStatus.textContent = (sent && t < 20.9) ? "Working" : (t >= 20.9 ? "✓ Done" : "Ready");
+    t3SbStatus.style.color = t >= 20.9 ? "var(--green)" : "#7c9ac4";
+
+    t3UserMsg.style.opacity = easeOutCubic(invLerp(18.58, 18.82, t)).toFixed(3);
+    t3UserMsg.style.transform = `translateY(${lerp(10, 0, easeOutCubic(invLerp(18.58, 18.82, t))).toFixed(1)}px)`;
+
+    t3Assistant.style.opacity = easeOutCubic(invLerp(18.78, 19.0, t)).toFixed(3);
+    t3WorkHdr.textContent = t < 20.9 ? `Working for ${Math.max(1, Math.floor((t - 18.6) * 1.4))}s` : "Completed in 2.3s · local oMLX";
+    t3Step1.style.opacity = easeOutCubic(invLerp(18.95, 19.20, t)).toFixed(3);
+    t3Step2.style.opacity = easeOutCubic(invLerp(19.45, 19.72, t)).toFixed(3);
+    t3Step3.style.opacity = easeOutCubic(invLerp(20.00, 20.28, t)).toFixed(3);
+    t3CodeWrap.style.opacity = easeOutCubic(invLerp(20.30, 20.75, t)).toFixed(3);
+    t3CodeWrap.style.transform = `translateY(${lerp(8, 0, easeOutCubic(invLerp(20.30, 20.75, t))).toFixed(1)}px)`;
+
+    // Live Alloy Telemetry PiP during T3 streaming (18.7s -> 21.6s)
+    const pipOp = easeOutCubic(invLerp(18.70, 19.10, t)) * (1 - endFade);
+    livePip.style.opacity = pipOp.toFixed(3);
+    if (pipOp > 0.01) {
+      const tps = 92.8 + Math.sin(t * 9.0) * 1.6 + Math.cos(t * 4.3) * 0.8;
+      pipTps.textContent = tps.toFixed(1);
+      let d = "";
+      for (let i = 0; i <= 18; i++) {
+        const px = 2 + i * 4.1;
+        const phase = (t * 6.0) + i * 0.45;
+        const py = 12 - Math.sin(phase) * 5.2 - Math.cos(phase * 0.6) * 2.4;
+        d += (i === 0 ? "M " : " L ") + `${px.toFixed(1)} ${py.toFixed(1)}`;
+      }
+      pipSpark.setAttribute("d", d);
+    }
+
+    // 6. End Card (21.9s -> 24.0s)
+    const endP = easeOutCubic(invLerp(21.9, 22.6, t));
+    endCard.style.opacity = endP.toFixed(3);
+    endCard.style.transform = `scale(${lerp(0.96, 1.0, endP).toFixed(4)})`;
+
+    // 7. Pointer + Click Ripple (in stage space, adjusted with camera so clicks land accurately on screen)
+    const cur = evalCursor(t);
+    // Transform logical stage coordinates through camera rig so cursor aligns with zoomed targets
+    const cx = 800 + (cur.x - 800) * cam.s + cam.x;
+    const cy = 450 + (cur.y - 450) * cam.s + cam.y;
+    cursor.style.transform = `translate(${cx.toFixed(2)}px, ${cy.toFixed(2)}px)`;
+    cursor.style.opacity = cur.op.toFixed(3);
+
+    let ripOp = 0, ripScale = 0.2;
+    for (const ct of CLICKS) {
+      if (t >= ct && t <= ct + 0.34) {
+        const rp = (t - ct) / 0.34;
+        ripScale = lerp(0.25, 1.45, easeOutCubic(rp));
+        ripOp = (1 - rp) * 0.85;
+        break;
+      }
+    }
+    ripple.style.left = `${cx.toFixed(2)}px`;
+    ripple.style.top = `${cy.toFixed(2)}px`;
+    ripple.style.transform = `translate(-50%, -50%) scale(${ripScale.toFixed(3)})`;
+    ripple.style.opacity = ripOp.toFixed(3);
+  }
+
+  window.renderFrame = renderFrame;
+  window.DEMO_DURATION = DURATION;
+
+  // Auto-play in browser unless ?render=1 or window.__RENDER_MODE__ is set
+  const params = new URLSearchParams(window.location.search);
+  renderFrame(0);
+  if (params.get("render") !== "1" && !window.__RENDER_MODE__) {
+    let start = null;
+    function loop(ts) {
+      if (start === null) start = ts;
+      const elapsed = ((ts - start) / 1000) % DURATION;
+      renderFrame(elapsed);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>

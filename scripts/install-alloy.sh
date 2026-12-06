@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Clean one-command macOS installer for Alloy.app + alloy CLI + shared model library (~/.omlx/models).
 # Works both from a local git clone (`./scripts/install-alloy.sh`) and piped directly from GitHub:
-#   curl -fsSL https://raw.githubusercontent.com/xdanny/codex-mlx-bench/main/scripts/install-alloy.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash
 set -euo pipefail
 
-REPO_URL="${ALLOY_REPO_URL:-https://github.com/xdanny/codex-mlx-bench.git}"
+REPO_URL="${ALLOY_REPO_URL:-https://github.com/xdanny/alloy.git}"
 DEFAULT_INSTALL_ROOT="${ALLOY_HOME:-$HOME/.local/share/alloy}"
 OPEN_AFTER=false
 INSTALL_CLI=true
@@ -88,6 +88,7 @@ case "$REPO_DIR" in
             --include='/scripts/***' \
             --include='/pyproject.toml' \
             --include='/uv.lock' \
+            --include='/LICENSE' \
             --include='/README.md' \
             --exclude='*' \
             "$REPO_DIR/" "$RUNTIME_DIR/"
