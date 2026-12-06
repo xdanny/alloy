@@ -62,6 +62,7 @@ final class TelemetryStore {
     private var cacheWindow: [(date: Date, cached: Int64, prompt: Int64)] = []
     private var swapHistory = RingBuffer<Int64>(capacity: 30)
     private var seriesCounter = 0
+    private var connectionGeneration: UInt64 = 0
     private var tasks: [Task<Void, Never>] = []
     private var lastNonZeroDecode: Double?
     private var lastNonZeroPrefill: Double?
@@ -83,6 +84,19 @@ final class TelemetryStore {
         tasks.append(Task { [weak self] in await self?.modelsLoop() })
         tasks.append(Task { [weak self] in await self?.benchLoop() })
         tasks.append(Task { [weak self] in await self?.systemLoop() })
+    }
+
+    /// Invalidate in-flight polls when switching host/port/API key so stale responses cannot overwrite new state.
+    func resetConnection() {
+        connectionGeneration &+= 1
+        health = nil
+        stats = nil
+        models = []
+        benchActive = nil
+        reachable = false
+        lastError = nil
+        prevSample = nil
+        markIdle()
     }
 
     /// Force an immediate refresh of everything (⌘R on Serve, after mutations).
@@ -136,13 +150,28 @@ final class TelemetryStore {
 
     @discardableResult
     private func pollLive() async -> Bool {
+        let gen = connectionGeneration
         do {
             let h = try await client.health()
+            guard gen == connectionGeneration, !Task.isCancelled else { return false }
             health = h
-            reachable = h.isHealthy || h.status == "starting"
-            lastHealthyAt = Date()
-            if reachable { startingSince = nil; failure = nil }
+            let st = h.status.lowercased()
+            let preloading = st == "loading" || st == "starting"
+            reachable = h.isHealthy || preloading
+            if h.isHealthy {
+                lastHealthyAt = Date()
+                startingSince = nil
+                failure = nil
+            } else if preloading {
+                failure = nil
+                if startingSince == nil { startingSince = Date() }
+            }
+        } catch is CancellationError {
+            return false
+        } catch OMLXError.cancelled {
+            return false
         } catch {
+            guard gen == connectionGeneration, !Task.isCancelled else { return false }
             reachable = false
             health = nil
             stats = nil
@@ -153,9 +182,15 @@ final class TelemetryStore {
         }
         do {
             let s = try await client.stats()
+            guard gen == connectionGeneration, !Task.isCancelled else { return false }
             ingest(stats: s)
             lastError = nil
+        } catch is CancellationError {
+            return false
+        } catch OMLXError.cancelled {
+            return false
         } catch {
+            guard gen == connectionGeneration, !Task.isCancelled else { return false }
             lastError = error.localizedDescription
         }
         return true
@@ -167,15 +202,22 @@ final class TelemetryStore {
     }
 
     func refreshModels() async {
+        let gen = connectionGeneration
         do {
             let list = try await client.models()
             let checkLocalDisk = await client.isLocalHost
+            guard gen == connectionGeneration, !Task.isCancelled else { return }
             models = TelemetryStore.filterVisibleModels(
                 list,
                 checkLocalDisk: checkLocalDisk,
                 trashedPaths: &trashedModelPaths
             )
+        } catch is CancellationError {
+            return
+        } catch OMLXError.cancelled {
+            return
         } catch {
+            guard gen == connectionGeneration, !Task.isCancelled else { return }
             if reachable { lastError = error.localizedDescription }
         }
     }

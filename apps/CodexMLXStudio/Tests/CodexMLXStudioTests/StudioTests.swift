@@ -272,4 +272,24 @@ struct StudioTests {
         #expect(afterPutBack.map(\.id) == ["kept-model", "trashed-model"])
         #expect(trashedMap.isEmpty)
     }
+
+    @Test("Invalid ports clamp cleanly and never crash socket port check")
+    func portValidationAndSafeSocket() {
+        #expect(StudioSettings.clampPort(-1) == 8000)
+        #expect(StudioSettings.clampPort(0) == 8000)
+        #expect(StudioSettings.clampPort(65536) == 8000)
+        #expect(StudioSettings.clampPort(8080) == 8080)
+        #expect(ServerSupervisor.portInUse(-5) == false)
+        #expect(ServerSupervisor.portInUse(0) == false)
+        #expect(ServerSupervisor.portInUse(70000) == false)
+    }
+
+    @Test("Protected folder detection flags Documents, Downloads, and Desktop")
+    func protectedFolderDetection() {
+        let home = NSHomeDirectory()
+        #expect(StudioSettings.isProtectedFolder("\(home)/Documents/workspace/repo"))
+        #expect(StudioSettings.isProtectedFolder("\(home)/Downloads/repo"))
+        #expect(StudioSettings.isProtectedFolder("\(home)/Desktop/repo"))
+        #expect(!StudioSettings.isProtectedFolder("\(home)/.local/share/alloy"))
+    }
 }

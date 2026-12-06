@@ -244,7 +244,7 @@ struct TemplatesView: View {
             HStack(spacing: Space.m) {
                 Text(currentModel).font(Typo.monoSmall.weight(.semibold))
                 if let insp = tm.inspection {
-                    Badge(text: insp.kindLabel, tint: insp.kind == "python_segments" ? .purple : .teal)
+                    Badge(text: insp.kindLabel, tint: Palette.text2)
                 }
                 Spacer()
                 if tm.isBusy { ProgressView().controlSize(.small) }
@@ -321,7 +321,10 @@ struct TemplatesView: View {
                             }
                             TextField("{}", text: Binding(get: { tm.extraKwargsJSON }, set: { tm.extraKwargsJSON = $0 }))
                                 .font(Typo.monoSmall)
-                                .textFieldStyle(.roundedBorder)
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, Space.s)
+                                .padding(.vertical, 5)
+                                .insetCodeWell(fallbackRadius: Radius.control)
                         }
                         .padding(Space.l)
                     }

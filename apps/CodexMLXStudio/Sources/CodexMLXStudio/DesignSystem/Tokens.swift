@@ -49,10 +49,10 @@ enum Palette {
     static let live = adaptiveColor(light: 0x1F883D, dark: 0x3FB950)      // Muted Apple green: loaded dot, pass, healthy
     static let offload = adaptiveColor(light: 0x9A6700, dark: 0xD29922)   // Muted amber: tight fit, warnings
 
-    /// Adaptive neutral ink hierarchy.
+    /// Adaptive neutral ink hierarchy (all tiers >= 4.5:1 WCAG AA in Light and Dark).
     static let text = adaptiveColor(light: 0x18181B, dark: 0xF4F4F5)
     static let text2 = adaptiveColor(light: 0x52525B, dark: 0xA1A1AA)
-    static let text3 = adaptiveColor(light: 0x71717A, dark: 0x71717A)
+    static let text3 = adaptiveColor(light: 0x63636B, dark: 0x868690)
 
     /// Clean neutral surface elevation stack (Crisp Light / True Neutral Graphite Dark).
     static let hairline = adaptiveColor(light: 0x18181B, dark: 0xFFFFFF, lightAlpha: 0.10, darkAlpha: 0.09)
@@ -61,6 +61,7 @@ enum Palette {
     static let raised = adaptiveColor(light: 0xFFFFFF, dark: 0x18191C)
     static let cardFill = adaptiveColor(light: 0xFFFFFF, dark: 0x18191C)
     static let cardElevated = adaptiveColor(light: 0xF4F4F6, dark: 0x23252A)
+    static let segmentThumb = adaptiveColor(light: 0xFFFFFF, dark: 0x23252A)
     static let codeSurface = adaptiveColor(light: 0xF2F3F5, dark: 0x121316)
     static let hoverFill = adaptiveColor(light: 0x18181B, dark: 0xFFFFFF, lightAlpha: 0.045, darkAlpha: 0.055)
     static let fill = adaptiveColor(light: 0x18181B, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.07)

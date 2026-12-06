@@ -55,6 +55,15 @@ nonisolated enum Fmt {
         return "\(total / 3600)h \((total % 3600) / 60)m"
     }
 
+    /// Split numeric value and unit (`("0.14", "s")`) for typographic metric columns.
+    static func durationParts(_ seconds: Double?) -> (value: String, unit: String?) {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return ("—", nil) }
+        if seconds < 1 { return (String(format: "%.2f", seconds), "s") }
+        if seconds < 10 { return (String(format: "%.1f", seconds), "s") }
+        if seconds < 60 { return (String(format: "%.0f", seconds), "s") }
+        return (duration(seconds), nil)
+    }
+
     static func uptime(_ seconds: Double?) -> String {
         guard let seconds, seconds.isFinite, seconds >= 0 else { return "—" }
         let total = Int(seconds)

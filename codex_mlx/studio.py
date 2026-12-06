@@ -1132,13 +1132,14 @@ EXPECTED_MCP_TOOLS = {
 
 
 def verify_mcp(*, base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
-    """Run a live stdio JSON-RPC handshake (`initialize`, `tools/list`, `alloy_status`) against `codex_mlx.mcp_server`."""
+    """Run a live stdio JSON-RPC handshake (`initialize`, `notifications/initialized`, `tools/list`, `alloy_status`)."""
     root_url, _, _ = _normalize_urls(base_url)
     env = os.environ.copy()
     env["OMLX_BASE_URL"] = root_url
     env["PYTHONPATH"] = str(ROOT)
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "alloy-verify", "version": "1.0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "alloy_status", "arguments": {}}},
     ]

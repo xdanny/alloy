@@ -14,7 +14,7 @@ struct RootView: View {
         } detail: {
             DetailView()
                 .navigationTitle(navigationTitle)
-                .navigationSubtitle(app.settings.hostPort)
+                .navigationSubtitle((app.settings.host == "127.0.0.1" && app.settings.port == 8000) ? "" : app.settings.hostPort)
                 .toolbar { MainToolbar() }
         }
         .frame(minWidth: 940, minHeight: 640)
@@ -183,11 +183,7 @@ private struct Sidebar: View {
         let quant = ModelMetadataBadge.quant(for: m.id)
 
         return Button {
-            if isSelected && app.destination != .serve {
-                app.open(.serve)
-            } else {
-                app.selectModel(m.id, navigateToModels: app.destination == .serve)
-            }
+            app.selectModel(m.id, navigateToModels: app.destination == .serve)
         } label: {
             HStack(spacing: 9) {
                 ZStack {
@@ -396,11 +392,10 @@ private struct MainToolbar: ToolbarContent {
             } label: {
                 Image(systemName: "magnifyingglass")
             }
+            .accessibilityLabel("Command Palette")
             .help("Command Palette (⌘K)")
             StatusPillButton()
                 .accessibilityIdentifier(AccessibilityID.toolbarStatusPill)
-            ServerControlButton()
-                .accessibilityIdentifier(AccessibilityID.toolbarServerControl)
         }
     }
 }

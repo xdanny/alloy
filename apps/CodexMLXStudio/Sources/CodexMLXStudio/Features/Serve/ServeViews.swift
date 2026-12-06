@@ -74,59 +74,34 @@ private struct ModelHeroCockpitCard: View {
         let otherLoadedBytes = app.telemetry.loadedModels
             .filter { $0.id != model.id }
             .reduce(Int64(0)) { $0 + $1.estimatedRamBytes }
-        let quant = ModelMetadataBadge.quant(for: model.id)
 
         VStack(alignment: .leading, spacing: Space.l) {
             // Top Split: Model Identity & Actions (left) + 108pt Unified Memory Ring (right)
             HStack(alignment: .center, spacing: Space.xl) {
                 VStack(alignment: .leading, spacing: Space.m) {
-                    // Emblem + Title + Copyable ID
-                    HStack(alignment: .center, spacing: Space.m) {
-                        EmblemBadge(
-                            monogram: quant,
-                            tint: model.loaded ? Palette.live : Palette.accent,
-                            size: 42
-                        )
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: Space.s) {
-                                Text(model.alias)
-                                    .font(Typo.displayTitle)
-                                    .foregroundStyle(Palette.text)
-                                if model.loaded {
-                                    Badge(text: "Loaded", tint: Palette.live)
-                                        .symbolEffect(.bounce, value: loadCompletedPulse)
-                                } else {
-                                    Badge(text: "Not loaded", tint: Palette.text2)
-                                }
-                                if model.isDefault {
-                                    Badge(text: "★ Default", tint: Palette.text2, help: "Active server default model")
-                                }
+                    // Title + Status + Copyable ID
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: Space.s) {
+                            Text(model.alias)
+                                .font(Typo.displayTitle)
+                                .foregroundStyle(Palette.text)
+                            if model.loaded {
+                                Badge(text: "Loaded", tint: Palette.live)
+                                    .symbolEffect(.bounce, value: loadCompletedPulse)
+                            } else {
+                                Badge(text: "Not loaded", tint: Palette.text2)
                             }
-                            HStack(spacing: Space.s) {
-                                Text(model.id)
-                                    .font(Typo.monoSmall)
-                                    .foregroundStyle(Palette.text2)
-                                    .textSelection(.enabled)
-                                CopyButton(value: model.id)
+                            if model.isDefault {
+                                Badge(text: "Default", tint: Palette.text2, help: "Active server default model")
                             }
                         }
-                    }
-
-                    // Single concise runtime summary (no duplicated capability badges below)
-                    if let suggestion {
-                        HStack(spacing: 6) {
-                            Image(systemName: matchesSuggested ? "checkmark.seal.fill" : "wand.and.stars")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(matchesSuggested ? Palette.live : Palette.accent)
-                            let thinkingSuffix = model.reasoningEffortOptions.isEmpty ? "" : " · Thinking (\(model.reasoningEffortOptions.count))"
-                            Text((matchesSuggested ? "Optimal · " : "Suggested · ") + suggestion.summary + thinkingSuffix)
-                                .font(.callout)
+                        HStack(spacing: Space.s) {
+                            Text(model.id)
+                                .font(Typo.monoSmall)
                                 .foregroundStyle(Palette.text2)
+                                .textSelection(.enabled)
+                            CopyButton(value: model.id)
                         }
-                    } else {
-                        Text("Custom checkpoint — loads with built-in defaults.")
-                            .font(.callout)
-                            .foregroundStyle(Palette.text2)
                     }
 
                     // Inline load error with 1-click swap if another model occupies RAM (HTTP 507)
@@ -145,7 +120,7 @@ private struct ModelHeroCockpitCard: View {
                         }
                     }
 
-                    // State-driven Action Row (Alloy Copper Primary CTA)
+                    // State-driven Action Row (Loaded models always lead with Open in Chat)
                     HStack(spacing: Space.s) {
                         if !model.loaded {
                             Button {
@@ -166,27 +141,19 @@ private struct ModelHeroCockpitCard: View {
                             .buttonStyle(AlloyPrimaryButtonStyle())
                             .accessibilityIdentifier(AccessibilityID.modelsPrimaryCTA)
                             .disabled(busy)
-                        } else if let suggestion, !matchesSuggested {
-                            Button {
-                                applyAndLoad(suggestion, shouldLoad: true)
-                            } label: {
-                                if busy {
-                                    HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Reloading…") }
-                                } else {
-                                    Label("Apply Suggested Settings & Reload", systemImage: "wand.and.stars")
-                                }
-                            }
-                            .buttonStyle(AlloyPrimaryButtonStyle())
-                            .accessibilityIdentifier(AccessibilityID.modelsPrimaryCTA)
-                            .disabled(busy)
                         } else {
                             Button {
                                 app.open(.playground)
                             } label: {
-                                Label("Open in Chat", systemImage: "text.bubble.fill")
+                                if busy {
+                                    HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Reloading…") }
+                                } else {
+                                    Label("Open in Chat", systemImage: "text.bubble.fill")
+                                }
                             }
                             .buttonStyle(AlloyPrimaryButtonStyle())
                             .accessibilityIdentifier(AccessibilityID.modelsChatButton)
+                            .disabled(busy)
                         }
 
                         if !model.isDefault {
@@ -195,16 +162,6 @@ private struct ModelHeroCockpitCard: View {
                             }
                             .buttonStyle(AlloySecondaryButtonStyle())
                             .disabled(busy)
-                        }
-
-                        if model.loaded {
-                            Button {
-                                app.open(.connect)
-                            } label: {
-                                Label("Connect", systemImage: "point.3.connected.trianglepath.dotted")
-                            }
-                            .buttonStyle(AlloySecondaryButtonStyle())
-                            .accessibilityIdentifier(AccessibilityID.modelsHarnessJump("t3"))
                         }
 
                         Button {
@@ -216,6 +173,21 @@ private struct ModelHeroCockpitCard: View {
                         .accessibilityIdentifier(AccessibilityID.modelsSettingsButton)
 
                         Menu {
+                            if model.loaded, let suggestion, !matchesSuggested {
+                                Button("Apply Suggested Settings & Reload") {
+                                    applyAndLoad(suggestion, shouldLoad: true)
+                                }
+                                .accessibilityIdentifier(AccessibilityID.modelsPrimaryCTA)
+                                .disabled(busy)
+                                Divider()
+                            }
+                            if model.loaded {
+                                Button("Connect Client…") { app.open(.connect) }
+                            }
+                            Button("Copy Model ID") {
+                                Clipboard.copy(model.id)
+                                app.toasts.show("Copied \(model.id)", kind: .success)
+                            }
                             Button("Inspect Prompt Template…") { app.showTemplateInspector = true }
                             if !model.modelPath.isEmpty {
                                 Button("Reveal in Finder") { app.revealInFinder(model.modelPath) }
@@ -262,9 +234,11 @@ private struct ModelHeroCockpitCard: View {
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMemoryRing)
 
-                    Text(model.loaded ? "Current model RAM" : (otherLoadedBytes > 0 ? "Projected total RAM" : "Estimated RAM"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Palette.text2)
+                    if !model.loaded {
+                        Text("Est. RAM after loading")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Palette.text2)
+                    }
                 }
             }
 
@@ -413,7 +387,6 @@ private struct ModelTelemetryPanel: View {
     let model: ModelEntry
 
     var body: some View {
-        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
         let latest = app.experiments.latest(for: model.id)
         let runningThis = app.speedCheck.isRunning && app.speedCheck.model == model.id
         let m = latest?.metrics
@@ -435,34 +408,7 @@ private struct ModelTelemetryPanel: View {
                 if runningThis {
                     Button("Cancel") { app.speedCheck.cancel() }
                         .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.Status.bad))
-                } else {
-                    Button {
-                        Task {
-                            if let r = await app.speedCheck.run(client: app.client, telemetry: app.telemetry, model: model.id) {
-                                let exp = Experiment(
-                                    kind: "speed-check",
-                                    model: model.id,
-                                    serverProfile: app.currentProfileLabel,
-                                    memoryGuardGB: Double(guardBytes) / Fmt.gib,
-                                    preset: nil,
-                                    settings: model.settings,
-                                    sampling: r.sampling.rawValue,
-                                    metrics: r.metrics,
-                                    env: ExperimentEnv()
-                                )
-                                app.experiments.add(exp)
-                                app.toasts.show("Saved Speed Check for \(model.alias)", kind: .success)
-                            }
-                        }
-                    } label: {
-                        Label(latest == nil ? "Speed Check" : "Re-run", systemImage: "gauge.with.dots.needle.67percent")
-                    }
-                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    .accessibilityIdentifier(AccessibilityID.modelsSpeedCheckButton)
-                    .disabled(!model.loaded || app.speedCheck.isRunning)
-                    .help(model.loaded ? "Measure live decode, 8K prefill, cache TTFT, and tool calling" : "Load this model first to run a Speed Check")
                 }
-
                 Button {
                     app.showDiagnostics = true
                 } label: {
@@ -473,10 +419,11 @@ private struct ModelTelemetryPanel: View {
                 }
                 .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 .accessibilityIdentifier(AccessibilityID.modelsDiagnosticsButton)
+                .help("Open Speed Check, benchmarks, history, and logs")
             }
 
-            // 4 Equal Recessed Instrument Tiles
-            HStack(spacing: Space.s) {
+            // 4 Open Typographic Metric Columns (no box-in-box nesting)
+            HStack(spacing: Space.l) {
                 InstrumentTile(
                     label: "Decode",
                     value: m?.decodeTPSMedian.map { Fmt.tps($0) } ?? "—",
@@ -485,6 +432,8 @@ private struct ModelTelemetryPanel: View {
                     isPlaceholder: m?.decodeTPSMedian == nil
                 )
                 .accessibilityIdentifier(AccessibilityID.modelsMetricTile("decode"))
+
+                Hairline(vertical: true).frame(height: 34)
 
                 InstrumentTile(
                     label: "8K Prefill",
@@ -495,14 +444,19 @@ private struct ModelTelemetryPanel: View {
                 )
                 .accessibilityIdentifier(AccessibilityID.modelsMetricTile("prefill"))
 
+                Hairline(vertical: true).frame(height: 34)
+
+                let ttft = Fmt.durationParts(m?.ttftWarmS)
                 InstrumentTile(
                     label: "Warm TTFT",
-                    value: m?.ttftWarmS.map { Fmt.duration($0) } ?? "—",
-                    unit: nil,
+                    value: ttft.value,
+                    unit: ttft.unit,
                     tint: Palette.text,
                     isPlaceholder: m?.ttftWarmS == nil
                 )
                 .accessibilityIdentifier(AccessibilityID.modelsMetricTile("ttft"))
+
+                Hairline(vertical: true).frame(height: 34)
 
                 InstrumentTile(
                     label: "Tool Call",
@@ -513,6 +467,7 @@ private struct ModelTelemetryPanel: View {
                 )
                 .accessibilityIdentifier(AccessibilityID.modelsMetricTile("tools"))
             }
+            .padding(.top, 2)
 
             // Show live decode sparkline ONLY when actively streaming (zero empty idle boxes!)
             if !app.telemetry.decodeIsStale, let tps = app.telemetry.decodeTPS, tps > 0 {
@@ -675,7 +630,6 @@ struct ModelSettingsSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.m) {
-                EmblemBadge(symbol: "slider.horizontal.3", tint: Palette.accent, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Model Settings").font(.headline)
                     if let m = app.selectedModel {
@@ -710,7 +664,6 @@ struct TemplateInspectorSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.m) {
-                EmblemBadge(symbol: "doc.text.magnifyingglass", tint: Palette.thinking, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Inspect Rendered Prompt").font(.headline)
                     Text(app.selectedModel?.alias ?? "No model selected")
@@ -741,7 +694,6 @@ struct DiagnosticsSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.m) {
-                EmblemBadge(symbol: "gauge.with.dots.needle.67percent", tint: Palette.compute, size: 28)
                 Text("Diagnostics").font(.headline)
                 Spacer(minLength: Space.s)
                 TactileSegmentedControl(

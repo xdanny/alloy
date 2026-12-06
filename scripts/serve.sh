@@ -18,7 +18,10 @@ case "${1:-}" in
     *) profile="$1"; shift ;;
 esac
 if (( $# > 0 )); then echo "Unexpected serve arguments: $*" >&2; exit 2; fi
-command -v "$omlx" >/dev/null
+if ! command -v "$omlx" >/dev/null 2>&1; then
+    echo "oMLX binary not found at '$omlx'. Run 'alloy setup --no-download' (or ./scripts/install.sh) first." >&2
+    exit 127
+fi
 
 model_profile="${OMLX_MODEL_PROFILE:-$([[ "$profile" == codex-36gb ]] && echo 36gb || echo 64gb)}"
 profile_args="$("$python" "$root/scripts/configure-models.py" --offline \

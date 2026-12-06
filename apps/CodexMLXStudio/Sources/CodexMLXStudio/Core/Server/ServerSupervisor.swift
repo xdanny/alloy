@@ -19,6 +19,7 @@ nonisolated enum SupervisorExit: Sendable, Equatable {
 /// PID becomes the oMLX PID after `exec`, sets `OMLX_SUPERVISED`, pipes logs, respawns on restart only.
 actor ServerSupervisor {
     private var process: Process?
+    private var launchGeneration: UInt64 = 0
     private var stopping = false
     private var restarting = false
     private var lastConfig: LaunchConfig?
@@ -40,6 +41,9 @@ actor ServerSupervisor {
     @discardableResult
     func start(_ config: LaunchConfig) throws -> Int32 {
         if let process, process.isRunning { return process.processIdentifier }
+        guard (1...65535).contains(config.port) else {
+            throw OMLXError.invalidResponse("Invalid port \(config.port). Choose a port between 1 and 65535 in Settings.")
+        }
         if Self.portInUse(config.port) {
             throw OMLXError.invalidResponse("Port \(config.port) is already in use. Attach to the running server or stop it first.")
         }
@@ -47,6 +51,8 @@ actor ServerSupervisor {
         guard FileManager.default.fileExists(atPath: script) else {
             throw OMLXError.invalidResponse("serve.sh not found at \(script). Set the repo path in Settings.")
         }
+        launchGeneration &+= 1
+        let gen = launchGeneration
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [script, config.profile.rawValue]
@@ -79,21 +85,26 @@ actor ServerSupervisor {
             out.fileHandleForReading.readabilityHandler = nil
             err.fileHandleForReading.readabilityHandler = nil
             let status = proc.terminationStatus
-            Task { await self?.handleExit(status: status) }
+            Task { await self?.handleExit(generation: gen, status: status) }
         }
         try p.run()
         process = p
         lastConfig = config
         stopping = false
+        restarting = false
         onSpawn(p.processIdentifier)
         onOutput("[studio] spawned serve.sh \(config.profile.rawValue) · pid \(p.processIdentifier)" +
                  (config.guardGB.map { " · guard \($0) GB" } ?? "") + "\n", false)
         return p.processIdentifier
     }
 
-    /// SIGTERM, wait up to 10 s, then SIGKILL.
+    /// SIGTERM, wait up to 10 s, then SIGKILL. Always revokes any pending restart.
     func stop() async {
-        guard let process, process.isRunning else { return }
+        restarting = false
+        guard let process, process.isRunning else {
+            stopping = false
+            return
+        }
         stopping = true
         let pid = process.processIdentifier
         kill(pid, SIGTERM)
@@ -111,6 +122,7 @@ actor ServerSupervisor {
             try start(config)
             return
         }
+        stopping = false
         restarting = true
         let pid = process.processIdentifier
         kill(pid, SIGTERM)
@@ -132,9 +144,10 @@ actor ServerSupervisor {
         kill(pid, SIGTERM)
     }
 
-    private func handleExit(status: Int32) {
+    private func handleExit(generation: UInt64, status: Int32) {
+        guard generation == launchGeneration else { return }
         process = nil
-        if restarting {
+        if restarting && !stopping {
             restarting = false
             onExit(.restarting)
             if let config = lastConfig {
@@ -147,8 +160,10 @@ actor ServerSupervisor {
             }
         } else if stopping {
             stopping = false
+            restarting = false
             onExit(.stopped)
         } else {
+            restarting = false
             onExit(.unexpected(code: status))
         }
     }
@@ -164,12 +179,13 @@ actor ServerSupervisor {
 
     /// True when something accepts TCP connections on 127.0.0.1:port.
     nonisolated static func portInUse(_ port: Int) -> Bool {
+        guard let validPort = UInt16(exactly: port), validPort > 0 else { return false }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_port = in_port_t(validPort.bigEndian)
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
         let result = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {

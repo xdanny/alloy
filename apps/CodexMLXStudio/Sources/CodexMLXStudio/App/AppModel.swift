@@ -114,8 +114,10 @@ final class AppModel {
     }
 
     func applyConnectionSettings() {
+        settings.port = StudioSettings.clampPort(settings.port)
         let url = settings.rootURL
         let key = settings.apiKey
+        telemetry.resetConnection()
         Task {
             await client.configure(baseURL: url, apiKey: key)
             await telemetry.refreshNow()
@@ -175,12 +177,19 @@ final class AppModel {
         log.appendSystem("starting serve.sh \(profile.rawValue)")
         startTask?.cancel()
         startTask = Task {
+            guard await client.isLocalHost else {
+                telemetry.startingSince = nil
+                let ep = await client.endpointHostPort
+                toasts.show("Cannot spawn a local server while connected to remote host \(ep).", kind: .warning)
+                return
+            }
+            let targetPort = await client.endpointPort
             let env = await ShellEnvironment.shared.environment()
             guard !Task.isCancelled else {
                 telemetry.startingSince = nil
                 return
             }
-            let config = LaunchConfig(repoPath: settings.repoPath, profile: profile, port: settings.port, guardGB: guardValue, environment: env)
+            let config = LaunchConfig(repoPath: settings.repoPath, profile: profile, port: targetPort, guardGB: guardValue, environment: env)
             do {
                 try await supervisor.start(config)
                 guard !Task.isCancelled else {
@@ -207,24 +216,24 @@ final class AppModel {
             while Date() < deadline {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
-                if self.telemetry.reachable {
+                if self.telemetry.health?.isHealthy == true {
                     self.telemetry.startingSince = nil
                     self.toasts.show("oMLX ready · \(self.currentProfileLabel)", kind: .success, duration: .seconds(2.5))
                     await self.telemetry.refreshModels()
                     return
                 }
+                if self.telemetry.health?.status.lowercased() == "loading" {
+                    // Server is alive and preloading pinned model weights — keep watchdog patient without false failure.
+                    continue
+                }
                 if self.telemetry.startingSince == nil { return }
             }
             guard let self else { return }
+            if self.telemetry.health?.status.lowercased() == "loading" { return }
             self.telemetry.startingSince = nil
             self.telemetry.failure = ("No /health response after 120 s.\n" + self.log.tail(8), nil)
             if self.settings.showLogOnFailure { self.showDiagnostics = true }
         }
-    }
-
-    private var isLocalHost: Bool {
-        let h = settings.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return h == "127.0.0.1" || h == "localhost" || h == "::1"
     }
 
     func stopServer() {
@@ -239,16 +248,25 @@ final class AppModel {
                 log.appendSystem("stopping (SIGTERM)")
                 await supervisor.stop()
             } else if let pid = telemetry.health?.pid {
-                guard isLocalHost else {
-                    toasts.show("Cannot signal remote host \(settings.host) — stop it on that machine.", kind: .warning)
+                guard await client.isLocalHost else {
+                    let ep = await client.endpointHostPort
+                    toasts.show("Cannot signal remote host \(ep) — stop it on that machine.", kind: .warning)
                     return
                 }
+                let ep = await client.endpointHostPort
                 confirmation = PendingConfirmation(
                     title: "Stop external local oMLX server?",
-                    message: "pid \(pid) on \(settings.hostPort) was not started by Alloy. It will receive SIGTERM (then SIGKILL after 10 s). Connected clients will disconnect.",
+                    message: "pid \(pid) on \(ep) was not started by Alloy. It will receive SIGTERM (then SIGKILL after 10 s). Connected clients will disconnect.",
                     actionTitle: "Stop pid \(pid)", destructive: true) { [weak self] in
                         guard let self else { return }
                         Task {
+                            guard await self.client.isLocalHost,
+                                  let liveHealth = try? await self.client.health(),
+                                  liveHealth.pid == pid else {
+                                self.toasts.show("Server PID changed or is no longer local — aborted stop.", kind: .warning)
+                                await self.telemetry.refreshNow()
+                                return
+                            }
                             let ok = await self.supervisor.stopExternal(pid: pid)
                             self.toasts.show(ok ? "Stopped pid \(pid)" : "pid \(pid) did not exit", kind: ok ? .success : .error)
                             await self.telemetry.refreshNow()
@@ -341,9 +359,14 @@ final class AppModel {
 
     /// Called from `applicationWillTerminate`.
     func shutdown() {
+        startTask?.cancel()
+        startWatchdog?.cancel()
         let pid = telemetry.childPID
         if let pid { ServerSupervisor.terminateSync(pid: pid) }
-        Task { await worker.shutdown() }
+        Task {
+            await supervisor.stop()
+            await worker.shutdown()
+        }
     }
 
     // MARK: Model actions
@@ -499,9 +522,9 @@ final class AppModel {
         if destination == .playground { playground.send(app: self) }
     }
 
-    /// ⌘. — stop generation / cancel Speed Check or Benchmark.
+    /// ⌘. — stop generation / pending cold load / cancel Speed Check or Benchmark.
     func stopAction() {
-        if playground.isStreaming { playground.stop() }
+        if playground.isStreaming || playground.isLoadingModel { playground.stop() }
         if speedCheck.isRunning { speedCheck.cancel() }
         if benchmark.isRunning { benchmark.cancel(app: self) }
     }
@@ -601,14 +624,23 @@ final class AppModel {
             return
         }
         Task {
+            guard await client.isLocalHost else {
+                let ep = await client.endpointHostPort
+                toasts.show("Cannot move files to Trash on remote host \(ep).", kind: .warning)
+                return
+            }
             do {
                 if model.loaded {
-                    _ = try? await client.unload(model.id)
+                    _ = try await client.unload(model.id)
                     try? await Task.sleep(for: .milliseconds(500))
                 }
-                if FileManager.default.fileExists(atPath: targetURL.path) {
-                    try FileManager.default.trashItem(at: targetURL, resultingItemURL: nil)
+                guard FileManager.default.fileExists(atPath: targetURL.path) else {
+                    telemetry.markTrashed(id: model.id, path: targetURL.path)
+                    await telemetry.refreshModels()
+                    toasts.show("\(model.alias) is already absent from disk", kind: .info)
+                    return
                 }
+                try FileManager.default.trashItem(at: targetURL, resultingItemURL: nil)
                 // Remove immediately from Alloy's catalog (oMLX caches models in memory until reloaded).
                 telemetry.markTrashed(id: model.id, path: targetURL.path)
                 if selectedModelID == model.id {

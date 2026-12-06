@@ -33,10 +33,12 @@ final class PlaygroundModel {
     var lastRawRequest = ""
     private(set) var isStreaming = false
     private(set) var isLoadingModel = false
+    private(set) var loadingModelAlias: String?
     private(set) var composerError: String?
     private(set) var liveTTFT: Double?
     private(set) var liveTPS: Double?
     private var activeTask: Task<Void, Never>?
+    private var requestGeneration: UInt64 = 0
     private var lastPrompt: String?
     private var lastPreset: TestPreset?
 
@@ -44,15 +46,18 @@ final class PlaygroundModel {
         stop()
         entries.removeAll()
         lastRawRequest = ""
+        lastPrompt = nil
         lastPreset = nil
         composerError = nil
     }
 
     func stop() {
+        requestGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
         isStreaming = false
         isLoadingModel = false
+        loadingModelAlias = nil
         if var last = entries.last, last.isStreaming {
             last.isStreaming = false
             entries[entries.count - 1] = last
@@ -68,39 +73,53 @@ final class PlaygroundModel {
         }
         composerError = nil
 
-        // If selected model is cold, load it first while preserving the user's draft in case of error!
+        // Freeze request parameters before awaiting any cold load so newer draft edits cannot mutate this send.
+        let pinnedID = targetModel.id
+        let pinnedAlias = targetModel.alias
+        let frozenEndpoint = endpoint
+        let frozenThinking = thinking
+        let frozenTools = useSampleTools ? TestPresets.sampleTools : []
+        let frozenOverrides = overrides
+        let frozenRawKwargs = rawKwargsText
+
+        draftText = ""
+        lastPrompt = prompt
+        lastPreset = nil
+
         if !targetModel.loaded {
+            requestGeneration &+= 1
+            let gen = requestGeneration
             isLoadingModel = true
-            let pinnedID = targetModel.id
+            loadingModelAlias = pinnedAlias
             activeTask = Task {
-                defer { isLoadingModel = false }
+                defer {
+                    if requestGeneration == gen {
+                        isLoadingModel = false
+                        loadingModelAlias = nil
+                    }
+                }
                 do {
                     _ = try await app.client.load(pinnedID)
                     await app.telemetry.refreshModels()
-                    guard !Task.isCancelled else { return }
-                    let textToSend = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !textToSend.isEmpty else { return }
-                    draftText = ""
-                    lastPrompt = textToSend
-                    lastPreset = nil
-                    entries.append(ChatEntry(role: "user", content: textToSend, endpoint: endpoint))
-                    streamResponse(app: app, pinnedModel: pinnedID, endpoint: endpoint, thinking: thinking,
-                                   tools: useSampleTools ? TestPresets.sampleTools : [], preset: nil)
+                    guard !Task.isCancelled, requestGeneration == gen else { return }
+                    entries.append(ChatEntry(role: "user", content: prompt, endpoint: frozenEndpoint))
+                    streamResponse(app: app, pinnedModel: pinnedID, endpoint: frozenEndpoint, thinking: frozenThinking,
+                                   tools: frozenTools, preset: nil, samplingOverrides: frozenOverrides, rawKwargs: frozenRawKwargs)
                 } catch {
-                    if !Task.isCancelled {
-                        composerError = "Could not load \(targetModel.alias): \(error.localizedDescription)"
+                    if !Task.isCancelled && requestGeneration == gen {
+                        if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            draftText = prompt
+                        }
+                        composerError = "Could not load \(pinnedAlias): \(error.localizedDescription)"
                     }
                 }
             }
             return
         }
 
-        draftText = ""
-        lastPrompt = prompt
-        lastPreset = nil
-        entries.append(ChatEntry(role: "user", content: prompt, endpoint: endpoint))
-        streamResponse(app: app, pinnedModel: targetModel.id, endpoint: endpoint, thinking: thinking,
-                       tools: useSampleTools ? TestPresets.sampleTools : [], preset: nil)
+        entries.append(ChatEntry(role: "user", content: prompt, endpoint: frozenEndpoint))
+        streamResponse(app: app, pinnedModel: pinnedID, endpoint: frozenEndpoint, thinking: frozenThinking,
+                       tools: frozenTools, preset: nil, samplingOverrides: frozenOverrides, rawKwargs: frozenRawKwargs)
     }
 
     func rerunLast(app: AppModel) {
@@ -110,10 +129,13 @@ final class PlaygroundModel {
             return
         }
         guard let prompt = lastPrompt, let pinnedID = app.effectiveSelectedModelID else { return }
-        if entries.last?.role == "assistant" { entries.removeLast() }
-        if entries.last?.role != "user" { entries.append(ChatEntry(role: "user", content: prompt, endpoint: endpoint)) }
+        let replaceID = entries.last?.role == "assistant" ? entries.last?.id : nil
+        if entries.last?.role != "user" && replaceID == nil {
+            entries.append(ChatEntry(role: "user", content: prompt, endpoint: endpoint))
+        }
         streamResponse(app: app, pinnedModel: pinnedID, endpoint: endpoint, thinking: thinking,
-                       tools: useSampleTools ? TestPresets.sampleTools : [], preset: nil)
+                       tools: useSampleTools ? TestPresets.sampleTools : [], preset: nil,
+                       replacingEntryID: replaceID)
     }
 
     /// Runs a built-in preset WITHOUT mutating the user's manual composer thinking/endpoint/tools settings.
@@ -137,22 +159,28 @@ final class PlaygroundModel {
     }
 
     private func streamResponse(app: AppModel, pinnedModel model: String, endpoint: ChatEndpoint, thinking: ThinkingChoice,
-                                tools: [ToolSpec], preset: TestPreset?, initialTurns: [ChatTurn]? = nil) {
+                                tools: [ToolSpec], preset: TestPreset?, initialTurns: [ChatTurn]? = nil,
+                                samplingOverrides: SamplingOverrides? = nil, rawKwargs: String? = nil,
+                                replacingEntryID: UUID? = nil) {
+        requestGeneration &+= 1
+        let gen = requestGeneration
         isStreaming = true
         liveTTFT = nil
         liveTPS = nil
 
-        let turns: [ChatTurn] = initialTurns ?? entries.map { e in
+        let sourceEntries = replacingEntryID.map { id in entries.filter { $0.id != id } } ?? entries
+        let turns: [ChatTurn] = initialTurns ?? sourceEntries.map { e in
             ChatTurn(role: e.role, content: e.content, reasoning: e.reasoning.isEmpty ? nil : e.reasoning, toolCalls: e.toolCalls)
         }
 
+        let kwargsSource = rawKwargs ?? rawKwargsText
         var extraKwargs: [String: JSONValue]?
-        if !rawKwargsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let parsed = try? JSONValue.parse(rawKwargsText), let obj = parsed.object {
+        if !kwargsSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let parsed = try? JSONValue.parse(kwargsSource), let obj = parsed.object {
             extraKwargs = obj
         }
 
-        var reqSampling = overrides
+        var reqSampling = samplingOverrides ?? overrides
         if let presetMax = preset?.maxTokens, reqSampling.maxTokens == nil {
             reqSampling.maxTokens = presetMax
         }
@@ -161,78 +189,119 @@ final class PlaygroundModel {
                             thinking: thinking, sampling: reqSampling, chatTemplateKwargs: extraKwargs)
         lastRawRequest = spec.body.prettyString
 
-        entries.append(ChatEntry(role: "assistant", modelID: model, content: "", endpoint: endpoint, isStreaming: true))
-        let idx = entries.count - 1
+        let replyEntry = ChatEntry(role: "assistant", modelID: model, content: "", endpoint: endpoint, isStreaming: true)
+        let entryID = replyEntry.id
+        var replaced = false
+        if replacingEntryID == nil {
+            entries.append(replyEntry)
+        }
+
+        func updateEntry(_ id: UUID, _ mutate: (inout ChatEntry) -> Void) {
+            guard requestGeneration == gen, let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&entries[idx])
+        }
+
+        func ensureReplyInserted() {
+            guard requestGeneration == gen, !replaced, let oldID = replacingEntryID else { return }
+            replaced = true
+            if let oldIdx = entries.firstIndex(where: { $0.id == oldID }) {
+                entries[oldIdx] = replyEntry
+            } else {
+                entries.append(replyEntry)
+            }
+        }
 
         activeTask = Task {
+            defer {
+                if requestGeneration == gen { isStreaming = false }
+            }
             var reasoningStart: Date?
             var reasoningEnd: Date?
             do {
                 let res1 = try await ChatRunner.run(client: app.client, spec: spec) { delta, timing in
+                    guard requestGeneration == gen else { return }
+                    ensureReplyInserted()
                     liveTTFT = timing.ttft
                     liveTPS = timing.rollingTPS
                     switch delta {
                     case .reasoning(let s):
                         if reasoningStart == nil { reasoningStart = Date() }
-                        entries[idx].reasoning += s
+                        updateEntry(entryID) { $0.reasoning += s }
                     case .content(let s):
                         if reasoningStart != nil && reasoningEnd == nil { reasoningEnd = Date() }
-                        entries[idx].content += s
+                        updateEntry(entryID) { $0.content += s }
                     default: break
                     }
                 }
+                guard requestGeneration == gen else { return }
+                ensureReplyInserted()
                 let out1 = res1.outcome
-                entries[idx].isStreaming = false
-                entries[idx].ttft = res1.ttft
-                entries[idx].decodeTPS = res1.decodeTPS
-                entries[idx].completionTokens = out1.usage?.completionTokens ?? 0
-                entries[idx].promptTokens = out1.usage?.promptTokens ?? 0
-                entries[idx].cachedTokens = out1.usage?.cachedTokens ?? 0
-                entries[idx].toolCalls = out1.toolCalls
-                if let rs = reasoningStart {
-                    entries[idx].reasoningSeconds = (reasoningEnd ?? Date()).timeIntervalSince(rs)
+                updateEntry(entryID) { e in
+                    e.isStreaming = false
+                    e.ttft = res1.ttft
+                    e.decodeTPS = res1.decodeTPS
+                    e.completionTokens = out1.usage?.completionTokens ?? 0
+                    e.promptTokens = out1.usage?.promptTokens ?? 0
+                    e.cachedTokens = out1.usage?.cachedTokens ?? 0
+                    e.toolCalls = out1.toolCalls
+                    if let rs = reasoningStart {
+                        e.reasoningSeconds = (reasoningEnd ?? Date()).timeIntervalSince(rs)
+                    }
                 }
                 app.telemetry.lastRequest = RequestMetrics(ttft: res1.ttft, decodeTPS: res1.decodeTPS, model: model, endpoint: endpoint, date: Date())
 
                 if let preset {
                     var runs = [res1]
-                    if let followUp = preset.followUp {
+                    if let followUp = preset.followUp, let firstReply = entries.first(where: { $0.id == entryID }) {
                         entries.append(ChatEntry(role: "user", content: followUp, endpoint: endpoint))
                         var followTurns = turns
-                        followTurns.append(ChatTurn(role: "assistant", content: entries[idx].content,
-                                                    reasoning: entries[idx].reasoning.isEmpty ? nil : entries[idx].reasoning))
+                        followTurns.append(ChatTurn(role: "assistant", content: firstReply.content,
+                                                    reasoning: firstReply.reasoning.isEmpty ? nil : firstReply.reasoning))
                         followTurns.append(ChatTurn(role: "user", content: followUp))
                         let spec2 = ChatSpec(endpoint: endpoint, model: model, turns: followTurns, tools: tools,
                                              thinking: thinking, sampling: reqSampling, chatTemplateKwargs: extraKwargs)
-                        entries.append(ChatEntry(role: "assistant", modelID: model, content: "", endpoint: endpoint, isStreaming: true))
-                        let idx2 = entries.count - 1
+                        let reply2 = ChatEntry(role: "assistant", modelID: model, content: "", endpoint: endpoint, isStreaming: true)
+                        let entry2ID = reply2.id
+                        entries.append(reply2)
                         let res2 = try await ChatRunner.run(client: app.client, spec: spec2) { delta, timing in
+                            guard requestGeneration == gen else { return }
                             liveTTFT = timing.ttft
                             liveTPS = timing.rollingTPS
                             switch delta {
-                            case .reasoning(let s): entries[idx2].reasoning += s
-                            case .content(let s): entries[idx2].content += s
+                            case .reasoning(let s): updateEntry(entry2ID) { $0.reasoning += s }
+                            case .content(let s): updateEntry(entry2ID) { $0.content += s }
                             default: break
                             }
                         }
-                        entries[idx2].isStreaming = false
-                        entries[idx2].ttft = res2.ttft
-                        entries[idx2].decodeTPS = res2.decodeTPS
-                        entries[idx2].completionTokens = res2.outcome.usage?.completionTokens ?? 0
-                        entries[idx2].promptTokens = res2.outcome.usage?.promptTokens ?? 0
-                        entries[idx2].cachedTokens = res2.outcome.usage?.cachedTokens ?? 0
-                        entries[idx2].toolCalls = res2.outcome.toolCalls
+                        guard requestGeneration == gen else { return }
                         runs.append(res2)
-                        entries[idx2].validation = preset.validate(runs)
+                        let validation = preset.validate(runs)
+                        updateEntry(entry2ID) { e in
+                            e.isStreaming = false
+                            e.ttft = res2.ttft
+                            e.decodeTPS = res2.decodeTPS
+                            e.completionTokens = res2.outcome.usage?.completionTokens ?? 0
+                            e.promptTokens = res2.outcome.usage?.promptTokens ?? 0
+                            e.cachedTokens = res2.outcome.usage?.cachedTokens ?? 0
+                            e.toolCalls = res2.outcome.toolCalls
+                            e.validation = validation
+                        }
                     } else {
-                        entries[idx].validation = preset.validate(runs)
+                        let validation = preset.validate(runs)
+                        updateEntry(entryID) { $0.validation = validation }
                     }
                 }
             } catch {
-                entries[idx].isStreaming = false
-                if !Task.isCancelled { entries[idx].error = error.localizedDescription }
+                guard requestGeneration == gen else { return }
+                if replacingEntryID != nil && !replaced {
+                    if !Task.isCancelled { composerError = "Regenerate failed: \(error.localizedDescription)" }
+                } else {
+                    updateEntry(entryID) { e in
+                        e.isStreaming = false
+                        if !Task.isCancelled { e.error = error.localizedDescription }
+                    }
+                }
             }
-            isStreaming = false
         }
     }
 }
@@ -334,17 +403,29 @@ struct PlaygroundView: View {
             // Sleek Chat top ribbon
             HStack(spacing: Space.s) {
                 if let model {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(model.loaded ? Palette.live : Color.clear)
-                            .overlay(Circle().stroke(model.loaded ? Palette.live : Palette.text3, lineWidth: 1.25))
-                            .frame(width: 7, height: 7)
-                        Text(model.alias).font(.callout.weight(.semibold))
-                        if let spec = model.speculativeBadge {
-                            Text(spec).font(Typo.monoCaption).foregroundStyle(Palette.text3)
+                    Button {
+                        app.openPalette(scope: .models)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(model.loaded ? Palette.live : Color.clear)
+                                .overlay(Circle().stroke(model.loaded ? Palette.live : Palette.text3, lineWidth: 1.25))
+                                .frame(width: 7, height: 7)
+                            Text(model.alias).font(.callout.weight(.semibold)).foregroundStyle(Palette.text)
+                            if let spec = model.speculativeBadge {
+                                Text(spec).font(Typo.monoCaption).foregroundStyle(Palette.text3)
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Palette.text3)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier(AccessibilityID.chatModelPill)
+                    .help("Switch model in place (⇧⌘M)")
                 }
                 Spacer(minLength: Space.m)
 
@@ -378,9 +459,7 @@ struct PlaygroundView: View {
                     Image(systemName: "ellipsis")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(Palette.text2)
-                        .frame(width: 28, height: 26)
-                        .background(Palette.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline.opacity(0.85), lineWidth: 0.75))
+                        .frame(width: 26, height: 24)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -390,7 +469,9 @@ struct PlaygroundView: View {
             }
             .padding(.horizontal, Space.xl)
             .padding(.vertical, Space.s + 2)
-            Hairline()
+            if !pm.entries.isEmpty {
+                Hairline()
+            }
 
             if !app.phase.isRunning {
                 ServerOfflineEmptyState()
@@ -403,9 +484,15 @@ struct PlaygroundView: View {
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: Space.xl) {
                                     let lastAssistantID = pm.entries.last(where: { $0.role == "assistant" })?.id
-                                    ForEach(pm.entries) { entry in
-                                        ChatMessageRow(entry: entry, canRetry: entry.id == lastAssistantID && !pm.isStreaming)
-                                            .id(entry.id)
+                                    ForEach(Array(pm.entries.enumerated()), id: \.element.id) { idx, entry in
+                                        let prevAssistantModel = pm.entries[..<idx].last(where: { $0.role == "assistant" })?.modelID
+                                        let showModelLabel = entry.role == "assistant" && entry.modelID != nil && (prevAssistantModel == nil || prevAssistantModel != entry.modelID)
+                                        ChatMessageRow(
+                                            entry: entry,
+                                            showModelLabel: showModelLabel,
+                                            canRetry: entry.id == lastAssistantID && !pm.isStreaming && !pm.isLoadingModel
+                                        )
+                                        .id(entry.id)
                                     }
                                     Color.clear.frame(height: 1).id("__bottom__")
                                 }
@@ -494,15 +581,10 @@ private struct ChatStarterDeck: View {
         VStack(spacing: Space.l) {
             Spacer(minLength: Space.m)
 
-            VStack(spacing: 6) {
-                Text(model?.alias ?? "Start a conversation")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(Palette.text)
-                if let ctx = model?.contextWindow {
-                    Text("\(Fmt.context(ctx)) context · local on Apple Silicon")
-                        .font(Typo.monoCaption)
-                        .foregroundStyle(Palette.text3)
-                }
+            if let ctx = model?.contextWindow {
+                Text("\(Fmt.context(ctx)) context · local on Apple Silicon")
+                    .font(Typo.monoCaption)
+                    .foregroundStyle(Palette.text3)
             }
 
             HStack(spacing: Space.s) {
@@ -536,6 +618,7 @@ private struct ChatStarterDeck: View {
 private struct ChatMessageRow: View {
     @Environment(AppModel.self) private var app
     let entry: ChatEntry
+    var showModelLabel: Bool = false
     var canRetry: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedThinking = false
@@ -570,8 +653,14 @@ private struct ChatMessageRow: View {
                 .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.75))
             }
         } else {
-            // Editorial open assistant prose directly on the canvas (zero repeated model badge/hairline per turn)
+            // Editorial open assistant prose directly on the canvas (shows model alias on first reply & model switches)
             VStack(alignment: .leading, spacing: Space.s) {
+                if showModelLabel, let mid = entry.modelID {
+                    Text(ModelAliases.alias(for: mid))
+                        .font(Typo.monoCaption.weight(.medium))
+                        .foregroundStyle(Palette.text3)
+                }
+
                 if entry.isStreaming && entry.content.isEmpty && entry.reasoning.isEmpty {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
@@ -666,7 +755,7 @@ private struct ChatMessageRow: View {
                                     .foregroundStyle(Palette.text2)
                             }
                             .buttonStyle(.plain)
-                            .help("Regenerate reply")
+                            .help("Regenerate with \(app.selectedModel?.alias ?? "selected model")")
                         }
                         CopyButton(value: entry.content)
                     }
@@ -862,12 +951,12 @@ private struct FloatingComposer: View {
                     if pm.isLoadingModel {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini)
-                            Text("Loading \(model?.alias ?? "model")…")
+                            Text("Loading \(pm.loadingModelAlias ?? model?.alias ?? "model")…")
                                 .font(Typo.monoCaption)
                                 .foregroundStyle(Palette.text2)
                         }
-                    } else if !pm.isStreaming {
-                        Text("↩ send · ⇧↩ newline")
+                    } else if !pm.isStreaming && canSend {
+                        Text("↩ Send · ⇧↩ New line")
                             .font(.system(size: 10))
                             .foregroundStyle(Palette.text3)
                     }
@@ -916,10 +1005,10 @@ private struct FloatingComposer: View {
             }
             .padding(.horizontal, Space.l)
             .padding(.vertical, Space.m)
-            .chromeGlass(RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
+            .background(Palette.cardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(fieldFocused ? Palette.text.opacity(0.28) : Palette.hairline.opacity(0.6), lineWidth: fieldFocused ? 1 : 0.6)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(fieldFocused ? Palette.text.opacity(0.22) : Palette.hairline, lineWidth: fieldFocused ? 1 : 0.75)
             )
             .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: pm.isStreaming)
             .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: coldStart)
@@ -927,6 +1016,11 @@ private struct FloatingComposer: View {
         }
         .frame(maxWidth: 740)
         .onAppear { fieldFocused = true }
+        .onChange(of: app.showPalette) { wasOpen, isOpen in
+            if wasOpen && !isOpen {
+                DispatchQueue.main.async { fieldFocused = true }
+            }
+        }
     }
 
     private func composerOptionsSummary(_ pm: PlaygroundModel) -> String {
@@ -949,7 +1043,6 @@ private struct RequestOptionsPopover: View {
 
         VStack(alignment: .leading, spacing: Space.m) {
             HStack {
-                EmblemBadge(symbol: "slider.horizontal.3", tint: Palette.thinking, size: 24)
                 Text("Request Options").font(.headline)
                 Spacer()
                 if !pm.overrides.isEmpty {
@@ -1068,32 +1161,39 @@ struct SpeedCheckView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(sc.steps.enumerated()), id: \.element.id) { idx, step in
-                        if idx > 0 { Hairline() }
-                        HStack(spacing: Space.s) {
-                            stepIcon(step.state)
-                            Text(step.title).font(.callout)
-                            Spacer()
-                            if let detail = stepDetail(step.state) {
-                                Text(detail).font(Typo.monoSmall).foregroundStyle(Palette.text2)
-                            }
-                        }
-                        .padding(.horizontal, Space.m)
-                        .padding(.vertical, 9)
-                    }
+                let showChecklist = sc.isRunning || sc.steps.contains {
+                    if case .pending = $0.state { return false }
+                    return true
                 }
-                .elevatedCard(radius: Radius.card)
+                if showChecklist {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(sc.steps.enumerated()), id: \.element.id) { idx, step in
+                            if idx > 0 { Hairline() }
+                            HStack(spacing: Space.s) {
+                                stepIcon(step.state)
+                                Text(step.title).font(.callout)
+                                Spacer()
+                                if let detail = stepDetail(step.state) {
+                                    Text(detail).font(Typo.monoSmall).foregroundStyle(Palette.text2)
+                                }
+                            }
+                            .padding(.horizontal, Space.m)
+                            .padding(.vertical, 9)
+                        }
+                    }
+                    .elevatedCard(radius: Radius.card)
+                }
 
                 if let res = sc.result {
                     VStack(alignment: .leading, spacing: Space.s) {
                         Text("Latest Run").sectionLabelStyle()
+                        let ttft = Fmt.durationParts(res.metrics.ttftWarmS)
                         HStack(spacing: Space.xl) {
                             MetricCell(label: "Decode", value: Fmt.tps(res.metrics.decodeTPSMedian), unit: "tok/s",
                                        delta: Fmt.delta(res.metrics.decodeTPSMedian, vs: baseline?.metrics.decodeTPSMedian))
-                            MetricCell(label: "Prefill 8K", value: Fmt.tps(res.metrics.prefillTPS8K), unit: "tok/s",
+                            MetricCell(label: "8K Prefill", value: Fmt.tps(res.metrics.prefillTPS8K), unit: "tok/s",
                                        delta: Fmt.delta(res.metrics.prefillTPS8K, vs: baseline?.metrics.prefillTPS8K))
-                            MetricCell(label: "TTFT Warm", value: Fmt.duration(res.metrics.ttftWarmS),
+                            MetricCell(label: "Warm TTFT", value: ttft.value, unit: ttft.unit,
                                        delta: Fmt.delta(res.metrics.ttftWarmS, vs: baseline?.metrics.ttftWarmS), deltaPositiveIsGood: false)
                             MetricCell(label: "Peak RAM", value: res.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB",
                                        delta: Fmt.delta(res.metrics.ramGiBPeak, vs: baseline?.metrics.ramGiBPeak), deltaPositiveIsGood: false)
@@ -1104,11 +1204,20 @@ struct SpeedCheckView: View {
                     .elevatedCard(radius: Radius.card)
                 } else if let latest {
                     VStack(alignment: .leading, spacing: Space.s) {
-                        Text("Last Recorded · \(Fmt.dayTime(latest.ts))").sectionLabelStyle()
+                        let provenance = [Fmt.dayTime(latest.ts), latest.serverProfile, latest.preset]
+                            .compactMap { $0?.isEmpty == false ? $0 : nil }
+                            .joined(separator: " · ")
+                        HStack(spacing: Space.xs) {
+                            Text("Last Recorded").sectionLabelStyle()
+                            Text("· \(provenance)")
+                                .font(Typo.monoCaption)
+                                .foregroundStyle(Palette.text3)
+                        }
+                        let ttft = Fmt.durationParts(latest.metrics.ttftWarmS)
                         HStack(spacing: Space.xl) {
                             MetricCell(label: "Decode", value: Fmt.tps(latest.metrics.decodeTPSMedian), unit: "tok/s")
-                            MetricCell(label: "Prefill 8K", value: Fmt.tps(latest.metrics.prefillTPS8K), unit: "tok/s")
-                            MetricCell(label: "TTFT Warm", value: Fmt.duration(latest.metrics.ttftWarmS))
+                            MetricCell(label: "8K Prefill", value: Fmt.tps(latest.metrics.prefillTPS8K), unit: "tok/s")
+                            MetricCell(label: "Warm TTFT", value: ttft.value, unit: ttft.unit)
                             MetricCell(label: "Peak RAM", value: latest.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB")
                         }
                     }

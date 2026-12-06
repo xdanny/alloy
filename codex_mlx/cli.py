@@ -206,13 +206,27 @@ def _pi(args: argparse.Namespace) -> None:
 
 
 def _gui(args: argparse.Namespace) -> None:
-    """Build (if needed), optionally install to /Applications, and open Alloy.app."""
+    """Open installed Alloy.app, or build & install when requested."""
     if platform.system() != "Darwin":
         raise RuntimeError("Studio GUI requires macOS.")
+    installed_candidates = [
+        Path("/Applications/Alloy.app"),
+        Path.home() / "Applications" / "Alloy.app",
+    ]
+    needs_build = bool(args.rebuild or args.install or args.dmg or args.build_only)
+    if not needs_build:
+        installed = next((p for p in installed_candidates if p.is_dir()), None)
+        if installed is not None:
+            subprocess.run(["open", "-a", str(installed)], check=True)
+            return
+
     studio_dir = ROOT / "apps" / "CodexMLXStudio"
     build_script = studio_dir / "scripts" / "build-app.sh"
     if not build_script.is_file():
-        raise RuntimeError(f"GUI build script not found at {build_script}")
+        raise RuntimeError(
+            f"Alloy.app is not installed and build sources were not found at {build_script}. "
+            "Reinstall with: curl -fsSL https://raw.githubusercontent.com/xdanny/codex-mlx-bench/main/scripts/install-alloy.sh | bash"
+        )
     cmd = ["/bin/bash", str(build_script)]
     if args.rebuild:
         cmd.append("--rebuild")
@@ -222,9 +236,9 @@ def _gui(args: argparse.Namespace) -> None:
         cmd.append("--dmg")
     subprocess.run(cmd, cwd=str(studio_dir), check=True)
     app_candidates = [
-        Path("/Applications/Alloy.app") if args.install else studio_dir / ".build" / "Alloy.app",
-        Path.home() / "Applications" / "Alloy.app",
+        *(installed_candidates if args.install else []),
         studio_dir / ".build" / "Alloy.app",
+        *installed_candidates,
         studio_dir / ".build" / "CodexMLXStudio.app",
     ]
     app_bundle = next((p for p in app_candidates if p.is_dir()), None)

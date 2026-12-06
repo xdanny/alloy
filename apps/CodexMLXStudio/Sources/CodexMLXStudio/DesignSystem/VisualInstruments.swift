@@ -189,7 +189,7 @@ struct MemoryRingGauge: View {
 
             if showCenterText {
                 VStack(spacing: 1) {
-                    Text(Fmt.gibString(primaryBytes, decimals: 1))
+                    Text(Fmt.gibString(calc.totalUsedBytes, decimals: 1))
                         .font(.system(size: size * 0.24, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(Palette.text)
                         .contentTransition(.numericText())
@@ -205,8 +205,8 @@ struct MemoryRingGauge: View {
         }
         .frame(width: size, height: size)
         .accessibilityElement()
-        .accessibilityLabel(isLoaded ? "Unified memory budget" : "Projected unified memory budget")
-        .accessibilityValue("\(Fmt.gibString(primaryBytes)) of \(Fmt.gibString(limitBytes, decimals: 0)) gibibytes, \(statusLine)")
+        .accessibilityLabel(isLoaded ? "Loaded models memory budget" : "Estimated memory budget after loading")
+        .accessibilityValue("\(Fmt.gibString(calc.totalUsedBytes)) of \(Fmt.gibString(limitBytes, decimals: 0)) gibibytes, \(statusLine)")
     }
 }
 
@@ -283,9 +283,9 @@ struct InstrumentTile: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Palette.text2)
                 .lineLimit(1)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(value)
-                    .font(.system(size: 16, weight: .semibold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 21, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(isPlaceholder ? Palette.text3 : tint)
                     .contentTransition(.numericText())
                     .lineLimit(1)
@@ -297,10 +297,7 @@ struct InstrumentTile: View {
                 }
             }
         }
-        .padding(.horizontal, Space.m)
-        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .insetCodeWell(fallbackRadius: Radius.field)
     }
 }
 
@@ -410,7 +407,7 @@ struct TactileSegmentedControl<T: Hashable>: View {
                         .background {
                             if active {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(scheme == .dark ? Palette.cardElevated : Color.white)
+                                    .fill(Palette.segmentThumb)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                                             .strokeBorder(Palette.hairline, lineWidth: 0.75)
