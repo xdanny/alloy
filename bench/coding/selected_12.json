@@ -1,0 +1,74 @@
+[
+  {
+    "question_id": "abc391_a",
+    "platform": "atcoder",
+    "title": "Lucky Direction",
+    "difficulty": "easy"
+  },
+  {
+    "question_id": "3773",
+    "platform": "leetcode",
+    "title": "minimum-pair-removal-to-sort-array-i",
+    "difficulty": "easy"
+  },
+  {
+    "question_id": "abc393_b",
+    "platform": "atcoder",
+    "title": "A..B..C",
+    "difficulty": "easy"
+  },
+  {
+    "question_id": "3708",
+    "platform": "leetcode",
+    "title": "zigzag-grid-traversal-with-skip",
+    "difficulty": "easy"
+  },
+  {
+    "question_id": "3794",
+    "platform": "leetcode",
+    "title": "find-the-minimum-amount-of-time-to-brew-potions",
+    "difficulty": "medium"
+  },
+  {
+    "question_id": "abc396_d",
+    "platform": "atcoder",
+    "title": "Minimum XOR Path",
+    "difficulty": "medium"
+  },
+  {
+    "question_id": "3759",
+    "platform": "leetcode",
+    "title": "choose-k-elements-with-maximum-sum",
+    "difficulty": "medium"
+  },
+  {
+    "question_id": "abc394_d",
+    "platform": "atcoder",
+    "title": "Colorful Bracket Sequence",
+    "difficulty": "medium"
+  },
+  {
+    "question_id": "3786",
+    "platform": "leetcode",
+    "title": "longest-palindromic-subsequence-after-at-most-k-operations",
+    "difficulty": "medium"
+  },
+  {
+    "question_id": "arc191_a",
+    "platform": "atcoder",
+    "title": "Replace Digits",
+    "difficulty": "medium"
+  },
+  {
+    "question_id": "abc391_e",
+    "platform": "atcoder",
+    "title": "Hierarchical Majority Vote",
+    "difficulty": "hard"
+  },
+  {
+    "question_id": "3733",
+    "platform": "leetcode",
+    "title": "length-of-longest-v-shaped-diagonal-segment",
+    "difficulty": "hard"
+  }
+]

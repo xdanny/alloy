@@ -1,0 +1,79 @@
+diff --git a/src/line_index.rs b/src/line_index.rs
+index 197208c..48932ce 100644
+--- a/src/line_index.rs
++++ b/src/line_index.rs
+@@ -8,24 +8,50 @@ pub struct LineIndex<'a> {
+ impl<'a> LineIndex<'a> {
+     pub fn new(text: &'a str) -> Self {
+         let starts = std::iter::once(0)
+-            .chain(text.chars().enumerate().filter_map(|(i, ch)| (ch == '\n').then_some(i + 1)))
++            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+             .collect();
+         Self { text, starts }
+     }
+ 
+     pub fn position(&self, offset: usize) -> Option<Position> {
+-        if offset > self.text.len() {
++        if !self.text.is_char_boundary(offset) {
+             return None;
+         }
+         let line = self.starts.partition_point(|start| *start <= offset) - 1;
+-        let column = self.text[self.starts[line]..offset].chars().count();
++        let (start, end) = self.line_bounds(line)?;
++        if offset > end {
++            return None;
++        }
++        let column = self.text[start..offset].encode_utf16().count();
+         Some(Position { line, column })
+     }
+ 
+     pub fn offset(&self, position: Position) -> Option<usize> {
+-        let start = *self.starts.get(position.line)?;
+-        let offset = start.checked_add(position.column)?;
+-        (offset <= self.text.len()).then_some(offset)
++        let (start, end) = self.line_bounds(position.line)?;
++        let mut column = 0;
++        for (byte, ch) in self.text[start..end].char_indices() {
++            if column == position.column {
++                return Some(start + byte);
++            }
++            column += ch.len_utf16();
++        }
++        (column == position.column).then_some(end)
++    }
++
++    fn line_bounds(&self, line: usize) -> Option<(usize, usize)> {
++        let start = *self.starts.get(line)?;
++        let end = match self.starts.get(line + 1) {
++            Some(next) => {
++                let lf = next - 1;
++                if lf > start && self.text.as_bytes()[lf - 1] == b'\r' {
++                    lf - 1
++                } else {
++                    lf
++                }
++            }
++            None => self.text.len(),
++        };
++        Some((start, end))
+     }
+ }
+ 
+diff --git a/src/span.rs b/src/span.rs
+index b036fe7..33902cb 100644
+--- a/src/span.rs
++++ b/src/span.rs
+@@ -15,9 +15,12 @@ pub struct Span {
+ 
+ impl Span {
+     pub fn from_offsets(index: &LineIndex<'_>, range: Range<usize>) -> Option<Self> {
++        if range.start > range.end {
++            return None;
++        }
+         Some(Self {
+             start: index.position(range.start)?,
+-            end: index.position(range.end.saturating_sub(1))?,
++            end: index.position(range.end)?,
+         })
+     }
+ }

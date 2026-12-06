@@ -1,0 +1,86 @@
+{
+  "runtime": {
+    "repo": "jundot/omlx",
+    "revision": "9d090f1e8ee3f3993ef7dea572728c47209c1e79",
+    "python": "3.12",
+    "mlx": "0.32.5",
+    "venv": "~/.local/share/omlx-venv",
+    "source_dir": "~/.local/src/omlx",
+    "build_env": {"OMLX_WITH_CUSTOM_KERNEL": "1"},
+    "native_metal_kernels_verified": true
+  },
+  "drafts": [
+    {
+      "slug": "qwen4-35b-dflash2",
+      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+      "size_gib": 0.74
+    },
+    {
+      "slug": "inkling-2-mini-dflash2",
+      "repo": "incoai/Inkling-2-Mini-DFlash2",
+      "revision": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+      "size_gib": 0.92
+    }
+  ],
+  "models": [
+    {
+      "slug": "qwen3.5-35b-optiq-4bit",
+      "repo": "mlx-community/Qwen3.5-35B-A3B-OptiQ-4bit",
+      "revision": "64e073bdd6d8805271789b44f14e0c8a35086c1b",
+      "size_gib": 21.95,
+      "context_window": 262144,
+      "mtp": {"available": true, "import_mtplx": "optiq/mtp.safetensors"}
+    },
+    {
+      "slug": "qwen4-35b-unsloth-4bit",
+      "repo": "unsloth/Qwen4-35B-A3B-MLX-4bit",
+      "revision": "f8a506500fc92edbc677b9155bf561745b85d942",
+      "size_gib": 32.52,
+      "context_window": 1048576,
+      "dflash": "qwen4-35b-dflash2",
+      "mtp": {"available": false, "tensors": 0},
+      "qwen4_ple_ssd_offload_supported": true
+    },
+    {
+      "slug": "qwen4-35b-oq4e-mtp",
+      "repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+      "size_gib": 32.80,
+      "context_window": 1048576,
+      "dflash": "qwen4-35b-dflash2",
+      "mtp": {"available": true, "tensors": 76},
+      "qwen4_ple_ssd_offload_supported": true
+    },
+    {
+      "slug": "qwen4-35b-oq5e-mtp",
+      "repo": "mlx-community/Qwen4-35B-A3B-oQ5e-mtp",
+      "revision": "ea10e5e987e201c6500095fa2fbc1c9d5068a41d",
+      "size_gib": 38.99,
+      "context_window": 1048576,
+      "dflash": "qwen4-35b-dflash2",
+      "mtp": {"available": true, "tensors": 76},
+      "qwen4_ple_ssd_offload_supported": true
+    },
+    {
+      "slug": "qwen4-35b-oq6e-mtp",
+      "repo": "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+      "revision": "4d0d781bd280aa98bddad170406e1837d10f01ce",
+      "size_gib": 45.38,
+      "context_window": 1048576,
+      "dflash": "qwen4-35b-dflash2",
+      "mtp": {"available": true, "tensors": 76},
+      "qwen4_ple_ssd_offload_supported": true
+    },
+    {
+      "slug": "inkling-2-mini-oq4e-mtp",
+      "repo": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+      "revision": "3eea042751cd296b7266628a8342c1749242e1fe",
+      "size_gib": 15.71,
+      "context_window": 1048576,
+      "dflash": "inkling-2-mini-dflash2",
+      "mtp": {"available": true, "format": "BF16 DSpark", "file": "mtp.safetensors"},
+      "quantization": "native NVFP4"
+    }
+  ]
+}

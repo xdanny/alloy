@@ -1,0 +1,8 @@
+{
+  "name": "ndjson-stream",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts"
+  }
+}

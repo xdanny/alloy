@@ -1,0 +1,143 @@
+{
+  "hardware": "Apple M5 Pro, 64 GiB Unified Memory, macOS 27.2.1",
+  "runtime": {
+    "omlx": "9d090f1e8ee3f3993ef7dea572728c47209c1e79",
+    "mlx": "0.32.5",
+    "burst_decode": "aggressive (max_steps=64, budget_single_s=0.2s)"
+  },
+  "workload": "512-token Python LRU cache with TTL code generation, greedy temp=0, 1M context window (affine8 KV on Qwen4, a8_prefill_min_tokens=4096)",
+  "drafts": {
+    "qwen4": "RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+    "inkling": "incoai/Inkling-2-Mini-DFlash2@4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+  },
+  "runs": [
+    {
+      "model": "qwen4-35b-oq6e-mtp",
+      "config": "mtp_d2 + 1M + kv8",
+      "warm_decode_tok_s": 89.3,
+      "rep0_tok_s": 42.3,
+      "rep1_tok_s": 89.3,
+      "memory_gib": 29.09
+    },
+    {
+      "model": "qwen4-35b-oq6e-mtp",
+      "config": "dflash2_q4_adaptive",
+      "warm_decode_tok_s": 108.95,
+      "rep0_tok_s": 51.01,
+      "rep1_tok_s": 108.95,
+      "memory_gib": 29.15
+    },
+    {
+      "model": "qwen4-35b-oq6e-mtp",
+      "config": "dflash2_q4_full",
+      "warm_decode_tok_s": 112.11,
+      "rep0_tok_s": 28.83,
+      "rep1_tok_s": 112.11,
+      "memory_gib": 29.0
+    },
+    {
+      "model": "qwen4-35b-oq6e-mtp",
+      "config": "dflash2_bf16_adaptive",
+      "warm_decode_tok_s": 104.83,
+      "rep0_tok_s": 50.21,
+      "rep1_tok_s": 104.83,
+      "memory_gib": 28.86
+    },
+    {
+      "model": "qwen4-35b-oq5e-mtp",
+      "config": "mtp_d2 + 1M + kv8",
+      "warm_decode_tok_s": 96.15,
+      "rep0_tok_s": 24.19,
+      "rep1_tok_s": 96.15,
+      "memory_gib": 24.78
+    },
+    {
+      "model": "qwen4-35b-oq5e-mtp",
+      "config": "dflash2_q4_adaptive",
+      "warm_decode_tok_s": 108.47,
+      "rep0_tok_s": 57.98,
+      "rep1_tok_s": 108.47,
+      "memory_gib": 25.02
+    },
+    {
+      "model": "qwen4-35b-oq4e-mtp",
+      "config": "mtp_d2_resident",
+      "warm_decode_tok_s": 109.38,
+      "rep0_tok_s": 50.97,
+      "rep1_tok_s": 109.38,
+      "memory_gib": 32.83
+    },
+    {
+      "model": "qwen4-35b-oq4e-mtp",
+      "config": "dflash2_q4_resident",
+      "warm_decode_tok_s": 129.31,
+      "rep0_tok_s": 53.64,
+      "rep1_tok_s": 129.31,
+      "memory_gib": 33.23
+    },
+    {
+      "model": "qwen4-35b-oq4e-mtp",
+      "config": "dflash2_q4_ssd36gb",
+      "warm_decode_tok_s": 119.34,
+      "rep0_tok_s": 32.07,
+      "rep1_tok_s": 119.34,
+      "memory_gib": 21.37
+    },
+    {
+      "model": "inkling-2-mini-oq4e-mtp",
+      "config": "mtp_d2",
+      "warm_decode_tok_s": 56.1,
+      "rep0_tok_s": 41.26,
+      "rep1_tok_s": 56.1,
+      "memory_gib": 16.63
+    },
+    {
+      "model": "inkling-2-mini-oq4e-mtp",
+      "config": "dflash2_q4_adaptive",
+      "warm_decode_tok_s": 60.79,
+      "rep0_tok_s": 44.15,
+      "rep1_tok_s": 60.79,
+      "memory_gib": 16.4
+    },
+    {
+      "model": "inkling-2-mini-oq4e-mtp",
+      "config": "dflash2_q4 + loopcd",
+      "warm_decode_tok_s": 48.49,
+      "rep0_tok_s": 41.49,
+      "rep1_tok_s": 48.49,
+      "memory_gib": 16.28
+    },
+    {
+      "model": "qwen4-35b-oq6e-mtp",
+      "config": "dflash2_q4_full_b4",
+      "warm_decode_tok_s": 110.6,
+      "rep0_tok_s": 54.67,
+      "rep1_tok_s": 110.6,
+      "memory_gib": 29.18
+    },
+    {
+      "model": "qwen4-35b-oq5e-mtp",
+      "config": "dflash2_q4_full_ssd36gb",
+      "warm_decode_tok_s": 118.34,
+      "rep0_tok_s": 28.63,
+      "rep1_tok_s": 118.34,
+      "memory_gib": 25.06
+    },
+    {
+      "model": "qwen4-35b-oq4e-mtp",
+      "config": "dflash2_q4_full_res",
+      "warm_decode_tok_s": 130.36,
+      "rep0_tok_s": 55.61,
+      "rep1_tok_s": 130.36,
+      "memory_gib": 33.22
+    },
+    {
+      "model": "qwen4-35b-unsloth-4bit",
+      "config": "dflash2_q4_full_res",
+      "warm_decode_tok_s": 135.63,
+      "rep0_tok_s": 27.87,
+      "rep1_tok_s": 135.63,
+      "memory_gib": 33.72
+    }
+  ]
+}

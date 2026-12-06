@@ -1,0 +1,43 @@
+diff --git a/catalog/cli.py b/catalog/cli.py
+index ba5bf72..bc31f46 100644
+--- a/catalog/cli.py
++++ b/catalog/cli.py
+@@ -1,6 +1,7 @@
+ import argparse
+ import json
+ from dataclasses import asdict
++from itertools import islice
+ from pathlib import Path
+ 
+ from .client import iter_items
+@@ -22,8 +23,8 @@ def main(argv: list[str] | None = None) -> int:
+         return pages[cursor or ""]
+ 
+     items = iter_items(fetch, page_size=args.page_size)
+-    if args.limit:
+-        items = [item for index, item in enumerate(items) if index < args.limit]
++    if args.limit is not None:
++        items = islice(items, args.limit)
+     print(json.dumps([asdict(item) for item in items]))
+     return 0
+ 
+diff --git a/catalog/client.py b/catalog/client.py
+index 7374af7..aed7af2 100644
+--- a/catalog/client.py
++++ b/catalog/client.py
+@@ -7,9 +7,13 @@ FetchPage = Callable[[str | None, int], dict]
+ 
+ def iter_items(fetch_page: FetchPage, *, page_size: int = 100) -> Iterator[Item]:
+     cursor = None
++    seen = set()
+     while True:
+         page = decode_page(fetch_page(cursor, page_size))
+-        if not page.items or not page.next_cursor:
++        for item in page.items:
++            if item.id not in seen:
++                seen.add(item.id)
++                yield item
++        if not page.next_cursor:
+             break
+-        yield from page.items
+         cursor = page.next_cursor
