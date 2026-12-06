@@ -11,54 +11,96 @@
     "dflash_draft_model": null,
     "dflash_draft_quant_enabled": true,
     "dflash_draft_quant_weight_bits": 4,
-    "dflash_verify_mode": "dflash",
+    "dflash_block_size": 4,
+    "dflash_verify_mode": "adaptive",
     "a8_prefill_enabled": false,
     "a8_prefill_min_tokens": 4096,
     "qwen35_ane_prefill_enabled": false,
     "turboquant_kv_enabled": false,
-    "turboquant_kv_scheme": "affine8",
-    "turboquant_kv_bits": 8,
     "thinking_budget_enabled": false
   },
   "models": {
     "qwen3.5-35b-optiq-4bit": {
       "max_context_window": 262144,
       "mtp_enabled": true,
-      "a8_prefill_enabled": true
+      "a8_prefill_enabled": true,
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repetition_penalty": 1.0
     },
     "qwen4-35b-unsloth-4bit": {
       "dflash_enabled": true,
       "dflash_draft_model": "qwen4-35b-dflash2",
+      "dflash_block_size": 4,
+      "dflash_verify_mode": "dflash",
       "a8_prefill_enabled": true,
-      "turboquant_kv_enabled": true
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "preserve_thinking": true
     },
     "qwen4-35b-oq4e-mtp": {
       "trust_remote_code": true,
       "dflash_enabled": true,
       "dflash_draft_model": "qwen4-35b-dflash2",
+      "dflash_block_size": 4,
+      "dflash_verify_mode": "dflash",
       "a8_prefill_enabled": true,
-      "turboquant_kv_enabled": true
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "preserve_thinking": true
     },
     "qwen4-35b-oq5e-mtp": {
       "trust_remote_code": true,
       "qwen4_ple_ssd_offload": true,
       "dflash_enabled": true,
       "dflash_draft_model": "qwen4-35b-dflash2",
+      "dflash_block_size": 6,
+      "dflash_verify_mode": "adaptive",
       "a8_prefill_enabled": true,
-      "turboquant_kv_enabled": true
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "preserve_thinking": true
     },
     "qwen4-35b-oq6e-mtp": {
+      "is_default": true,
       "trust_remote_code": true,
       "qwen4_ple_ssd_offload": true,
       "dflash_enabled": true,
       "dflash_draft_model": "qwen4-35b-dflash2",
+      "dflash_block_size": 6,
+      "dflash_verify_mode": "adaptive",
       "a8_prefill_enabled": true,
-      "turboquant_kv_enabled": true
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "preserve_thinking": true
     },
     "inkling-2-mini-oq4e-mtp": {
       "dflash_enabled": true,
       "dflash_draft_model": "inkling-2-mini-dflash2",
-      "dflash_verify_mode": "adaptive"
+      "dflash_block_size": 8,
+      "dflash_verify_mode": "adaptive",
+      "temperature": 1.0,
+      "thinking_budget_enabled": true,
+      "thinking_budget_tokens": 2048
     }
   }
 }

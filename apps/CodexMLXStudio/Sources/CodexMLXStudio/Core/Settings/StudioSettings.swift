@@ -1,0 +1,134 @@
+import Foundation
+import ServiceManagement
+
+nonisolated enum ServerProfile: String, CaseIterable, Identifiable, Sendable, Codable {
+    case codex64 = "codex-64gb"
+    case codex36 = "codex-36gb"
+    case benchNoCache = "bench-nocache"
+    case benchSSDOnly = "bench-ssd-only"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .codex64: "64 GB"
+        case .codex36: "36 GB"
+        case .benchNoCache: "Bench: no cache"
+        case .benchSSDOnly: "Bench: SSD only"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .codex64: "64 GB (guard 48)"
+        case .codex36: "36 GB (guard 27)"
+        case .benchNoCache: "Bench: no cache"
+        case .benchSSDOnly: "Bench: SSD only"
+        }
+    }
+
+    var defaultGuardGB: Double? {
+        switch self {
+        case .codex64: 48
+        case .codex36: 27
+        default: nil
+        }
+    }
+}
+
+/// User preferences persisted to UserDefaults (API key lives in the Keychain, see `Keychain`).
+@Observable
+final class StudioSettings {
+    private let defaults = UserDefaults.standard
+
+    var repoPath: String { didSet { defaults.set(repoPath, forKey: "repoPath") } }
+    var host: String { didSet { defaults.set(host, forKey: "host") } }
+    var port: Int { didSet { defaults.set(port, forKey: "port") } }
+    var terminal: TerminalApp { didSet { defaults.set(terminal.rawValue, forKey: "terminal") } }
+    var projectDirectory: String { didSet { defaults.set(projectDirectory, forKey: "projectDirectory") } }
+    var serverProfile: ServerProfile { didSet { defaults.set(serverProfile.rawValue, forKey: "serverProfile") } }
+    /// Optional custom memory guard; nil = profile default.
+    var customGuardGB: Double? { didSet { defaults.set(customGuardGB, forKey: "customGuardGB") } }
+    var ramBudgetGB: Double { didSet { defaults.set(ramBudgetGB, forKey: "ramBudgetGB") } }
+    var autoSaveSpeedChecks: Bool { didSet { defaults.set(autoSaveSpeedChecks, forKey: "autoSaveSpeedChecks") } }
+    var confirmBeforeRestart: Bool { didSet { defaults.set(confirmBeforeRestart, forKey: "confirmBeforeRestart") } }
+    var showLogOnFailure: Bool { didSet { defaults.set(showLogOnFailure, forKey: "showLogOnFailure") } }
+    var apiKey: String? {
+        didSet { Keychain.write(apiKey) }
+    }
+
+    init() {
+        let savedRepo = defaults.string(forKey: "repoPath")
+        if let savedRepo, StudioSettings.isValidRepo(savedRepo) {
+            repoPath = savedRepo
+        } else {
+            repoPath = StudioSettings.detectRepoPath()
+        }
+        host = defaults.string(forKey: "host") ?? "127.0.0.1"
+        let storedPort = defaults.integer(forKey: "port")
+        port = storedPort == 0 ? 8000 : storedPort
+        terminal = TerminalApp(rawValue: defaults.string(forKey: "terminal") ?? "") ?? .terminal
+        projectDirectory = defaults.string(forKey: "projectDirectory") ?? NSHomeDirectory()
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        let detectedProfile: ServerProfile = physicalGB <= 42.0 ? .codex36 : .codex64
+        serverProfile = ServerProfile(rawValue: defaults.string(forKey: "serverProfile") ?? "") ?? detectedProfile
+        customGuardGB = defaults.object(forKey: "customGuardGB") as? Double
+        let budget = defaults.double(forKey: "ramBudgetGB")
+        ramBudgetGB = budget == 0 ? (detectedProfile.defaultGuardGB ?? 48) : budget
+        autoSaveSpeedChecks = defaults.object(forKey: "autoSaveSpeedChecks") as? Bool ?? true
+        confirmBeforeRestart = defaults.object(forKey: "confirmBeforeRestart") as? Bool ?? true
+        showLogOnFailure = defaults.object(forKey: "showLogOnFailure") as? Bool ?? true
+        apiKey = Keychain.read()
+    }
+
+    var rootURL: URL { URL(string: "http://\(host):\(port)") ?? URL(string: "http://127.0.0.1:8000")! }
+    var openAIBase: String { "http://\(host):\(port)/v1" }
+    var anthropicBase: String { "http://\(host):\(port)" }
+    var hostPort: String { "\(host):\(port)" }
+
+    var effectiveGuardGB: Double? { customGuardGB ?? serverProfile.defaultGuardGB }
+
+    var repoIsValid: Bool { StudioSettings.isValidRepo(repoPath) }
+
+    static func isValidRepo(_ path: String) -> Bool {
+        FileManager.default.fileExists(atPath: "\(path)/locks/manifest.json")
+            && FileManager.default.fileExists(atPath: "\(path)/scripts/serve.sh")
+    }
+
+    /// Resolve repo path cleanly without touching TCC-protected folders unless explicitly configured:
+    /// 1) `AlloyRepoPath` stamped in Info.plist during `./scripts/install-alloy.sh` / `build-app.sh`
+    /// 2) Walking up from the running `.app` / executable (dev builds)
+    /// 3) Standard standalone install root `~/.local/share/alloy`
+    static func detectRepoPath() -> String {
+        if let plistRepo = Bundle.main.object(forInfoDictionaryKey: "AlloyRepoPath") as? String,
+           !plistRepo.isEmpty,
+           isValidRepo(plistRepo) {
+            return plistRepo
+        }
+        var url = Bundle.main.bundleURL
+        for _ in 0..<8 {
+            if isValidRepo(url.path) {
+                return url.path
+            }
+            url.deleteLastPathComponent()
+        }
+        let standard = "\(NSHomeDirectory())/.local/share/alloy"
+        if isValidRepo(standard) { return standard }
+        return standard
+    }
+
+    // MARK: Launch at login (bundle only)
+
+    var canLaunchAtLogin: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                NSLog("CodexMLX Studio: launch at login change failed: \(error.localizedDescription)")
+            }
+        }
+    }
+}

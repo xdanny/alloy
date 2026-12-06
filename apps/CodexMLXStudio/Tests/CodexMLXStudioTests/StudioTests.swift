@@ -1,0 +1,219 @@
+import Foundation
+import Testing
+@testable import CodexMLXStudio
+
+@MainActor
+@Suite("Alloy Studio Core & UI Logic Tests")
+struct StudioTests {
+    @Test("RateCalculator computes delta decode and prefill rates cleanly")
+    func rateCalculatorDeltas() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let t1 = Date(timeIntervalSince1970: 1002)
+        let s0 = StatsSample(date: t0, promptTokens: 1000, completionTokens: 100, cachedTokens: 200,
+                             prefillDuration: 0.5, generationDuration: 1.0)
+        let s1 = StatsSample(date: t1, promptTokens: 3000, completionTokens: 320, cachedTokens: 1200,
+                             prefillDuration: 1.5, generationDuration: 3.0)
+        let rate = RateCalculator.rates(prev: s0, cur: s1)
+        #expect(rate.decodeTPS != nil)
+        #expect(abs((rate.decodeTPS ?? 0) - 110.0) < 0.01)
+        #expect(abs((rate.prefillTPS ?? 0) - 1000.0) < 0.01)
+        #expect(rate.cachedDelta == 1000)
+        #expect(rate.promptDelta == 2000)
+        #expect(!rate.reset)
+    }
+
+    @Test("RateCalculator resets cleanly on server restart counter drop")
+    func rateCalculatorReset() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let t1 = Date(timeIntervalSince1970: 1001)
+        let s0 = StatsSample(date: t0, promptTokens: 5000, completionTokens: 800, cachedTokens: 1000,
+                             prefillDuration: 2.0, generationDuration: 8.0)
+        let s1 = StatsSample(date: t1, promptTokens: 100, completionTokens: 20, cachedTokens: 0,
+                             prefillDuration: 0.1, generationDuration: 0.2)
+        let rate = RateCalculator.rates(prev: s0, cur: s1)
+        #expect(rate.reset)
+        #expect(rate.decodeTPS == nil)
+        #expect(rate.prefillTPS == nil)
+    }
+
+    @Test("ModelSettingsPatch serializes only touched keys including explicit nulls")
+    func settingsPatchExplicitNulls() throws {
+        let patch = ModelSettingsPatch(["temperature": .number(1.0), "mtp_fixed_depth": .null])
+        let data = try JSONEncoder().encode(patch)
+        let raw = String(decoding: data, as: UTF8.self)
+        #expect(raw.contains("\"temperature\":1"))
+        #expect(raw.contains("\"mtp_fixed_depth\":null"))
+        #expect(!raw.contains("dflash_enabled"))
+    }
+
+    @Test("ExperimentRanking enforces tool-call, swap, and error gates")
+    func experimentRankingGates() {
+        var goodMetrics = ExperimentMetrics()
+        goodMetrics.decodeTPSMedian = 106.5
+        goodMetrics.prefillTPS8K = 2700
+        goodMetrics.ttftWarmS = 0.25
+        goodMetrics.ramGiBPeak = 29.8
+        goodMetrics.swapDeltaBytes = 0
+        goodMetrics.toolCallOK = true
+        let good = Experiment(
+            kind: "speed-check", model: "qwen4-35b-oq6e-mtp", serverProfile: "codex-64gb",
+            memoryGuardGB: 48, preset: "flagship-64", settings: [:], diffFromBaseline: [:],
+            sampling: "server", metrics: goodMetrics, env: ExperimentEnv(), baseline: false
+        )
+        var brokenMetrics = goodMetrics
+        brokenMetrics.decodeTPSMedian = 140.0
+        brokenMetrics.toolCallOK = false
+        let brokenTool = Experiment(
+            kind: "speed-check", model: "qwen4-35b-oq6e-mtp", serverProfile: "codex-64gb",
+            memoryGuardGB: 48, preset: nil, settings: [:], diffFromBaseline: [:],
+            sampling: "server", metrics: brokenMetrics, env: ExperimentEnv(), baseline: false
+        )
+        let best = ExperimentRanking.best([brokenTool, good], objective: .fastestDecode, model: "qwen4-35b-oq6e-mtp")
+        #expect(best?.id == good.id)
+    }
+
+    @Test("Formatters match Alloy tabular binary GiB conventions with dot decimals")
+    func formatters() {
+        #expect(Fmt.tps(112.44) == "112.4")
+        #expect(Fmt.tps(2710.2) == "2,710")
+        #expect(Fmt.context(1_048_576) == "1M")
+        #expect(Fmt.context(262_144) == "256K")
+        #expect(Fmt.bytes(32_319_628_902) == "30.1 GiB")
+        #expect(Fmt.bytes(536_870_912) == "512 MiB")
+    }
+
+    @Test("ModelEntry separates active PLE RAM estimate from disk footprint")
+    func modelEntryPLETruthfulness() {
+        let json: JSONValue = .object([
+            "id": .string("qwen4-35b-oq6e-mtp"),
+            "loaded": .bool(false),
+            "estimated_size": .number(51_152_978_794),
+            "qwen4_ple_ssd_offload_supported": .bool(true),
+            "qwen4_ple_resident_bytes": .number(51_152_978_794),
+            "qwen4_ple_mmap_bytes": .number(32_319_628_902),
+            "settings": .object(["qwen4_ple_ssd_offload": .bool(true)]),
+        ])
+        let entry = ModelEntry(json: json)
+        #expect(entry.estimatedRamBytes == 32_319_628_902)
+        #expect(entry.diskFootprintBytes == 51_152_978_794)
+        #expect(entry.displaySize == "~30.1 GiB")
+    }
+
+    @Test("SuggestedSpec adapts PLE offload to actual Mac RAM and refuses unknown models")
+    func suggestedSpecHardwareMath() {
+        let qwen6 = ModelEntry(json: .object([
+            "id": .string("qwen4-35b-oq6e-mtp"),
+            "config_model_type": .string("qwen4_moe"),
+            "qwen4_ple_ssd_offload_supported": .bool(true),
+            "qwen4_ple_resident_bytes": .number(51_152_978_794),
+            "qwen4_ple_mmap_bytes": .number(32_319_628_902),
+            "dflash_compatible": .bool(true),
+            "a8_prefill_supported": .bool(true),
+        ]))
+        // On a 64 GB Mac (48 GiB guard), oQ6e (~47.6 GiB resident) MUST enable PLE SSD
+        let spec64 = SuggestedSpec.forModel(qwen6, guardGB: 48.0, draftsDir: "/nonexistent")
+        #expect(spec64 != nil)
+        #expect(spec64?.settings["qwen4_ple_ssd_offload"] == .bool(true))
+        #expect(spec64?.settings["temperature"] == .number(1.0))
+        #expect(spec64?.settings["preserve_thinking"] == .bool(true))
+        #expect(spec64?.settings["trust_remote_code"] == nil) // Never silently force custom code!
+
+        // On a 128 GB Mac (96 GiB guard), oQ6e fits resident in RAM -> PLE SSD stays OFF for peak speed!
+        let spec128 = SuggestedSpec.forModel(qwen6, guardGB: 96.0, draftsDir: "/nonexistent")
+        #expect(spec128?.settings["qwen4_ple_ssd_offload"] == .bool(false))
+
+        // Unrecognized checkpoint MUST return nil (never fabricate Qwen4 settings)
+        let unknown = ModelEntry(json: .object(["id": .string("mystery-org/custom-7b-4bit")]))
+        #expect(SuggestedSpec.forModel(unknown, guardGB: 48.0, draftsDir: "/nonexistent") == nil)
+    }
+
+    @Test("HFFitCalculator applies PLE-aware RAM estimates and accurate fit bands")
+    func hfFitBands() {
+        let guard48: Int64 = 48 * 1_073_741_824
+        // Qwen4 oQ6e (45.4 GiB disk -> ~28.1 GiB RAM via PLE SSD on 48 GiB guard = Comfortable)
+        let oq6 = HFFitCalculator.estimate(repoID: "mlx-community/Qwen4-35B-A3B-oQ6e-mtp", sizeBytes: Int64(45.4 * 1_073_741_824), limitBytes: guard48)
+        #expect(oq6.usesPLE)
+        #expect(oq6.band == .comfortable)
+
+        // Qwen4 oQ8e (57.8 GiB disk -> ~35.8 GiB RAM via PLE SSD on 48 GiB guard = Tight)
+        let oq8 = HFFitCalculator.estimate(repoID: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp", sizeBytes: Int64(57.8 * 1_073_741_824), limitBytes: guard48)
+        #expect(oq8.usesPLE)
+        #expect(oq8.band == .tight)
+
+        // 46.5 GiB dense non-PLE model on 48 GiB guard = Near limit (94–100%)
+        let near = HFFitCalculator.estimate(repoID: "mlx-community/Dense-70B-4bit", sizeBytes: Int64(46.5 * 1_073_741_824), limitBytes: guard48)
+        #expect(!near.usesPLE)
+        #expect(near.band == .nearLimit)
+
+        // 200 GiB model = Over limit
+        let over = HFFitCalculator.estimate(repoID: "mlx-community/Huge-405B-4bit", sizeBytes: Int64(200 * 1_073_741_824), limitBytes: guard48)
+        #expect(over.band == .overLimit)
+
+        // Zero size = Unknown
+        let unk = HFFitCalculator.estimate(repoID: "org/unknown", sizeBytes: 0, limitBytes: guard48)
+        #expect(unk.band == .unknown)
+    }
+
+    @Test("SyntaxHighlighter tokenizes Python, JSON, and Swift accurately")
+    func syntaxHighlighter() {
+        let py = SyntaxHighlighter.tokenize("def foo():\n    # comment\n    return \"ok\" + 42", language: "python")
+        #expect(py.contains { $0.kind == .keyword })
+        #expect(py.contains { $0.kind == .comment })
+        #expect(py.contains { $0.kind == .string })
+        #expect(py.contains { $0.kind == .number })
+
+        let json = SyntaxHighlighter.tokenize("{\"command\": \"uv\", \"enabled\": true}", language: "json")
+        #expect(json.contains { $0.kind == .type }) // JSON keys highlighted as type/cyan
+        #expect(json.contains { $0.kind == .string })
+        #expect(json.contains { $0.kind == .keyword })
+    }
+
+    @Test("ModelMetadataBadge extracts clean family and quantization labels")
+    func metadataBadges() {
+        #expect(ModelMetadataBadge.family(for: "qwen4-35b-oq6e-mtp") == "Qwen4")
+        #expect(ModelMetadataBadge.quant(for: "qwen4-35b-oq6e-mtp") == "oQ6e")
+        #expect(ModelMetadataBadge.family(for: "inkling-2-mini-oq4e-mtp") == "Inkling")
+        #expect(ModelMetadataBadge.quant(for: "qwen4-35b-unsloth-4bit") == "4-bit")
+    }
+
+    @Test("TweaksModel isolates drafts strictly by model ID")
+    @MainActor
+    func tweaksDraftIsolation() {
+        let tm = TweaksModel()
+        let mA = ModelEntry(json: .object(["id": .string("model-a"), "settings": .object(["temperature": .number(0.7)])]))
+        let mB = ModelEntry(json: .object(["id": .string("model-b"), "settings": .object(["temperature": .number(0.7)])]))
+
+        tm.selectModel(mA.id)
+        tm.stage("temperature", value: .number(1.0), model: mA, draftsDir: "/tmp")
+        #expect(tm.isDirty)
+        #expect(tm.boundModelID == "model-a")
+
+        // Switching to Model B MUST discard Model A's unsaved draft so it can never leak!
+        tm.selectModel(mB.id)
+        #expect(!tm.isDirty)
+        #expect(tm.boundModelID == "model-b")
+    }
+
+    @Test("AccessibilityID registry produces distinct identifiers across screens")
+    func accessibilityIDsUnique() {
+        let ids = [
+            AccessibilityID.toolbarStatusPill,
+            AccessibilityID.toolbarServerControl,
+            AccessibilityID.sidebarRoot,
+            AccessibilityID.sidebarAddModel,
+            AccessibilityID.sidebarMemoryFooter,
+            AccessibilityID.modelsScreen,
+            AccessibilityID.modelsHeroCard,
+            AccessibilityID.modelsMemoryRing,
+            AccessibilityID.chatScreen,
+            AccessibilityID.chatComposerInput,
+            AccessibilityID.chatComposerSendButton,
+            AccessibilityID.connectScreen,
+            AccessibilityID.connectMcpCard,
+            AccessibilityID.connectMcpVerifyBtn,
+            AccessibilityID.hfSheet,
+            AccessibilityID.hfSearchField,
+        ]
+        #expect(Set(ids).count == ids.count)
+    }
+}

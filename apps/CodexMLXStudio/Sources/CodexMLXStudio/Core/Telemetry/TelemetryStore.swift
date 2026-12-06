@@ -1,0 +1,284 @@
+import Foundation
+import SwiftUI
+
+/// Measured TTFT of the last Playground / Speed Check / probe request (server stats don't expose TTFT).
+struct RequestMetrics: Equatable {
+    var ttft: Double?
+    var decodeTPS: Double?
+    var model: String
+    var endpoint: ChatEndpoint
+    var date: Date
+}
+
+enum PollMode: Equatable {
+    case serve, other, hidden
+
+    var live: Duration { self == .serve ? .seconds(1) : (self == .other ? .seconds(2) : .seconds(5)) }
+    var models: Duration { self == .serve ? .seconds(5) : (self == .other ? .seconds(10) : .seconds(30)) }
+    var bench: Duration? { self == .serve ? .seconds(5) : (self == .other ? .seconds(10) : nil) }
+}
+
+/// Poll loops, derived live rates, ring buffers, and `ServerPhase` (§4.4).
+@Observable
+final class TelemetryStore {
+    let client: OMLXClient
+
+    // Raw state
+    private(set) var health: Health?
+    private(set) var stats: ServerStats?
+    private(set) var models: [ModelEntry] = []
+    private(set) var benchActive: BenchActive?
+    private(set) var system: SystemSnapshot = .empty
+    private(set) var reachable = false
+    private(set) var lastError: String?
+    private(set) var lastHealthyAt: Date?
+
+    // Derived live metrics
+    private(set) var decodeSeries: [SparkPoint] = []
+    private(set) var prefillSeries: [SparkPoint] = []
+    private(set) var decodeTPS: Double?
+    private(set) var prefillTPS: Double?
+    private(set) var decodeIsStale = true
+    private(set) var prefillIsStale = true
+    private(set) var cacheHit: Double?
+    private(set) var swapGrowing = false
+    var lastRequest: RequestMetrics?
+
+    // Supervisor state (owned by AppModel)
+    var childPID: Int32?
+    var startingSince: Date?
+    var failure: (message: String, code: Int32?)?
+
+    // Per-model UI state
+    var loadErrors: [String: String] = [:]
+    var busyModels: Set<String> = []
+
+    var mode: PollMode = .other {
+        didSet { if oldValue != mode { restartLoops() } }
+    }
+
+    private var prevSample: StatsSample?
+    private var cacheWindow: [(date: Date, cached: Int64, prompt: Int64)] = []
+    private var swapHistory = RingBuffer<Int64>(capacity: 30)
+    private var seriesCounter = 0
+    private var tasks: [Task<Void, Never>] = []
+    private var lastNonZeroDecode: Double?
+    private var lastNonZeroPrefill: Double?
+
+    init(client: OMLXClient) { self.client = client }
+
+    // MARK: Lifecycle
+
+    func start() { restartLoops() }
+
+    func stop() {
+        tasks.forEach { $0.cancel() }
+        tasks.removeAll()
+    }
+
+    private func restartLoops() {
+        stop()
+        tasks.append(Task { [weak self] in await self?.liveLoop() })
+        tasks.append(Task { [weak self] in await self?.modelsLoop() })
+        tasks.append(Task { [weak self] in await self?.benchLoop() })
+        tasks.append(Task { [weak self] in await self?.systemLoop() })
+    }
+
+    /// Force an immediate refresh of everything (⌘R on Serve, after mutations).
+    func refreshNow() async {
+        await pollLive()
+        await refreshModels()
+        await pollBench()
+    }
+
+    private func liveLoop() async {
+        var backoff: Duration = .seconds(1)
+        while !Task.isCancelled {
+            let ok = await pollLive()
+            let interval = ok ? mode.live : max(mode.live, backoff)
+            backoff = ok ? .seconds(1) : (backoff == .seconds(1) ? .seconds(2) : .seconds(5))
+            try? await Task.sleep(for: interval)
+        }
+    }
+
+    private func modelsLoop() async {
+        while !Task.isCancelled {
+            if reachable { await refreshModels() }
+            try? await Task.sleep(for: reachable ? mode.models : .seconds(2))
+        }
+    }
+
+    private func benchLoop() async {
+        while !Task.isCancelled {
+            guard let interval = mode.bench else {
+                try? await Task.sleep(for: .seconds(5))
+                continue
+            }
+            if reachable { await pollBench() }
+            try? await Task.sleep(for: interval)
+        }
+    }
+
+    private func systemLoop() async {
+        while !Task.isCancelled {
+            let snap = await Task.detached(priority: .utility) { SystemSampler.sample() }.value
+            system = snap
+            swapHistory.append(snap.swapUsedBytes)
+            if let first = swapHistory.elements.first {
+                swapGrowing = snap.swapUsedBytes > first + 64 * 1_048_576
+            }
+            try? await Task.sleep(for: mode.live)
+        }
+    }
+
+    // MARK: Polls
+
+    @discardableResult
+    private func pollLive() async -> Bool {
+        do {
+            let h = try await client.health()
+            health = h
+            reachable = h.isHealthy || h.status == "starting"
+            lastHealthyAt = Date()
+            if reachable { startingSince = nil; failure = nil }
+        } catch {
+            reachable = false
+            health = nil
+            stats = nil
+            lastError = error.localizedDescription
+            prevSample = nil
+            markIdle()
+            return false
+        }
+        do {
+            let s = try await client.stats()
+            ingest(stats: s)
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+        return true
+    }
+
+    func refreshModels() async {
+        do {
+            let list = try await client.models()
+            models = list.filter { !$0.isHidden }
+        } catch {
+            if reachable { lastError = error.localizedDescription }
+        }
+    }
+
+    private func pollBench() async {
+        benchActive = try? await client.benchActive()
+    }
+
+    private func ingest(stats s: ServerStats) {
+        let now = Date()
+        stats = s
+        let sample = StatsSample(stats: s, date: now)
+        let rates = RateCalculator.rates(prev: prevSample, cur: sample)
+        prevSample = sample
+        if rates.reset {
+            cacheWindow.removeAll()
+            decodeSeries.removeAll()
+            prefillSeries.removeAll()
+        }
+        cacheWindow.append((now, rates.cachedDelta, rates.promptDelta))
+        cacheWindow.removeAll { now.timeIntervalSince($0.date) > 60 }
+        cacheHit = RateCalculator.cacheHit(cacheWindow.map { ($0.cached, $0.prompt) })
+
+        // Prefer live per-request rates while generating; fall back to completion deltas.
+        let liveDecode = s.activeModels.liveDecodeTPS
+        let livePrefill = s.activeModels.livePrefillTPS
+        let decode = liveDecode ?? rates.decodeTPS
+        let prefill = livePrefill ?? rates.prefillTPS
+
+        if let decode {
+            decodeTPS = decode
+            lastNonZeroDecode = decode
+            decodeIsStale = false
+        } else {
+            decodeIsStale = true
+        }
+        if let prefill {
+            prefillTPS = prefill
+            lastNonZeroPrefill = prefill
+            prefillIsStale = false
+        } else {
+            prefillIsStale = true
+        }
+        seriesCounter += 1
+        append(&decodeSeries, SparkPoint(id: seriesCounter, date: now, value: decode ?? 0))
+        append(&prefillSeries, SparkPoint(id: seriesCounter, date: now, value: prefill ?? 0))
+    }
+
+    private func append(_ series: inout [SparkPoint], _ p: SparkPoint) {
+        series.append(p)
+        if series.count > 120 { series.removeFirst(series.count - 120) }
+    }
+
+    private func markIdle() {
+        decodeIsStale = true
+        prefillIsStale = true
+    }
+
+    // MARK: Derived
+
+    var defaultModel: ModelEntry? {
+        models.first(where: \.isDefault) ?? health?.defaultModel.flatMap { id in models.first { $0.id == id } }
+    }
+
+    var defaultModelID: String? { defaultModel?.id ?? health?.defaultModel }
+
+    var loadedModels: [ModelEntry] { models.filter(\.loaded) }
+
+    func model(_ id: String?) -> ModelEntry? {
+        guard let id else { return nil }
+        return models.first { $0.id == id }
+    }
+
+    var activeRequestCount: Int { stats?.activeModels.totalActiveRequests ?? 0 }
+    var waitingRequestCount: Int { stats?.activeModels.totalWaitingRequests ?? 0 }
+
+    var degradedReason: String? {
+        guard let s = stats else { return nil }
+        if s.activeModels.pressure.level != "ok" { return "pressure \(s.activeModels.pressure.level)" }
+        if swapGrowing { return "swap growing" }
+        if s.runtimeCache.ssdUnavailable { return "SSD cache unavailable" }
+        return nil
+    }
+
+    var phase: ServerPhase {
+        if let since = startingSince, !reachable { return .starting(since: since) }
+        if let f = failure, !reachable { return .failed(message: f.message, exitCode: f.code) }
+        guard reachable else { return .stopped }
+        if let b = benchActive, b.running { return .benchmarking(benchID: b.benchID ?? "") }
+        if let loading = models.first(where: \.isLoading) ?? nil { return .loadingModel(loading.alias) }
+        if let loadingActive = stats?.activeModels.models.first(where: \.isLoading) {
+            return .loadingModel(ModelAliases.alias(for: loadingActive.id))
+        }
+        if let reason = degradedReason { return .degraded(reason: reason) }
+        if activeRequestCount > 0 { return .ready(idle: false) }
+        if let pid = health?.pid, let child = childPID, pid != child { return .external(pid: pid) }
+        if childPID == nil, let pid = health?.pid { return .external(pid: pid) }
+        return .ready(idle: true)
+    }
+
+    /// Live decode for pills: only while generating.
+    var liveDecodeForPill: Double? {
+        guard activeRequestCount > 0 else { return nil }
+        return decodeIsStale ? nil : decodeTPS
+    }
+
+    /// Memory used by oMLX models (bytes).
+    var modelMemory: Int64 { stats?.activeModels.modelMemoryUsed ?? health?.currentModelMemory ?? 0 }
+    var guardBytes: Int64 { health?.finalCeiling ?? stats?.activeModels.modelMemoryMax ?? 0 }
+
+    var memoryAccessibility: String {
+        let used = Fmt.gibString(modelMemory, decimals: 0)
+        let cap = Fmt.gibString(guardBytes, decimals: 0)
+        let pressure = stats?.activeModels.pressure.level ?? "unknown"
+        return "\(used) of \(cap) gibibytes, pressure \(pressure == "ok" ? "normal" : pressure)"
+    }
+}

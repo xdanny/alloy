@@ -1,0 +1,417 @@
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+// MARK: - Minimal MenuBarExtra (Status + Start/Stop + Open Alloy + Quit — zero duplicate launchers!)
+
+struct MenuBarIcon: View {
+    let phase: ServerPhase
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "cpu")
+            Circle().fill(phase.color).frame(width: 6, height: 6)
+        }
+        .accessibilityLabel("Alloy · \(phase.label)")
+    }
+}
+
+struct MenuBarContent: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            MiniTelemetry()
+
+            Hairline()
+
+            HStack(spacing: Space.s) {
+                if app.phase.isRunning || app.phase.isStarting {
+                    Button("Stop Server…") {
+                        openWindow(id: "main")
+                        NSApp.activate()
+                        app.stopServer()
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.Status.bad))
+                } else {
+                    Button("Start Server") { app.startServer() }
+                        .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                }
+                Spacer()
+                Button("Open Alloy") {
+                    openWindow(id: "main")
+                    NSApp.activate()
+                }
+                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                Button("Quit") { NSApp.terminate(nil) }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Palette.text2)
+                    .font(.callout)
+            }
+        }
+        .padding(Space.l)
+        .frame(width: 300)
+    }
+}
+
+// MARK: - Command Palette (⌘K) — Selects models without side effects; routes actions to canonical views!
+
+enum PaletteScope: Equatable {
+    case all, models
+}
+
+struct PaletteItem: Identifiable {
+    let id: String
+    let section: String
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let keywords: String
+    let action: @MainActor () -> Void
+}
+
+struct CommandPalette: View {
+    @Environment(AppModel.self) private var app
+    @State private var query = ""
+    @State private var selectedIndex = 0
+    @State private var hoveredIndex: Int?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let items = filteredItems
+        ZStack {
+            Color.black.opacity(0.26)
+                .ignoresSafeArea()
+                .onTapGesture { app.showPalette = false }
+
+            VStack(spacing: 0) {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Palette.text2)
+                    TextField("Select model, open Chat, Connect, or Add model…", text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.body)
+                        .focused($focused)
+                        .accessibilityIdentifier(AccessibilityID.commandPaletteSearch)
+                        .onSubmit { runSelected() }
+                    Button("Esc") { app.showPalette = false }
+                        .buttonStyle(.plain)
+                        .font(Typo.monoCaption)
+                        .foregroundStyle(Palette.text2)
+                        .keyboardShortcut(.escape, modifiers: [])
+                }
+                .padding(.horizontal, Space.l)
+                .padding(.vertical, Space.m)
+
+                Hairline()
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            if items.isEmpty {
+                                Text("No matches").font(.callout).foregroundStyle(Palette.text2).padding(Space.l)
+                            } else {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                                    Button { execute(item) } label: {
+                                        HStack(spacing: Space.s) {
+                                            Image(systemName: item.symbol)
+                                                .foregroundStyle(idx == selectedIndex ? Palette.accent : Palette.text2)
+                                                .frame(width: 18)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(item.title).font(.callout.weight(.medium))
+                                                if !item.subtitle.isEmpty {
+                                                    Text(item.subtitle).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                                                }
+                                            }
+                                            Spacer()
+                                            Text(item.section).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                                        }
+                                        .padding(.horizontal, Space.m)
+                                        .padding(.vertical, Space.s)
+                                        .background(
+                                            idx == selectedIndex
+                                                ? Palette.accent.opacity(0.18)
+                                                : (hoveredIndex == idx ? Palette.hoverFill : Color.clear),
+                                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                                        )
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(item.id)
+                                    .onHover { hoveredIndex = $0 ? idx : (hoveredIndex == idx ? nil : hoveredIndex) }
+                                }
+                            }
+                        }
+                        .padding(Space.s)
+                    }
+                    .frame(maxHeight: 340)
+                    .onChange(of: selectedIndex) { _, newIdx in
+                        if items.indices.contains(newIdx) {
+                            proxy.scrollTo(items[newIdx].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+            .frame(width: 560)
+            .chromeGlass(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous), interactive: true)
+            .padding(.top, 90)
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .onKeyPress(.downArrow) {
+            if !items.isEmpty { selectedIndex = min(selectedIndex + 1, items.count - 1) }
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            if !items.isEmpty { selectedIndex = max(selectedIndex - 1, 0) }
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            app.showPalette = false
+            return .handled
+        }
+        .onAppear { selectedIndex = 0; focused = true }
+        .onChange(of: query) { _, _ in selectedIndex = 0 }
+    }
+
+    private var allItems: [PaletteItem] {
+        var list: [PaletteItem] = []
+
+        // Picking a model selects it in the workspace (zero surprise default-change or auto-load!)
+        for m in app.telemetry.models {
+            list.append(PaletteItem(
+                id: "model:\(m.id)", section: "Model",
+                title: "\(m.alias) · \(m.id)",
+                subtitle: "\(m.loaded ? "Loaded" : "Not loaded") · \(m.displaySize)" + (m.isDefault ? " · Default" : ""),
+                symbol: m.loaded ? "circle.fill" : "circle",
+                keywords: "\(m.alias) \(m.id) model",
+                action: { app.selectModel(m.id, navigateToModels: true) }
+            ))
+        }
+
+        if app.paletteScope == .all {
+            if app.phase.isRunning {
+                list.append(
+                    PaletteItem(id: "act:add", section: "Library", title: "Add model from Hugging Face…", subtitle: "Hardware-fit filtered MLX browser",
+                                symbol: "plus.circle", keywords: "add hf huggingface download mount", action: { app.showModelBrowser = true })
+                )
+            }
+            list.append(contentsOf: [
+                PaletteItem(id: "act:chat", section: "Go", title: "Open Chat", subtitle: "Test the selected model",
+                            symbol: "text.bubble", keywords: "chat prompt test", action: { app.open(.playground) }),
+                PaletteItem(id: "act:settings", section: "Model", title: "Model Settings…", subtitle: "Edit speculative, PLE, context, and sampling",
+                            symbol: "slider.horizontal.3", keywords: "tweaks settings", action: { app.showModelSettings = true }),
+                PaletteItem(id: "act:tpl", section: "Model", title: "Inspect Rendered Prompt…", subtitle: "View tokenizer source & token ID parity",
+                            symbol: "curlybraces.square", keywords: "template token inspect", action: { app.showTemplateInspector = true }),
+                PaletteItem(id: "act:diag", section: "Diagnostics", title: "Performance & Benchmarks…", subtitle: "Speed Check, oMLX Bench, History, Logs",
+                            symbol: "speedometer", keywords: "speed bench diagnostics logs cache", action: { app.showDiagnostics = true }),
+            ])
+
+            for tab in ConnectClientTab.allCases {
+                list.append(PaletteItem(
+                    id: "client:\(tab.rawValue)", section: "Connect", title: "Connect \(tab.label) & MCP",
+                    subtitle: "Use selected model or set up Alloy MCP tools",
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    keywords: "\(tab.rawValue) \(tab.label) connect mcp harness",
+                    action: {
+                        app.connect.selectedTab = tab
+                        app.open(.connect)
+                    }
+                ))
+            }
+        }
+        return list
+    }
+
+    private var filteredItems: [PaletteItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            let recents = app.recentPaletteItems
+            return allItems.sorted { (recents.firstIndex(of: $0.id) ?? Int.max) < (recents.firstIndex(of: $1.id) ?? Int.max) }
+        }
+        return allItems.filter { item in
+            let hay = "\(item.title) \(item.subtitle) \(item.keywords)".lowercased()
+            return q.split(separator: " ").allSatisfy { hay.contains($0) }
+        }
+    }
+
+    private func runSelected() {
+        let items = filteredItems
+        guard items.indices.contains(selectedIndex) else { return }
+        execute(items[selectedIndex])
+    }
+
+    private func execute(_ item: PaletteItem) {
+        var recents = app.recentPaletteItems.filter { $0 != item.id }
+        recents.insert(item.id, at: 0)
+        app.recentPaletteItems = Array(recents.prefix(5))
+        app.showPalette = false
+        item.action()
+    }
+}
+
+// MARK: - SettingsView (⌘,)
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var app
+    @State private var apiKeyDraft = ""
+    @State private var keySaved = false
+
+    var body: some View {
+        @Bindable var s = app.settings
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.l) {
+                // Server Connection
+                VStack(alignment: .leading, spacing: Space.m) {
+                    Text("Server Connection & Startup Profile").sectionLabelStyle()
+
+                    HStack(spacing: Space.m) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Host").font(.caption).foregroundStyle(Palette.text2)
+                            TextField("127.0.0.1", text: $s.host)
+                                .font(Typo.monoSmall)
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, Space.s).padding(.vertical, 6)
+                                .insetCodeWell(fallbackRadius: Radius.control)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Port").font(.caption).foregroundStyle(Palette.text2)
+                            TextField("8000", value: $s.port, format: .number.grouping(.never))
+                                .font(Typo.monoSmall.monospacedDigit())
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, Space.s).padding(.vertical, 6)
+                                .frame(width: 96)
+                                .insetCodeWell(fallbackRadius: Radius.control)
+                        }
+                    }
+
+                    HStack {
+                        Text("Startup Profile").font(.callout.weight(.medium))
+                        Spacer()
+                        Picker("Startup Profile", selection: $s.serverProfile) {
+                            ForEach(ServerProfile.allCases) { p in Text(p.menuTitle).tag(p) }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 260, alignment: .trailing)
+                    }
+
+                    HStack(spacing: Space.s) {
+                        SecureField("API Key (Keychain, optional)", text: $apiKeyDraft)
+                            .font(Typo.monoSmall)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 6)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                        Button(keySaved ? "Saved" : "Save Key") {
+                            app.settings.apiKey = apiKeyDraft.isEmpty ? nil : apiKeyDraft
+                            app.applyConnectionSettings()
+                            keySaved = true
+                        }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                        Button("Reconnect") { app.applyConnectionSettings() }
+                            .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    }
+                }
+                .padding(Space.l)
+                .elevatedCard(radius: Radius.card)
+
+                // Shared Model Library
+                VStack(alignment: .leading, spacing: Space.m) {
+                    HStack {
+                        EmblemBadge(symbol: "externaldrive.fill", tint: Palette.accent, size: 28)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Shared Model Library").sectionLabelStyle()
+                            Text("Used by Alloy.app, oMLX, CLI downloads, and Alloy MCP")
+                                .font(.caption).foregroundStyle(Palette.text2)
+                        }
+                        Spacer()
+                        Button("Open in Finder") { app.revealInFinder(app.modelsLibraryDir) }
+                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    }
+
+                    HStack {
+                        Text(app.modelsLibraryDir.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                            .font(Typo.monoSmall)
+                            .foregroundStyle(Palette.text)
+                            .textSelection(.enabled)
+                        Spacer()
+                        if let free = app.modelsVolumeFreeBytes {
+                            Text("\(Fmt.bytes(free)) free")
+                                .font(Typo.monoCaption.monospacedDigit())
+                                .foregroundStyle(Palette.text2)
+                        }
+                    }
+                    .padding(.horizontal, Space.m).padding(.vertical, Space.s)
+                    .insetCodeWell(fallbackRadius: Radius.control)
+
+                    Text("Delete any model cleanly via the sidebar right-click menu, the model ••• menu, or the Discover sheet (reversibly moved to macOS Trash).")
+                        .font(.caption).foregroundStyle(Palette.text3)
+                }
+                .padding(Space.l)
+                .elevatedCard(radius: Radius.card)
+
+                // Workspace & Terminal
+                VStack(alignment: .leading, spacing: Space.m) {
+                    Text("Workspace & Terminal").sectionLabelStyle()
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Repo Path").font(.caption).foregroundStyle(Palette.text2)
+                        TextField("Repository path", text: $s.repoPath)
+                            .font(Typo.monoSmall)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 6)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Default Project Directory").font(.caption).foregroundStyle(Palette.text2)
+                        TextField("Default project directory", text: $s.projectDirectory)
+                            .font(Typo.monoSmall)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 6)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                    }
+
+                    HStack {
+                        Text("Terminal App").font(.callout.weight(.medium))
+                        Spacer()
+                        Picker("Terminal App", selection: $s.terminal) {
+                            ForEach(TerminalApp.allCases) { t in Text(t.label).tag(t) }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 200, alignment: .trailing)
+                    }
+                }
+                .padding(Space.l)
+                .elevatedCard(radius: Radius.card)
+
+                // Behavior
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Text("Behavior").sectionLabelStyle()
+                    settingsToggle("Auto-save Speed Check results", isOn: $s.autoSaveSpeedChecks)
+                    settingsToggle("Confirm before restarting with active requests", isOn: $s.confirmBeforeRestart)
+                    settingsToggle("Open Diagnostics if server exits unexpectedly", isOn: $s.showLogOnFailure)
+                    if s.canLaunchAtLogin {
+                        settingsToggle("Launch Alloy at login", isOn: $s.launchAtLogin)
+                    }
+                }
+                .padding(Space.l)
+                .elevatedCard(radius: Radius.card)
+            }
+            .padding(Space.l)
+        }
+        .background(Palette.surface)
+        .frame(minWidth: 560, idealWidth: 620, minHeight: 560, idealHeight: 680)
+        .onAppear { apiKeyDraft = app.settings.apiKey ?? "" }
+    }
+
+    private func settingsToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(.callout).foregroundStyle(Palette.text)
+            Spacer()
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(Palette.accent)
+                .controlSize(.small)
+        }
+        .padding(.vertical, 2)
+    }
+}
