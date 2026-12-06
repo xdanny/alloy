@@ -276,7 +276,7 @@ struct ConnectView: View {
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                                    .strokeBorder(active ? Palette.accent.opacity(0.65) : Palette.hairline, lineWidth: active ? 1.25 : 0.75)
+                                    .strokeBorder(active ? Palette.text.opacity(0.45) : Palette.hairline, lineWidth: active ? 1.25 : 0.75)
                             )
                         }
                         .buttonStyle(.plain)
@@ -425,7 +425,7 @@ private struct UseModelSection: View {
                             .font(.callout)
                             .foregroundStyle(Palette.text2)
                     }
-                    .toggleStyle(.switch).tint(Palette.accent)
+                    .toggleStyle(.switch).tint(Palette.compute)
                     .controlSize(.mini)
                 }
             } else if tab == .opencode {
@@ -434,7 +434,7 @@ private struct UseModelSection: View {
                         .font(.callout)
                         .foregroundStyle(Palette.text2)
                 }
-                .toggleStyle(.switch).tint(Palette.accent)
+                .toggleStyle(.switch).tint(Palette.compute)
                 .controlSize(.mini)
             } else if tab == .claude {
                 Toggle(isOn: $cm.claudeCrossSession) {
@@ -442,7 +442,7 @@ private struct UseModelSection: View {
                         .font(.callout)
                         .foregroundStyle(Palette.text2)
                 }
-                .toggleStyle(.switch).tint(Palette.accent)
+                .toggleStyle(.switch).tint(Palette.compute)
                 .controlSize(.mini)
             }
 
@@ -715,20 +715,16 @@ private struct MCPSetupSection: View {
                     FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
                         ForEach(tools) { tool in
                             let selected = activeTool?.name == tool.name
-                            let catTint: Color = tool.name.contains("status") || tool.name.contains("list") || tool.name.contains("search")
-                                ? Palette.compute
-                                : (tool.name.contains("test") ? Palette.live : Palette.accent)
                             Button {
                                 selectedToolName = tool.name
                             } label: {
-                                HStack(spacing: 5) {
-                                    Circle().fill(catTint).frame(width: 5.5, height: 5.5)
-                                    Text(tool.name).font(Typo.monoCaption)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(selected ? catTint.opacity(0.18) : Palette.codeSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(selected ? catTint.opacity(0.55) : Palette.hairline, lineWidth: 0.75))
+                                Text(tool.name)
+                                    .font(Typo.monoCaption.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? Palette.text : Palette.text2)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? Palette.cardElevated : Palette.codeSurface, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(selected ? Palette.text.opacity(0.35) : Palette.hairline, lineWidth: 0.75))
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier(AccessibilityID.connectMcpToolChip(tool.name))
@@ -749,7 +745,7 @@ private struct MCPSetupSection: View {
                                     } label: {
                                         Label("Run alloy_status", systemImage: "play.fill")
                                     }
-                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.live))
+                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                                     .accessibilityIdentifier(AccessibilityID.connectMcpRunStatusBtn)
                                     .disabled(cm.verifyingMCP)
                                 }
@@ -839,7 +835,7 @@ private struct ConfigureDiffSheet: View {
                 }
                 Spacer()
                 Toggle("Show full file", isOn: $showFullFile)
-                    .toggleStyle(.switch).tint(Palette.accent)
+                    .toggleStyle(.switch).tint(Palette.compute)
                     .controlSize(.mini)
                     .font(.callout)
             }
@@ -856,7 +852,7 @@ private struct ConfigureDiffSheet: View {
                             HStack {
                                 Text(w.path).font(Typo.monoSmall.weight(.semibold))
                                 Spacer()
-                                Badge(text: w.changed ? "WILL UPDATE" : "UNCHANGED", tint: w.changed ? Palette.accent : Palette.text2)
+                                Badge(text: w.changed ? "WILL UPDATE" : "UNCHANGED", tint: w.changed ? Palette.compute : Palette.text2)
                             }
                             ScrollView(.horizontal, showsIndicators: true) {
                                 VStack(alignment: .leading, spacing: 1) {

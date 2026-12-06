@@ -35,48 +35,50 @@ private func adaptiveColor(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1,
     })
 }
 
-/// Machined Copper & Silicon semantic palette (see docs/DESIGN.md).
+/// Clean neutral macOS Pro palette with muted semantic accents (see docs/DESIGN.md).
+/// No neon hues, no radial glows, no rainbow badge soup.
 enum Palette {
-    /// Signature Alloy Copper — brand mark, primary CTA, active rail, hero halo.
-    static let accent = adaptiveColor(light: 0xB8522A, dark: 0xF3A47C)
-    /// Ink drawn on top of filled `Palette.accent` buttons (high-contrast white in Light, deep espresso in Dark).
-    static let onAccent = adaptiveColor(light: 0xFFFFFF, dark: 0x1F120B)
+    /// Primary interactive ink — crisp near-black in Light Mode, crisp off-white in Dark Mode (T3 Code / Linear).
+    static let accent = adaptiveColor(light: 0x18181B, dark: 0xF4F4F5)
+    /// Ink drawn on top of filled `Palette.accent` buttons and active filter chips.
+    static let onAccent = adaptiveColor(light: 0xFFFFFF, dark: 0x111113)
 
-    /// Dedicated hardware & inference telemetry accents.
-    static let compute = adaptiveColor(light: 0x007A74, dark: 0x5EEAD4)   // Unified RAM weights, decode/prefill
-    static let thinking = adaptiveColor(light: 0x6849A0, dark: 0xB6A3F4)  // PLE SSD offload, DFlash2, reasoning
-    static let live = adaptiveColor(light: 0x13794B, dark: 0x5EE39A)      // Loaded/ready, verified checks, KV cache
-    static let offload = adaptiveColor(light: 0xB45309, dark: 0xF5B952)   // Tight fit, warnings
+    /// Restrained, non-neon semantic accents (used sparingly with clear meaning).
+    static let compute = adaptiveColor(light: 0x3B5B8A, dark: 0x7C9AC4)   // Muted steel blue: RAM arc, switches, sliders
+    static let thinking = adaptiveColor(light: 0x6B7280, dark: 0x8E95A2)  // Cool neutral slate: PLE SSD split, reasoning
+    static let live = adaptiveColor(light: 0x1F883D, dark: 0x3FB950)      // Muted Apple green: loaded dot, pass, healthy
+    static let offload = adaptiveColor(light: 0x9A6700, dark: 0xD29922)   // Muted amber: tight fit, warnings
 
-    /// Adaptive ink hierarchy.
-    static let text = adaptiveColor(light: 0x1C1F24, dark: 0xF1F1F0)
-    static let text2 = adaptiveColor(light: 0x525C64, dark: 0xA9B4C0)
-    static let text3 = adaptiveColor(light: 0x717C86, dark: 0x7D8793)
+    /// Adaptive neutral ink hierarchy.
+    static let text = adaptiveColor(light: 0x18181B, dark: 0xF4F4F5)
+    static let text2 = adaptiveColor(light: 0x52525B, dark: 0xA1A1AA)
+    static let text3 = adaptiveColor(light: 0x71717A, dark: 0x71717A)
 
-    /// Adaptive surface elevation stack (Warm Aluminum Light / Deep Graphite Dark).
-    static let hairline = adaptiveColor(light: 0x1C1F24, dark: 0xFFFFFF, lightAlpha: 0.12, darkAlpha: 0.11)
-    static let surface = adaptiveColor(light: 0xF6F5F2, dark: 0x14161A)
-    static let sidebarTint = adaptiveColor(light: 0xEFEEEA, dark: 0x101216)
-    static let raised = adaptiveColor(light: 0xFFFFFF, dark: 0x1D2027)
-    static let cardFill = adaptiveColor(light: 0xFFFFFF, dark: 0x1D2027)
-    static let cardElevated = adaptiveColor(light: 0xF9FAFB, dark: 0x242831)
-    static let codeSurface = adaptiveColor(light: 0xEEF1F5, dark: 0x0D0F13)
-    static let hoverFill = adaptiveColor(light: 0x1C1F24, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.065)
-    static let fill = adaptiveColor(light: 0x1C1F24, dark: 0xFFFFFF, lightAlpha: 0.065, darkAlpha: 0.08)
-    static let textBackground = adaptiveColor(light: 0xFFFFFF, dark: 0x111318)
+    /// Clean neutral surface elevation stack (Crisp Light / True Neutral Graphite Dark).
+    static let hairline = adaptiveColor(light: 0x18181B, dark: 0xFFFFFF, lightAlpha: 0.10, darkAlpha: 0.09)
+    static let surface = adaptiveColor(light: 0xF7F7F8, dark: 0x111214)
+    static let sidebarTint = adaptiveColor(light: 0xF1F1F3, dark: 0x0D0E10)
+    static let raised = adaptiveColor(light: 0xFFFFFF, dark: 0x18191C)
+    static let cardFill = adaptiveColor(light: 0xFFFFFF, dark: 0x18191C)
+    static let cardElevated = adaptiveColor(light: 0xF4F4F6, dark: 0x23252A)
+    static let codeSurface = adaptiveColor(light: 0xF2F3F5, dark: 0x121316)
+    static let hoverFill = adaptiveColor(light: 0x18181B, dark: 0xFFFFFF, lightAlpha: 0.045, darkAlpha: 0.055)
+    static let fill = adaptiveColor(light: 0x18181B, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.07)
+    static let textBackground = adaptiveColor(light: 0xFFFFFF, dark: 0x121316)
 
+    /// Restrained editorial syntax highlighting (GitHub / Xcode muted palette — zero neon).
     enum Syntax {
-        static let keyword = adaptiveColor(light: 0x6D28D9, dark: 0xC4B5FD)
-        static let string = adaptiveColor(light: 0x0F766E, dark: 0x5EEAD4)
-        static let number = adaptiveColor(light: 0xB8522A, dark: 0xF3A47C)
-        static let type = adaptiveColor(light: 0x0369A1, dark: 0x7DD3FC)
-        static let comment = adaptiveColor(light: 0x64748B, dark: 0x7C8798)
+        static let keyword = adaptiveColor(light: 0x5B4B8A, dark: 0xB4A7D6)
+        static let string = adaptiveColor(light: 0x1F6F5B, dark: 0x84B9A8)
+        static let number = adaptiveColor(light: 0x8F4F28, dark: 0xD4A373)
+        static let type = adaptiveColor(light: 0x2B5B84, dark: 0x8BB3D9)
+        static let comment = adaptiveColor(light: 0x71717A, dark: 0x71717A)
     }
 
     enum Status {
         static let ok = Palette.live
         static let warn = Palette.offload
-        static let bad = adaptiveColor(light: 0xB42318, dark: 0xFF8A95)
+        static let bad = adaptiveColor(light: 0xCF222E, dark: 0xF85149)
         static let busy = Palette.compute
         static let bench = Palette.thinking
         static let idle = Palette.text2
@@ -84,15 +86,15 @@ enum Palette {
 
     enum Series {
         static let decode = Palette.compute
-        static let prefill = Palette.accent
+        static let prefill = Palette.text2
         static let cache = Palette.live
     }
 
     enum Tok {
-        static let role = Palette.accent
+        static let role = Palette.compute
         static let think = Palette.thinking
         static let tool = Palette.offload
-        static let media = Palette.compute
+        static let media = Palette.text2
         static let eos = Status.bad
         static let other = Palette.text2
 
@@ -143,7 +145,7 @@ extension View {
 struct ContrastAware {
     let increased: Bool
     var hairlineOpacity: Double { increased ? 1.0 : 0.7 }
-    var badgeFill: Double { increased ? 0.24 : 0.14 }
+    var badgeFill: Double { increased ? 0.20 : 0.11 }
 }
 
 private struct ContrastKey: EnvironmentKey {

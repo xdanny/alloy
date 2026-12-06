@@ -227,7 +227,7 @@ struct MiniTelemetry: View {
                 HStack(spacing: 4) {
                     Text(m.id).font(Typo.monoSmall).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
-                    if let s = m.speculativeBadge { Badge(text: s, tint: Palette.accent) }
+                    if let s = m.speculativeBadge { Badge(text: s, tint: Palette.text2) }
                     if m.pleSupported { Badge(text: m.pleSSD ? "PLE·SSD" : "PLE·RAM") }
                 }
             }

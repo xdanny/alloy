@@ -100,7 +100,7 @@ private struct ModelHeroCockpitCard: View {
                                     Badge(text: "Not loaded", tint: Palette.text2)
                                 }
                                 if model.isDefault {
-                                    Badge(text: "★ Default", tint: Palette.accent, help: "Active server default model")
+                                    Badge(text: "★ Default", tint: Palette.text2, help: "Active server default model")
                                 }
                             }
                             HStack(spacing: Space.s) {
@@ -250,16 +250,17 @@ private struct ModelHeroCockpitCard: View {
                     MemoryRingGauge(
                         primaryBytes: model.estimatedRamBytes,
                         otherBytes: otherLoadedBytes,
-                        totalBudgetUsedBytes: app.telemetry.modelMemory > 0 ? app.telemetry.modelMemory : nil,
+                        totalBudgetUsedBytes: model.loaded && app.telemetry.modelMemory > 0 ? app.telemetry.modelMemory : nil,
+                        isLoaded: model.loaded,
                         limitBytes: guardBytes,
                         size: 108,
                         lineWidth: 9.5,
-                        primaryTint: model.loaded ? Palette.compute : Palette.accent,
+                        primaryTint: model.loaded ? Palette.compute : Palette.text3,
                         showCenterText: true
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMemoryRing)
 
-                    Text(model.loaded ? "Current model RAM" : "Estimated RAM")
+                    Text(model.loaded ? "Current model RAM" : (otherLoadedBytes > 0 ? "Projected total RAM" : "Estimated RAM"))
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Palette.text2)
                 }
@@ -290,10 +291,10 @@ private struct ModelHeroCockpitCard: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Text(meta.monogram)
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(meta.tint)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Palette.text2)
                                     .frame(width: 18, height: 18)
-                                    .background(meta.tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                                    .background(Palette.fill, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
                                 Text(tab.label)
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(Palette.text)
@@ -311,7 +312,7 @@ private struct ModelHeroCockpitCard: View {
             }
         }
         .padding(Space.xl)
-        .elevatedCard(radius: Radius.panel, glowTint: model.loaded ? Palette.live : Palette.accent, glowCenter: .topTrailing)
+        .elevatedCard(radius: Radius.panel)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modelsHeroCard)
         .onChange(of: model.loaded) { oldVal, newVal in
@@ -455,23 +456,23 @@ private struct ModelTelemetryPanel: View {
 
             FlowLayout(spacing: Space.s, lineSpacing: Space.s) {
                 if let ctx = model.contextWindow {
-                    Badge(text: "\(Fmt.context(ctx)) Context", tint: Palette.compute)
+                    Badge(text: "\(Fmt.context(ctx)) Context", tint: Palette.text2)
                 }
                 if let spec = model.speculativeBadge {
-                    Badge(text: spec, tint: Palette.thinking, help: "Speculative decoding active")
+                    Badge(text: spec, tint: Palette.text2, help: "Speculative decoding active")
                 } else if model.dflashCompatible {
                     Badge(text: "DFlash2 available", tint: Palette.text2)
                 }
                 if model.pleSupported {
-                    Badge(text: model.pleSSD ? "PLE · SSD Offload" : "PLE · Resident RAM", tint: Palette.thinking)
+                    Badge(text: model.pleSSD ? "PLE · SSD Offload" : "PLE · Resident RAM", tint: Palette.text2)
                 }
                 if model.setting("preserve_thinking")?.bool == true {
-                    Badge(text: "Preserve thinking", tint: Palette.live)
+                    Badge(text: "Preserve thinking", tint: Palette.text2)
                 }
                 if !model.reasoningEffortOptions.isEmpty {
                     Badge(
                         text: "Thinking · \(model.reasoningEffortOptions.count) levels",
-                        tint: Palette.thinking,
+                        tint: Palette.text2,
                         help: "Supported reasoning efforts: \(model.reasoningEffortOptions.joined(separator: ", "))"
                     )
                 }
@@ -506,7 +507,7 @@ private struct ModelTelemetryPanel: View {
                         label: "Decode",
                         value: m?.decodeTPSMedian.map { Fmt.tps($0) } ?? "—",
                         unit: "tok/s",
-                        tint: Palette.compute,
+                        tint: Palette.text,
                         isPlaceholder: m?.decodeTPSMedian == nil
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMetricTile("decode"))
@@ -515,7 +516,7 @@ private struct ModelTelemetryPanel: View {
                         label: "8K Prefill",
                         value: m?.prefillTPS8K.map { Fmt.tps($0) } ?? "—",
                         unit: "tok/s",
-                        tint: Palette.accent,
+                        tint: Palette.text,
                         isPlaceholder: m?.prefillTPS8K == nil
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMetricTile("prefill"))
@@ -524,7 +525,7 @@ private struct ModelTelemetryPanel: View {
                         label: "Warm TTFT",
                         value: m?.ttftWarmS.map { Fmt.duration($0) } ?? "—",
                         unit: nil,
-                        tint: Palette.live,
+                        tint: Palette.text,
                         isPlaceholder: m?.ttftWarmS == nil
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMetricTile("ttft"))
@@ -533,7 +534,7 @@ private struct ModelTelemetryPanel: View {
                         label: "Tool Call",
                         value: m?.toolCallOK == true ? "Pass" : (m?.toolCallOK == false ? "Fail" : "—"),
                         unit: nil,
-                        tint: m?.toolCallOK == false ? Palette.Status.bad : Palette.thinking,
+                        tint: m?.toolCallOK == true ? Palette.live : (m?.toolCallOK == false ? Palette.Status.bad : Palette.text),
                         isPlaceholder: m?.toolCallOK == nil
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMetricTile("tools"))
@@ -590,7 +591,7 @@ private struct ModelTelemetryPanel: View {
                         } label: {
                             Label(latest == nil ? "Run Speed Check" : "Re-run Speed Check", systemImage: "gauge.with.dots.needle.67percent")
                         }
-                        .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: model.loaded ? Palette.compute : nil))
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                         .accessibilityIdentifier(AccessibilityID.modelsSpeedCheckButton)
                         .disabled(!model.loaded || app.speedCheck.isRunning)
                         .help(model.loaded ? "Measure live decode, 8K prefill, cache TTFT, and tool calling" : "Load this model first to run a Speed Check")

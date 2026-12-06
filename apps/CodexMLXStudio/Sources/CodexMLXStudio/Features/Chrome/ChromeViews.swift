@@ -129,7 +129,7 @@ struct CommandPalette: View {
                                         .padding(.vertical, Space.s)
                                         .background(
                                             idx == selectedIndex
-                                                ? Palette.accent.opacity(0.18)
+                                                ? Palette.fill
                                                 : (hoveredIndex == idx ? Palette.hoverFill : Color.clear),
                                             in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                         )
@@ -409,7 +409,7 @@ struct SettingsView: View {
             Toggle(title, isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(Palette.accent)
+                .tint(Palette.compute)
                 .controlSize(.small)
         }
         .padding(.vertical, 2)
