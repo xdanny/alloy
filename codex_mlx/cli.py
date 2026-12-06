@@ -14,8 +14,13 @@ import subprocess
 import sys
 from urllib.request import urlopen
 
-from codex_mlx.mcp_server import run_mcp_stdio
-from codex_mlx.studio import add_studio_subparser, configure_pi
+from codex_mlx.mcp_server import _call_tool as _mcp_call_tool, run_mcp_stdio
+from codex_mlx.studio import (
+    add_studio_subparser,
+    compute_hardware_serve_defaults,
+    configure_pi,
+    sync_clients,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 STARTER = "qwen4-35b-oq6e-mtp"
@@ -172,10 +177,123 @@ def _serve(args: argparse.Namespace) -> None:
     else:
         conn.close()
         raise RuntimeError(f"Port {args.port} is already in use.")
-    env = {"OMLX_PORT": str(args.port)}
-    if args.memory_guard_gb is not None:
-        env["OMLX_MEMORY_GUARD_GB"] = str(args.memory_guard_gb)
-    _exec_script("serve.sh", args.profile, **env)
+
+    # Benchmark / explicit profile mode still delegates to scripts/serve.sh
+    if args.apply_profile or args.profile is not None:
+        profile = args.profile or "codex-64gb"
+        env = {"OMLX_PORT": str(args.port)}
+        if args.memory_guard_gb is not None:
+            env["OMLX_MEMORY_GUARD_GB"] = str(args.memory_guard_gb)
+        _exec_script("serve.sh", profile, **env)
+        return
+
+    # Clean direct `omlx serve` launch: never touches ~/.omlx/model_settings.json
+    venv = _venv(args.manifest["runtime"])
+    omlx_candidate = Path(os.getenv("OMLX_BIN", str(venv / "bin" / "omlx"))).expanduser()
+    omlx_bin = str(omlx_candidate) if omlx_candidate.is_file() else (shutil.which("omlx") or "")
+    if not omlx_bin:
+        raise RuntimeError("oMLX binary not found. Run 'alloy setup --no-download' first.")
+
+    hw = compute_hardware_serve_defaults()
+    guard_gb = args.memory_guard_gb if args.memory_guard_gb is not None else hw["auto_guard_gb"]
+    guard_str = str(int(guard_gb)) if float(guard_gb).is_integer() else f"{guard_gb:g}"
+    base_path = str(Path(os.getenv("OMLX_BASE_PATH", "~/.omlx")).expanduser())
+    model_dir = str(Path(os.getenv("OMLX_MODEL_DIR", "~/.omlx/models")).expanduser())
+    cache_dir = str(Path(os.getenv("OMLX_CACHE_DIR", "~/.omlx/cache")).expanduser())
+
+    env = os.environ | {
+        "OMLX_CACHE_ENABLED": "true",
+        "OMLX_HOT_CACHE_ONLY": "false",
+        "OMLX_HOT_CACHE_WRITE_THROUGH": "true",
+        "OMLX_MARKITDOWN_ENABLED": "false",
+        "OMLX_DECODE_BURST_MAX_STEPS": os.getenv("OMLX_DECODE_BURST_MAX_STEPS", "64"),
+        "OMLX_DECODE_BURST_BUDGET_SINGLE_S": os.getenv("OMLX_DECODE_BURST_BUDGET_SINGLE_S", "0.2"),
+    }
+    cmd = [
+        omlx_bin,
+        "serve",
+        "--base-path", base_path,
+        "--host", args.host,
+        "--port", str(args.port),
+        "--model-dir", model_dir,
+        "--paged-ssd-cache-dir", cache_dir,
+        "--no-hf-cache",
+        "--memory-guard-gb", guard_str,
+        "--hot-cache-max-size", hw["hot_cache_max_size"],
+        "--hot-cache-write-through",
+        "--paged-ssd-cache-max-size", hw["ssd_cache_max_size"],
+        "--max-concurrent-requests", "4",
+        "--sse-keepalive-mode", "chunk",
+    ]
+    os.execvpe(cmd[0], cmd, env)
+
+
+def _parse_kv_value(raw: str) -> object:
+    low = raw.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "none"):
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def _model_cmd(args: argparse.Namespace) -> None:
+    os.environ["OMLX_BASE_URL"] = args.base_url
+    model_id = ALIASES.get(args.model, args.model)
+    if args.model_action == "settings":
+        out = _mcp_call_tool("alloy_get_model_settings", {"model_id": model_id})
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    if args.model_action == "tune":
+        patch: dict[str, object] = {}
+        for item in args.set_pairs or []:
+            if "=" not in item:
+                raise ValueError(f"Expected KEY=VALUE for --set, got {item!r}")
+            k, v = item.split("=", 1)
+            patch[k.strip()] = _parse_kv_value(v.strip())
+        if not patch:
+            raise ValueError("Provide at least one --set KEY=VALUE pair.")
+        out = _mcp_call_tool("alloy_update_model_settings", {
+            "model_id": model_id,
+            "settings": patch,
+            "reload": bool(args.reload),
+        })
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    raise ValueError(f"Unknown model action: {args.model_action}")
+
+
+def _speed_check_cmd(args: argparse.Namespace) -> None:
+    os.environ["OMLX_BASE_URL"] = args.base_url
+    model_id = ALIASES.get(args.model, args.model)
+    out = _mcp_call_tool("alloy_speed_check", {
+        "model_id": model_id,
+        "prompt_tokens": args.prompt_tokens,
+        "max_tokens": args.max_tokens,
+    })
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def _sync_cmd(args: argparse.Namespace) -> None:
+    res = sync_clients(
+        args.manifest,
+        clients=args.clients or None,
+        base_url=args.base_url,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    action = "Would sync" if args.dry_run else "Synced"
+    clients_str = ", ".join(res["synced_clients"]) or "no configured harnesses"
+    print(f"{action} {len(res['discovered_models'])} local model(s) ({res['source']}) -> {clients_str}")
+    for w in res["warnings"]:
+        print(f"Warning: {w}", file=sys.stderr)
 
 
 def _configure(args: argparse.Namespace) -> None:
@@ -307,8 +425,10 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     selected.add_argument("--all", action="store_true", help="Download all pinned models and drafts")
     download.set_defaults(run=_download)
 
-    serve = commands.add_parser("serve", help="Apply a server profile (64gb or 36gb) and start oMLX")
-    serve.add_argument("--profile", choices=("codex-64gb", "codex-36gb", "bench-nocache", "bench-ssd-only"), default="codex-64gb")
+    serve = commands.add_parser("serve", help="Start oMLX cleanly with auto RAM guard (pass --profile for benchmark presets)")
+    serve.add_argument("--profile", choices=("codex-64gb", "codex-36gb", "bench-nocache", "bench-ssd-only"), default=None)
+    serve.add_argument("--apply-profile", action="store_true", help="Apply offline benchmark profile via scripts/serve.sh before starting")
+    serve.add_argument("--host", default=os.getenv("OMLX_HOST") or "127.0.0.1")
     serve.add_argument("--port", type=_port, default=os.getenv("OMLX_PORT") or "8000")
     serve.add_argument("--memory-guard-gb", type=_memory, default=os.getenv("OMLX_MEMORY_GUARD_GB"))
     serve.set_defaults(run=_serve)
@@ -319,13 +439,40 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     configure.add_argument("--base-url", default=_base_url())
     configure.set_defaults(run=_configure)
 
+    model_parser = commands.add_parser("model", help="Inspect or tune any local model's oMLX settings")
+    model_sub = model_parser.add_subparsers(dest="model_action", required=True)
+    m_settings = model_sub.add_parser("settings", help="Print a model's live oMLX settings and capabilities as JSON")
+    m_settings.add_argument("model", metavar="MODEL")
+    m_settings.add_argument("--base-url", default=_base_url())
+    m_settings.set_defaults(run=_model_cmd)
+    m_tune = model_sub.add_parser("tune", help="Patch a model's oMLX settings (e.g. --set temperature=0.8 --set dflash_block_size=6)")
+    m_tune.add_argument("model", metavar="MODEL")
+    m_tune.add_argument("--set", dest="set_pairs", action="append", required=True, metavar="KEY=VALUE")
+    m_tune.add_argument("--reload", action="store_true", help="Unload and reload the model if currently loaded")
+    m_tune.add_argument("--base-url", default=_base_url())
+    m_tune.set_defaults(run=_model_cmd)
+
+    speed_check = commands.add_parser("speed-check", help="Run a deterministic prefill + decode throughput check on a local model")
+    speed_check.add_argument("model", metavar="MODEL")
+    speed_check.add_argument("--prompt-tokens", type=int, default=1024)
+    speed_check.add_argument("--max-tokens", type=int, default=128)
+    speed_check.add_argument("--base-url", default=_base_url())
+    speed_check.set_defaults(run=_speed_check_cmd)
+
+    sync = commands.add_parser("sync", help="Sync live local models across connected harnesses (Pi, OpenCode, Codex profile)")
+    sync.add_argument("--clients", nargs="*", choices=("pi", "opencode", "codex-profile", "t3"), default=None)
+    sync.add_argument("--base-url", default=_base_url())
+    sync.add_argument("--dry-run", action="store_true")
+    sync.add_argument("--json", action="store_true")
+    sync.set_defaults(run=_sync_cmd)
+
     codex = commands.add_parser("codex", help="Launch Codex CLI against a local model")
     codex.add_argument("model", type=model, metavar="MODEL")
     codex.add_argument("codex_args", nargs=argparse.REMAINDER, metavar="-- CODEX_ARGS")
     codex.set_defaults(run=_codex)
 
     pi = commands.add_parser("pi", help="Configure local Pi (and optionally T3 Code) for oMLX models")
-    pi.add_argument("--model", type=model, default=STARTER, metavar="MODEL")
+    pi.add_argument("--model", type=lambda v: ALIASES.get(v, v), default=STARTER, metavar="MODEL")
     pi.add_argument("--thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh"), default="high")
     pi.add_argument("--base-url", default=_base_url())
     pi.add_argument("--configure-t3", action="store_true", help="Enable local Pi provider in ~/.t3/userdata/settings.json")

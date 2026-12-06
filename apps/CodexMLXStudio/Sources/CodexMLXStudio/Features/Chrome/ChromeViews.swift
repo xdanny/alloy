@@ -256,9 +256,10 @@ struct SettingsView: View {
     @State private var portDraft = 8000
     @State private var apiKeyDraft = ""
     @State private var initialApiKey = ""
+    @State private var customGuardDraft = ""
     @FocusState private var focusedField: Field?
 
-    private enum Field { case host, port, apiKey, repo, project }
+    private enum Field { case host, port, apiKey, guardGB, repo, project }
     private let labelWidth: CGFloat = 148
 
     private var connectionDirty: Bool {
@@ -273,7 +274,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: Space.m) {
                 // Server Connection (staged Host/Port commit cleanly on Reconnect)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Server Connection & Startup Profile").sectionLabelStyle()
+                    Text("Server Connection & Memory Limit").sectionLabelStyle()
 
                     HStack(spacing: Space.s) {
                         Text("Host & Port")
@@ -297,15 +298,50 @@ struct SettingsView: View {
                     Hairline()
 
                     HStack(spacing: Space.s) {
-                        Text("Startup Profile")
-                            .font(.callout.weight(.medium))
-                            .frame(width: labelWidth, alignment: .leading)
-                        Spacer()
-                        Picker("Startup Profile", selection: $s.serverProfile) {
-                            ForEach(ServerProfile.allCases) { p in Text(p.menuTitle).tag(p) }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Memory Limit")
+                                .font(.callout.weight(.medium))
+                            Text("Passed to omlx serve · preserves model settings")
+                                .font(.caption)
+                                .foregroundStyle(Palette.text3)
                         }
-                        .labelsHidden()
-                        .frame(maxWidth: 260, alignment: .trailing)
+                        Spacer(minLength: Space.m)
+                        TactileSegmentedControl(
+                            selection: Binding(
+                                get: { s.customGuardGB == nil ? "auto" : "custom" },
+                                set: { mode in
+                                    if mode == "auto" {
+                                        s.customGuardGB = nil
+                                        customGuardDraft = ""
+                                    } else if s.customGuardGB == nil {
+                                        let autoVal = s.autoMemoryGuardGB
+                                        s.customGuardGB = autoVal
+                                        customGuardDraft = String(Int(autoVal))
+                                    }
+                                }
+                            ),
+                            options: [
+                                ("auto", "Auto (\(Int(s.autoMemoryGuardGB)) GB)"),
+                                ("custom", "Custom"),
+                            ],
+                            tint: Palette.compute
+                        )
+                        if s.customGuardGB != nil {
+                            TextField("GB", text: $customGuardDraft)
+                                .focused($focusedField, equals: .guardGB)
+                                .font(Typo.monoSmall.monospacedDigit())
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .padding(.horizontal, Space.s).padding(.vertical, 5)
+                                .frame(width: 64)
+                                .insetCodeWell(fallbackRadius: Radius.control)
+                                .onChange(of: customGuardDraft) { _, next in
+                                    if let val = Double(next.trimmingCharacters(in: .whitespaces)), val >= 8 {
+                                        s.customGuardGB = val
+                                    }
+                                }
+                            Text("GB").font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                        }
                     }
 
                     Hairline()
@@ -402,6 +438,9 @@ struct SettingsView: View {
                 // Behavior
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Behavior").sectionLabelStyle()
+                    settingsToggle("Auto-sync local models to connected harnesses", isOn: $s.autoSyncHarnesses)
+                        .help("Updates only local omlx model catalogs in already-connected harnesses (Pi, OpenCode, Codex profile). Never alters defaults or cloud providers.")
+                    Hairline()
                     settingsToggle("Auto-save Speed Check results", isOn: $s.autoSaveSpeedChecks)
                     Hairline()
                     settingsToggle("Confirm before restarting with active requests", isOn: $s.confirmBeforeRestart)
@@ -418,13 +457,14 @@ struct SettingsView: View {
             .padding(Space.l)
         }
         .background(Palette.surface)
-        .frame(minWidth: 580, idealWidth: 640, minHeight: 540, idealHeight: 560)
+        .frame(minWidth: 580, idealWidth: 640, minHeight: 610, idealHeight: 640)
         .onAppear {
             hostDraft = app.settings.host
             portDraft = app.settings.port
             let stored = app.settings.apiKey ?? ""
             apiKeyDraft = stored
             initialApiKey = stored
+            customGuardDraft = app.settings.customGuardGB.map { String(format: "%g", $0) } ?? ""
             DispatchQueue.main.async { focusedField = nil }
         }
     }

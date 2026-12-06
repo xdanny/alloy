@@ -108,6 +108,51 @@ nonisolated struct BridgeInfo: Sendable, Equatable {
 
 // MARK: - clients
 
+nonisolated struct CatalogDrift: Sendable, Equatable {
+    var hasDrift: Bool
+    var added: [String]
+    var removed: [String]
+    var updated: [String]
+    var deletedDefault: String?
+
+    init(json: JSONValue) {
+        hasDrift = json["has_drift"]?.bool ?? false
+        added = json["added"]?.stringArray ?? []
+        removed = json["removed"]?.stringArray ?? []
+        updated = json["updated"]?.stringArray ?? []
+        deletedDefault = json["deleted_default"]?.string
+    }
+
+    var shortSummary: String {
+        var parts: [String] = []
+        if !added.isEmpty { parts.append("+\(added.count)") }
+        if !removed.isEmpty { parts.append("-\(removed.count)") }
+        if !updated.isEmpty { parts.append("\(updated.count) updated") }
+        if deletedDefault != nil { parts.append("default removed") }
+        return parts.joined(separator: " / ")
+    }
+}
+
+nonisolated struct T3ProviderInstance: Sendable, Equatable, Identifiable {
+    var id: String
+    var driver: String
+    var displayName: String
+    var enabled: Bool
+    var localBridge: Bool
+    var modelCount: Int
+    var detail: String
+
+    init(json: JSONValue) {
+        id = json["id"]?.string ?? "?"
+        driver = json["driver"]?.string ?? id
+        displayName = json["display_name"]?.string ?? id
+        enabled = json["enabled"]?.bool ?? false
+        localBridge = json["local_bridge"]?.bool ?? false
+        modelCount = json["model_count"]?.int ?? 0
+        detail = json["detail"]?.string ?? ""
+    }
+}
+
 nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
     var id: String
     var displayName: String
@@ -118,19 +163,22 @@ nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
     var installHint: String
     var configPaths: [String]
     var configured: Bool
+    var profileConfigured: Bool
     var launchScoped: Bool
     var omlxModels: [String]
     var currentDefault: String?
     var currentThinking: String?
     var drift: String?
+    var catalogDrift: CatalogDrift?
     var note: String?
-    // Pi + T3 Code extras
+    // T3 Code / Pi extras
     var t3InstallHint: String?
     var t3App: String?
     var t3Binary: String?
     var t3Installed: Bool
     var t3PiEnabled: Bool
     var t3PiModels: [String]
+    var providerInstances: [T3ProviderInstance]
     var installSteps: [String]
     var mcpRegistered: Bool
     var mcpConfigPath: String?
@@ -146,11 +194,17 @@ nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
         installHint = json["install_hint"]?.string ?? ""
         configPaths = json["config_paths"]?.stringArray ?? []
         configured = json["configured"]?.bool ?? false
+        profileConfigured = json["profile_configured"]?.bool ?? false
         launchScoped = json["launch_scoped"]?.bool ?? false
         omlxModels = json["omlx_models"]?.stringArray ?? []
         currentDefault = json["current_default"]?.string
         currentThinking = json["current_thinking"]?.string
         drift = json["drift"]?.string
+        if let cd = json["catalog_drift"], cd != .null {
+            catalogDrift = CatalogDrift(json: cd)
+        } else {
+            catalogDrift = nil
+        }
         note = json["note"]?.string
         t3InstallHint = json["t3_install_hint"]?.string
         t3App = json["t3_app"]?.string
@@ -158,6 +212,7 @@ nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
         t3Installed = json["t3_installed"]?.bool ?? false
         t3PiEnabled = json["t3_pi_enabled"]?.bool ?? false
         t3PiModels = json["t3_pi_models"]?.stringArray ?? []
+        providerInstances = (json["provider_instances"]?.array ?? []).map(T3ProviderInstance.init(json:))
         installSteps = json["install_steps"]?.stringArray ?? []
         mcpRegistered = json["mcp_registered"]?.bool ?? false
         mcpConfigPath = json["mcp_config_path"]?.string
@@ -223,11 +278,15 @@ nonisolated struct ConfigurePlan: Sendable, Equatable {
     var client: String
     var dryRun: Bool
     var writes: [PlannedWrite]
+    var syncedClients: [String]
+    var warnings: [String]
 
     init(json: JSONValue) {
         client = json["client"]?.string ?? ""
         dryRun = json["dry_run"]?.bool ?? false
         writes = (json["writes"]?.array ?? []).map(PlannedWrite.init(json:))
+        syncedClients = json["synced_clients"]?.stringArray ?? []
+        warnings = json["warnings"]?.stringArray ?? []
     }
 
     var changedCount: Int { writes.filter(\.changed).count }

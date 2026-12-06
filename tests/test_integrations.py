@@ -167,7 +167,164 @@ class HarnessIntegrationTests(unittest.TestCase):
         # Verify live MCP handshake against running oMLX
         mcp_check = studio.verify_mcp(base_url=base)
         self.assertTrue(mcp_check["ok"], f"Live MCP verification failed: {mcp_check}")
-        self.assertEqual(mcp_check["tool_count"], 9)
+        self.assertEqual(mcp_check["tool_count"], 13)
+
+    def test_live_discovery_pruning_custom_preservation_and_bounded_backups(self) -> None:
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            pi_dir = root / "pi-agent"
+            pi_dir.mkdir()
+            oc_path = root / "opencode.json"
+            codex_dir = root / "codex"
+            codex_dir.mkdir()
+
+            # Create two real model directories on disk: one Qwen4 VLM+reasoning, one plain Llama text-only
+            q6_dir = models_dir / "qwen4-35b-oq6e-mtp"
+            q6_dir.mkdir(parents=True)
+            (q6_dir / "config.json").write_text(json.dumps({
+                "model_type": "qwen4_moe",
+                "max_position_embeddings": 1_048_576,
+                "vision_config": {"hidden_size": 1024},
+            }))
+            llama_dir = models_dir / "meta-llama" / "Llama-3.3-8B-Instruct"
+            llama_dir.mkdir(parents=True)
+            (llama_dir / "config.json").write_text(json.dumps({
+                "model_type": "llama",
+                "max_position_embeddings": 131_072,
+            }))
+
+            # Pre-seed Pi & OpenCode with a deleted manifest slug AND a user custom entry
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {
+                    "omlx": {
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "models": [
+                            {"id": "user-hand-authored"},
+                            {"id": "qwen3.5-35b-optiq-4bit"},
+                        ],
+                    }
+                }
+            }))
+            oc_path.write_text(json.dumps({
+                "model": "anthropic/claude-sonnet",
+                "provider": {
+                    "omlx": {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "options": {"baseURL": "http://127.0.0.1:1/v1"},
+                        "models": {"user-oc-custom": {"name": "user-oc-custom"}},
+                    }
+                },
+            }))
+
+            env = {
+                "OMLX_MODEL_DIR": str(models_dir),
+                "OMLX_BASE_PATH": str(root / "omlx-base"),
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path),
+                "CODEX_HOME": str(codex_dir),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with patch.dict(studio.os.environ, env, clear=False):
+                # Sync Pi, OpenCode, Codex against unreachable URL -> disk discovery
+                studio.configure_pi(MANIFEST, model=None, base_url="http://127.0.0.1:1", dry_run=False)
+                studio.configure_opencode(MANIFEST, model=None, base_url="http://127.0.0.1:1", dry_run=False)
+                codex_res = studio.configure_codex_profile(MANIFEST, model="meta-llama/Llama-3.3-8B-Instruct", base_url="http://127.0.0.1:1", dry_run=False)
+
+                pi_after = json.loads((pi_dir / "models.json").read_text())
+                pi_by_id = {m["id"]: m for m in pi_after["providers"]["omlx"]["models"]}
+                self.assertIn("user-hand-authored", pi_by_id)
+                self.assertNotIn("qwen3.5-35b-optiq-4bit", pi_by_id)  # Deleted manifest slug pruned!
+                self.assertEqual(pi_by_id["qwen4-35b-oq6e-mtp"]["contextWindow"], 1_048_576)
+                self.assertTrue(pi_by_id["qwen4-35b-oq6e-mtp"]["reasoning"])
+                self.assertEqual(pi_by_id["meta-llama/Llama-3.3-8B-Instruct"]["contextWindow"], 131_072)
+                self.assertFalse(pi_by_id["meta-llama/Llama-3.3-8B-Instruct"]["reasoning"])
+                self.assertEqual(pi_by_id["meta-llama/Llama-3.3-8B-Instruct"]["input"], ["text"])
+                self.assertNotIn("compat", pi_by_id["meta-llama/Llama-3.3-8B-Instruct"])
+
+                oc_after = json.loads(oc_path.read_text())
+                self.assertIn("user-oc-custom", oc_after["provider"]["omlx"]["models"])
+                self.assertIn("meta-llama/Llama-3.3-8B-Instruct", oc_after["provider"]["omlx"]["models"])
+                self.assertEqual(oc_after["model"], "anthropic/claude-sonnet")
+
+                codex_cat = json.loads(Path(codex_res["catalog_path"]).read_text())
+                codex_slugs = {m["slug"] for m in codex_cat["models"]}
+                self.assertIn("meta-llama/Llama-3.3-8B-Instruct", codex_slugs)
+                self.assertIn("qwen4-35b-oq6e-mtp", codex_slugs)
+
+                # Delete HF model from disk & sync_clients -> pruned everywhere, custom preserved, bounded backups
+                shutil.rmtree(llama_dir)
+                sync_res = studio.sync_clients(MANIFEST, base_url="http://127.0.0.1:1", dry_run=False)
+                self.assertEqual(set(sync_res["synced_clients"]), {"pi", "opencode", "codex-profile"})
+
+                pi_synced = {m["id"] for m in json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["models"]}
+                self.assertNotIn("meta-llama/Llama-3.3-8B-Instruct", pi_synced)
+                self.assertIn("user-hand-authored", pi_synced)
+                self.assertIn("qwen4-35b-oq6e-mtp", pi_synced)
+
+                # Bounded backups: only .pre-alloy.bak and .alloy.bak (never timestamped spam)
+                baks = sorted(p.name for p in pi_dir.glob("models.json*.bak"))
+                self.assertEqual(baks, ["models.json.alloy.bak", "models.json.pre-alloy.bak"])
+
+    def test_t3_metaharness_split_and_catalog_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            (models_dir / "qwen4-35b-oq6e-mtp").mkdir(parents=True)
+            (models_dir / "qwen4-35b-oq6e-mtp" / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "max_position_embeddings": 1_048_576}))
+
+            pi_dir = root / "pi-agent"
+            pi_dir.mkdir()
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {"omlx": {"models": [
+                    {"id": "qwen4-35b-oq6e-mtp", "contextWindow": 262144},
+                    {"id": "qwen4-35b-oq5e-mtp", "contextWindow": 262144},
+                ]}}
+            }))
+            t3_path = root / "t3-settings.json"
+            t3_path.write_text(json.dumps({
+                "providerInstances": {
+                    "pi": {"driver": "pi", "enabled": True, "usageAccess": "allowed"},
+                    "codex": {"driver": "codex", "usageAccess": "allowed"},
+                    "claudeAgent": {"driver": "claudeAgent", "enabled": False},
+                }
+            }))
+
+            env = {
+                "OMLX_MODEL_DIR": str(models_dir),
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "T3_SETTINGS_PATH": str(t3_path),
+                "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
+                "CODEX_HOME": str(root / "codex"),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with patch.dict(studio.os.environ, env, clear=False):
+                collected = studio._collect_clients(MANIFEST, base_url="http://127.0.0.1:1")
+                t3 = collected["clients"]["t3"]
+                pi = collected["clients"]["pi"]
+
+                self.assertEqual(t3["display_name"], "T3 Code")
+                self.assertEqual(pi["display_name"], "Pi")
+                by_id = {inst["id"]: inst for inst in t3["provider_instances"]}
+                self.assertTrue(by_id["pi"]["local_bridge"])
+                self.assertTrue(by_id["pi"]["enabled"])
+                self.assertFalse(by_id["codex"]["local_bridge"])
+                self.assertTrue(by_id["codex"]["enabled"])
+                self.assertFalse(by_id["claudeAgent"]["enabled"])
+
+                # Drift detects removed qwen4-35b-oq5e-mtp + updated 262K -> 1M context window!
+                self.assertTrue(pi["catalog_drift"]["has_drift"])
+                self.assertEqual(pi["catalog_drift"]["removed"], ["qwen4-35b-oq5e-mtp"])
+                self.assertEqual(pi["catalog_drift"]["updated"], ["qwen4-35b-oq6e-mtp"])
+
+                # configure_t3 toggles Pi cleanly without touching cloud codex or usageAccess
+                studio.configure_t3(driver="pi", enabled=False, dry_run=False)
+                t3_after = json.loads(t3_path.read_text())
+                self.assertFalse(t3_after["providerInstances"]["pi"]["enabled"])
+                self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
+                self.assertEqual(t3_after["providerInstances"]["codex"]["usageAccess"], "allowed")
 
 
 if __name__ == "__main__":

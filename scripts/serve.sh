@@ -31,7 +31,7 @@ while IFS= read -r arg; do [[ -n "$arg" ]] && args+=("$arg"); done <<< "$profile
 
 export OMLX_CACHE_ENABLED="$([[ "$profile" == bench-nocache ]] && echo false || echo true)"
 export OMLX_HOT_CACHE_ONLY=false
-export OMLX_HOT_CACHE_WRITE_THROUGH=false
+export OMLX_HOT_CACHE_WRITE_THROUGH="$([[ "$profile" == bench-* ]] && echo false || echo true)"
 export OMLX_MARKITDOWN_ENABLED=false
 export OMLX_DECODE_BURST_MAX_STEPS="${OMLX_DECODE_BURST_MAX_STEPS:-64}"
 export OMLX_DECODE_BURST_BUDGET_SINGLE_S="${OMLX_DECODE_BURST_BUDGET_SINGLE_S:-0.2}"

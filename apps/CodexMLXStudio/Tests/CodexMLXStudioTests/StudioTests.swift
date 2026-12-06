@@ -292,4 +292,71 @@ struct StudioTests {
         #expect(StudioSettings.isProtectedFolder("\(home)/Desktop/repo"))
         #expect(!StudioSettings.isProtectedFolder("\(home)/.local/share/alloy"))
     }
+
+    @Test("Hardware-proportional memory limit and cache sizing scale across Apple Silicon RAM tiers")
+    func hardwareProportionalGuardAndCaches() {
+        #expect(StudioSettings.autoMemoryGuardGB(forPhysicalGB: 24) == 18)
+        #expect(StudioSettings.autoMemoryGuardGB(forPhysicalGB: 36) == 27)
+        #expect(StudioSettings.autoMemoryGuardGB(forPhysicalGB: 48) == 36)
+        #expect(StudioSettings.autoMemoryGuardGB(forPhysicalGB: 64) == 48)
+        #expect(StudioSettings.autoMemoryGuardGB(forPhysicalGB: 96) == 72)
+        #expect(StudioSettings.autoMemoryGuardGB(forPhysicalGB: 128) == 96)
+
+        #expect(StudioSettings.ramScaledCacheSizes(forPhysicalGB: 36) == ("2GB", "32GB"))
+        #expect(StudioSettings.ramScaledCacheSizes(forPhysicalGB: 64) == ("4GB", "64GB"))
+        #expect(StudioSettings.ramScaledCacheSizes(forPhysicalGB: 128) == ("8GB", "64GB"))
+    }
+
+    @Test("Direct LaunchConfig builds declarative omlx serve arguments without touching model_settings")
+    func directOmlxLaunchArguments() {
+        let cfg = LaunchConfig(
+            omlxBin: "/usr/local/bin/omlx",
+            basePath: "/tmp/omlx",
+            modelDir: "/tmp/omlx/models",
+            cacheDir: "/tmp/omlx/cache",
+            host: "127.0.0.1",
+            port: 8000,
+            guardGB: 48,
+            hotCacheMaxSize: "4GB",
+            ssdCacheMaxSize: "64GB",
+            environment: [:]
+        )
+        let args = cfg.buildArguments()
+        #expect(args.first == "serve")
+        #expect(args.contains("--memory-guard-gb"))
+        #expect(args.contains("48"))
+        #expect(args.contains("--hot-cache-write-through"))
+        #expect(args.contains("--paged-ssd-cache-max-size"))
+        #expect(args.contains("--no-hf-cache"))
+        #expect(args.contains("--sse-keepalive-mode"))
+        let env = cfg.buildEnvironment()
+        #expect(env["OMLX_CACHE_ENABLED"] == "true")
+        #expect(env["OMLX_HOT_CACHE_WRITE_THROUGH"] == "true")
+        #expect(env["OMLX_SUPERVISED"] == "alloy")
+    }
+
+    @Test("CatalogDrift and T3ProviderInstance decode accurately from studio bridge JSON")
+    func catalogDriftAndT3BridgeDecoding() {
+        let drift = CatalogDrift(json: .object([
+            "has_drift": .bool(true),
+            "added": .array([.string("new-model")]),
+            "removed": .array([.string("old-1"), .string("old-2")]),
+            "updated": .array([]),
+        ]))
+        #expect(drift.hasDrift)
+        #expect(drift.shortSummary == "+1 / -2")
+
+        let inst = T3ProviderInstance(json: .object([
+            "id": .string("pi"),
+            "driver": .string("pi"),
+            "display_name": .string("Pi (Local oMLX Bridge)"),
+            "enabled": .bool(true),
+            "local_bridge": .bool(true),
+            "model_count": .number(3),
+            "detail": .string("Bridges 3 local oMLX model(s)"),
+        ]))
+        #expect(inst.localBridge)
+        #expect(inst.enabled)
+        #expect(inst.modelCount == 3)
+    }
 }

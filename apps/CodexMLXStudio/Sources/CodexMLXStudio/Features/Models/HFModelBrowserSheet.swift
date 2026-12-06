@@ -568,6 +568,7 @@ struct HFModelBrowserSheet: View {
                 let anyActive = tasks.contains(where: \.isActive)
                 if hadActive && !anyActive {
                     await app.telemetry.refreshModels()
+                    app.scheduleHarnessSyncIfNeeded(reason: "downloaded model")
                 }
                 hadActive = anyActive
                 try? await Task.sleep(for: .seconds(anyActive ? 2 : 5))

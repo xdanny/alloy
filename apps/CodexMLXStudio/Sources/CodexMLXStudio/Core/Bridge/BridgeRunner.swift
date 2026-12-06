@@ -46,22 +46,41 @@ nonisolated enum BridgeRunner {
                                         timeout: probeRuntime ? 30 : 15))
     }
 
-    static func clients(repo: String, defaultModel: String?) async throws -> [ClientStatus] {
+    static func clients(repo: String, defaultModel: String?, baseURL: String? = nil) async throws -> [ClientStatus] {
         var args = ["clients", "--json"]
         if let defaultModel { args += ["--default-model", defaultModel] }
+        if let baseURL, !baseURL.isEmpty { args += ["--base-url", baseURL] }
         let json = try await call(repo: repo, args, timeout: 40)
         let dict = json["clients"]?.object ?? [:]
-        let order = ["codex", "pi", "opencode", "claude"]
+        let order = ["t3", "pi", "codex", "opencode", "claude"]
         return order.compactMap { dict[$0].map(ClientStatus.init(json:)) }
     }
 
-    static func configure(repo: String, client: String, model: String, thinking: String?, context: Int?,
+    static func configure(repo: String, client: String, model: String?, thinking: String?, context: Int?,
                           baseURL: String, makeDefault: Bool, t3: Bool, dryRun: Bool) async throws -> ConfigurePlan {
-        var args = ["configure", client, "--model", model, "--base-url", baseURL, "--json"]
+        var args = ["configure", client, "--base-url", baseURL, "--json"]
+        if let model, !model.isEmpty { args += ["--model", model] }
         if let thinking { args += ["--thinking", thinking] }
         if let context { args += ["--context", String(context)] }
         if makeDefault { args.append("--make-default") }
         if t3 { args.append("--t3") }
+        if dryRun { args.append("--dry-run") }
+        return ConfigurePlan(json: try await call(repo: repo, args))
+    }
+
+    static func configureT3(repo: String, driver: String = "pi", enabled: Bool = true, dryRun: Bool) async throws -> ConfigurePlan {
+        var args = ["configure", "t3", "--driver", driver, "--json"]
+        if !enabled { args.append("--disable") }
+        if dryRun { args.append("--dry-run") }
+        return ConfigurePlan(json: try await call(repo: repo, args))
+    }
+
+    static func syncClients(repo: String, clients: [String]? = nil, baseURL: String, dryRun: Bool) async throws -> ConfigurePlan {
+        var args = ["sync", "--base-url", baseURL, "--json"]
+        if let clients, !clients.isEmpty {
+            args.append("--clients")
+            args.append(contentsOf: clients)
+        }
         if dryRun { args.append("--dry-run") }
         return ConfigurePlan(json: try await call(repo: repo, args))
     }

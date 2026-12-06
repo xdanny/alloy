@@ -128,22 +128,16 @@ private struct ModelHeroCockpitCard: View {
                         }
                     }
 
-                    // State-driven Action Row (Loaded models always lead with Open in Chat)
+                    // State-driven Action Row (Unloaded ALWAYS respects saved model_settings.json — never silently clobbers!)
                     HStack(spacing: Space.s) {
                         if !model.loaded {
                             Button {
-                                if let suggestion, !matchesSuggested {
-                                    applyAndLoad(suggestion, shouldLoad: true)
-                                } else {
-                                    loadDirectly()
-                                }
+                                loadDirectly()
                             } label: {
                                 if busy {
                                     HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Loading…") }
-                                } else if suggestion != nil {
-                                    Label(matchesSuggested ? "Load Model" : "Load with Suggested Settings", systemImage: "bolt.fill")
                                 } else {
-                                    Label("Load with Model Defaults", systemImage: "bolt.fill")
+                                    Label("Load Model", systemImage: "bolt.fill")
                                 }
                             }
                             .buttonStyle(AlloyPrimaryButtonStyle())
@@ -181,11 +175,10 @@ private struct ModelHeroCockpitCard: View {
                         .accessibilityIdentifier(AccessibilityID.modelsSettingsButton)
 
                         Menu {
-                            if model.loaded, let suggestion, !matchesSuggested {
-                                Button("Apply Suggested Settings & Reload") {
-                                    applyAndLoad(suggestion, shouldLoad: true)
+                            if let suggestion, !matchesSuggested {
+                                Button(model.loaded ? "Apply Recommended Settings & Reload" : "Apply Recommended Settings") {
+                                    applyAndLoad(suggestion, shouldLoad: model.loaded)
                                 }
-                                .accessibilityIdentifier(AccessibilityID.modelsPrimaryCTA)
                                 .disabled(busy)
                                 Divider()
                             }
@@ -316,7 +309,7 @@ private struct ModelHeroCockpitCard: View {
                     _ = try await app.client.load(targetID)
                 }
                 await app.telemetry.refreshModels()
-                app.toasts.show("Loaded \(model.alias) with suggested settings", kind: .success)
+                app.toasts.show(shouldLoad ? "Reloaded \(model.alias) with recommended settings" : "Applied recommended settings to \(model.alias)", kind: .success)
             } catch let err as OMLXError {
                 app.telemetry.loadErrors[targetID] = err.localizedDescription
             } catch {
@@ -325,7 +318,7 @@ private struct ModelHeroCockpitCard: View {
         }
     }
 
-    private func unloadAndLoad(unloadID: String, suggestion: SuggestedSpec?) {
+    private func unloadAndLoad(unloadID: String, suggestion _: SuggestedSpec?) {
         let targetID = model.id
         applyingModelID = targetID
         app.telemetry.loadErrors[targetID] = nil
@@ -334,9 +327,6 @@ private struct ModelHeroCockpitCard: View {
             do {
                 _ = try await app.client.unload(unloadID)
                 try? await Task.sleep(for: .milliseconds(700))
-                if let suggestion, !suggestion.matches(model: model, draftsDir: app.draftsDir) {
-                    _ = try await app.client.putSettings(targetID, patch: ModelSettingsPatch(suggestion.settings))
-                }
                 _ = try await app.client.load(targetID)
                 await app.telemetry.refreshModels()
                 app.toasts.show("Swapped to \(model.alias)", kind: .success)
@@ -826,7 +816,7 @@ struct ServerOfflineEmptyState: View {
                 EmptyState(
                     symbol: "bolt.horizontal.circle",
                     title: "oMLX isn't running",
-                    message: "Ready to start local MLX serving on :\(String(app.settings.port)) with \(app.settings.serverProfile.menuTitle)."
+                    message: "Ready to start local MLX serving on :\(String(app.settings.port)) · \(app.settings.memoryLimitDisplayLabel)."
                 ) {
                     Button {
                         app.startServer()

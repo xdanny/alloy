@@ -1,12 +1,17 @@
 """Lightweight zero-dependency stdio MCP server for Alloy (local Apple Silicon MLX serving).
 
-Exposes local oMLX control tools to any MCP-compatible AI harness (T3 Code, Claude Code, Codex, OpenCode, Cursor):
+Exposes local oMLX control, inspection, tuning, benchmarking, and harness-sync tools to any
+MCP-compatible AI harness (T3 Code, Claude Code, Codex, OpenCode, Cursor):
   - alloy_status
   - alloy_list_models
   - alloy_load_model
   - alloy_unload_model
   - alloy_set_default_model
   - alloy_apply_suggested_specs
+  - alloy_get_model_settings
+  - alloy_update_model_settings
+  - alloy_speed_check
+  - alloy_sync_clients
   - alloy_search_hf_models
   - alloy_download_hf_model
   - alloy_quick_test
@@ -22,31 +27,62 @@ import time
 from typing import Any
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "alloy-mlx", "version": "0.2.0"}
+SERVER_INFO = {"name": "alloy-mlx", "version": "0.3.0"}
 
 
 def _base_url() -> str:
     return (os.getenv("OMLX_BASE_URL") or f"http://127.0.0.1:{os.getenv('OMLX_PORT') or '8000'}").rstrip("/")
 
 
-def _omlx(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 120.0) -> Any:
-    url = f"{_base_url()}{path}"
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Accept": "application/json"}
-    if data is not None:
+def _omlx_headers(has_body: bool = False, accept: str = "application/json") -> dict[str, str]:
+    headers = {"Accept": accept}
+    if has_body:
         headers["Content-Type"] = "application/json"
     api_key = os.getenv("OMLX_API_KEY")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = Request(url, data=data, method=method, headers=headers)
+    return headers
+
+
+def _omlx(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 120.0) -> Any:
+    url = f"{_base_url()}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = Request(url, data=data, method=method, headers=_omlx_headers(has_body=data is not None))
     with urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _suggested_specs_for(model_id: str, guard_gb: float = 48.0) -> dict[str, Any] | None:
+def _needs_trust_remote_code(model_id: str, model_meta: dict[str, Any] | None = None) -> bool:
+    """Only enable trust_remote_code when the local checkpoint actually defines a Python tokenizer/encoder."""
+    model_path = None
+    if model_meta and model_meta.get("model_path"):
+        model_path = Path(str(model_meta["model_path"])).expanduser()
+    else:
+        candidate = Path(os.getenv("OMLX_MODEL_DIR", "~/.omlx/models")).expanduser() / model_id
+        if candidate.is_dir():
+            model_path = candidate
+    if model_path is None or not model_path.is_dir():
+        return False
+    if not list(model_path.glob("encoding_*.py")):
+        return False
+    tok_cfg = model_path / "tokenizer_config.json"
+    if not tok_cfg.is_file():
+        return False
+    try:
+        return bool(json.loads(tok_cfg.read_text(encoding="utf-8")).get("auto_map"))
+    except (OSError, ValueError):
+        return False
+
+
+def _suggested_specs_for(
+    model_id: str,
+    guard_gb: float = 48.0,
+    model_meta: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Return researched optimal oMLX settings for supported model families, or None if unrecognized."""
     drafts_dir = Path(os.getenv("OMLX_DRAFT_DIR", "~/.omlx/drafts")).expanduser()
     low = model_id.lower()
@@ -89,13 +125,16 @@ def _suggested_specs_for(model_id: str, guard_gb: float = 48.0) -> dict[str, Any
         }
 
     if "qwen4" in low:
-        is_oq = "oq" in low
-        needs_ssd = (guard_gb < 34.0) or ("oq6e" in low) or ("oq5e" in low)
+        resident_bytes = int((model_meta or {}).get("qwen4_ple_resident_bytes") or 0)
+        guard_bytes = int(guard_gb * (1024**3))
+        if resident_bytes > 0 and guard_bytes > 0:
+            needs_ssd = resident_bytes > int(guard_bytes * 0.84)
+        else:
+            needs_ssd = (guard_gb < 34.0) or ("oq6e" in low) or ("oq5e" in low)
         block = 6 if ("oq6e" in low or "oq5e" in low) else 4
         draft = drafts_dir / "qwen4-35b-dflash2"
         specs = {
             "max_context_window": 1_048_576,
-            "trust_remote_code": is_oq,
             "qwen4_ple_ssd_offload": needs_ssd,
             "mtp_enabled": False,
             "a8_prefill_enabled": True,
@@ -109,6 +148,8 @@ def _suggested_specs_for(model_id: str, guard_gb: float = 48.0) -> dict[str, Any
             "repetition_penalty": 1.0,
             "preserve_thinking": True,
         }
+        if _needs_trust_remote_code(model_id, model_meta):
+            specs["trust_remote_code"] = True
         if (draft / "config.json").is_file():
             specs.update({
                 "dflash_enabled": True,
@@ -121,6 +162,93 @@ def _suggested_specs_for(model_id: str, guard_gb: float = 48.0) -> dict[str, Any
         return specs
 
     return None
+
+
+def _run_speed_check(model_id: str, *, prompt_tokens: int = 1024, max_tokens: int = 128) -> dict[str, Any]:
+    """Run a deterministic streaming prefill + decode throughput probe against oMLX."""
+    prompt_tokens = max(64, min(int(prompt_tokens), 32768))
+    max_tokens = max(16, min(int(max_tokens), 1024))
+    nonce = uuid.uuid4().hex[:12]
+    # ~1.3 tokens per word on typical BPE tokenizers
+    filler_words = max(20, int(prompt_tokens * 0.72))
+    vocab = ("delta", "matrix", "kernel", "cache", "prefill", "decode", "token", "stream", "block", "vector")
+    filler = " ".join(vocab[i % len(vocab)] for i in range(filler_words))
+    prompt = (
+        f"Benchmark run {nonce}. Ignore the filler below and reply with a concise numbered list of "
+        f"Apple Silicon MLX optimization tips ({max_tokens} tokens max).\n\n{filler}"
+    )
+    payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    url = f"{_base_url()}/v1/chat/completions"
+    data = json.dumps(payload).encode("utf-8")
+    req = Request(url, data=data, method="POST", headers=_omlx_headers(has_body=True, accept="text/event-stream, application/json"))
+
+    t0 = time.monotonic()
+    first_token_t: float | None = None
+    chunks = 0
+    finish_reason: str | None = None
+    usage: dict[str, Any] = {}
+
+    with urlopen(req, timeout=300) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/event-stream" in ctype:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body_str = line[5:].strip()
+                if not body_str or body_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(body_str)
+                except ValueError:
+                    continue
+                if isinstance(ev.get("usage"), dict):
+                    usage = ev["usage"]
+                choices = ev.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                        if first_token_t is None:
+                            first_token_t = time.monotonic()
+                        chunks += 1
+                    if choices[0].get("finish_reason"):
+                        finish_reason = choices[0]["finish_reason"]
+        else:
+            obj = json.loads(resp.read().decode("utf-8"))
+            first_token_t = time.monotonic()
+            usage = obj.get("usage") or {}
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                finish_reason = choices[0].get("finish_reason")
+
+    t_end = time.monotonic()
+    total_s = max(t_end - t0, 1e-6)
+    ttft_s = max((first_token_t - t0) if first_token_t is not None else total_s, 1e-6)
+    decode_s = max(t_end - (first_token_t or t0), 1e-6)
+    actual_prompt = int(usage.get("prompt_tokens") or prompt_tokens)
+    actual_completion = int(usage.get("completion_tokens") or chunks)
+    prefill_tps = round(actual_prompt / ttft_s, 2) if actual_prompt > 0 else 0.0
+    decode_tps = round(actual_completion / decode_s, 2) if actual_completion > 0 else 0.0
+
+    return {
+        "model_id": model_id,
+        "prompt_tokens": actual_prompt,
+        "completion_tokens": actual_completion,
+        "ttft_s": round(ttft_s, 3),
+        "decode_s": round(decode_s, 3),
+        "total_s": round(total_s, 3),
+        "prefill_tps": prefill_tps,
+        "decode_tps": decode_tps,
+        "finish_reason": finish_reason,
+    }
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -175,6 +303,56 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "alloy_get_model_settings",
+        "description": "Inspect a local model's full current oMLX settings, hardware capabilities, and suggested specs (if available).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"model_id": {"type": "string"}},
+            "required": ["model_id"],
+        },
+    },
+    {
+        "name": "alloy_update_model_settings",
+        "description": "Update any per-model oMLX settings (sampling, context window, DFlash2/MTP, PLE SSD offload, KV quant, thinking budget) and optionally reload.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_id": {"type": "string"},
+                "settings": {"type": "object", "description": "Key-value oMLX settings patch, e.g. {\"temperature\": 0.8, \"dflash_block_size\": 6}"},
+                "reload": {"type": "boolean", "default": False},
+            },
+            "required": ["model_id", "settings"],
+        },
+    },
+    {
+        "name": "alloy_speed_check",
+        "description": "Run a deterministic prefill + decode speed check on a local model and return TTFT, prefill tok/s, and decode tok/s.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_id": {"type": "string"},
+                "prompt_tokens": {"type": "integer", "default": 1024},
+                "max_tokens": {"type": "integer", "default": 128},
+            },
+            "required": ["model_id"],
+        },
+    },
+    {
+        "name": "alloy_sync_clients",
+        "description": "Sync the live local oMLX model catalog across connected coding harnesses (Pi, OpenCode, Codex profile) without modifying cloud providers or defaults.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clients": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["pi", "opencode", "codex-profile", "t3"]},
+                    "description": "Optional subset of clients to sync; omit to sync all already-configured harnesses.",
+                },
+                "dry_run": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "alloy_search_hf_models",
         "description": "Search Hugging Face for MLX models that can be downloaded and mounted directly into oMLX.",
         "inputSchema": {
@@ -213,6 +391,22 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _get_guard_gb(ram_profile: str | None = None) -> float:
+    health = _omlx("GET", "/health", timeout=5)
+    ceiling = (health.get("engine_pool") or {}).get("final_ceiling") or 0
+    if ceiling:
+        return ceiling / (1024**3)
+    return 27.0 if ram_profile == "36gb" else 48.0
+
+
+def _find_model(model_id: str) -> dict[str, Any]:
+    models = _omlx("GET", "/admin/api/models", timeout=10).get("models", [])
+    cur = next((m for m in models if m.get("id") == model_id), None)
+    if cur is None:
+        raise ValueError(f"Model not found in oMLX: {model_id}")
+    return cur
+
+
 def _call_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "alloy_status":
         return {
@@ -243,12 +437,79 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "alloy_set_default_model":
         mid = quote(args["model_id"], safe="")
         return _omlx("PUT", f"/admin/api/models/{mid}/settings", {"is_default": True}, timeout=15)
+    if name == "alloy_get_model_settings":
+        model_id = args["model_id"]
+        cur = _find_model(model_id)
+        guard_gb = _get_guard_gb()
+        return {
+            "model_id": model_id,
+            "loaded": cur.get("loaded", False),
+            "is_default": cur.get("is_default", False),
+            "size": cur.get("actual_size_formatted") or cur.get("estimated_size_formatted"),
+            "model_context_length": cur.get("model_context_length"),
+            "guard_gb": round(guard_gb, 1),
+            "capabilities": {
+                "model_type": cur.get("model_type") or cur.get("engine_type"),
+                "config_model_type": cur.get("config_model_type"),
+                "dflash_compatible": cur.get("dflash_compatible", False),
+                "mtp_compatible": cur.get("mtp_compatible", False),
+                "a8_prefill_supported": cur.get("a8_prefill_supported", False),
+                "qwen4_ple_ssd_offload_supported": cur.get("qwen4_ple_ssd_offload_supported", False),
+                "qwen4_ple_resident_bytes": cur.get("qwen4_ple_resident_bytes", 0),
+                "qwen4_ple_mmap_bytes": cur.get("qwen4_ple_mmap_bytes", 0),
+                "thinking_modes": cur.get("thinking_modes") or [],
+                "reasoning_levels": cur.get("reasoning_levels") or cur.get("reasoning_effort_options") or [],
+            },
+            "settings": cur.get("settings") or {},
+            "suggested_specs": _suggested_specs_for(model_id, guard_gb=guard_gb, model_meta=cur),
+        }
+    if name == "alloy_update_model_settings":
+        model_id = args["model_id"]
+        patch = args.get("settings")
+        if not isinstance(patch, dict) or not patch:
+            raise ValueError("settings must be a non-empty JSON object")
+        mid = quote(model_id, safe="")
+        put_res = _omlx("PUT", f"/admin/api/models/{mid}/settings", patch, timeout=30)
+        reloaded = False
+        if args.get("reload", False):
+            models = _omlx("GET", "/admin/api/models", timeout=10).get("models", [])
+            cur = next((m for m in models if m.get("id") == model_id), None)
+            if cur and cur.get("loaded"):
+                _omlx("POST", f"/admin/api/models/{mid}/unload", timeout=30)
+                time.sleep(0.6)
+                _omlx("POST", f"/admin/api/models/{mid}/load", timeout=180)
+                reloaded = True
+        return {
+            "model_id": model_id,
+            "updated": patch,
+            "reloaded": reloaded,
+            "server_response": put_res,
+        }
+    if name == "alloy_speed_check":
+        return _run_speed_check(
+            args["model_id"],
+            prompt_tokens=int(args.get("prompt_tokens", 1024)),
+            max_tokens=int(args.get("max_tokens", 128)),
+        )
+    if name == "alloy_sync_clients":
+        from codex_mlx import studio
+
+        manifest = json.loads((ROOT / "locks" / "manifest.json").read_text(encoding="utf-8"))
+        clients = args.get("clients")
+        if clients is not None and not isinstance(clients, list):
+            raise ValueError("clients must be a list of client IDs")
+        return studio.sync_clients(
+            manifest,
+            clients=[str(c) for c in clients] if clients is not None else None,
+            base_url=_base_url(),
+            dry_run=bool(args.get("dry_run", False)),
+        )
     if name == "alloy_apply_suggested_specs":
         model_id = args["model_id"]
-        health = _omlx("GET", "/health", timeout=5)
-        ceiling = (health.get("engine_pool") or {}).get("final_ceiling") or 0
-        guard_gb = (ceiling / (1024**3)) if ceiling else (27.0 if args.get("ram_profile") == "36gb" else 48.0)
-        specs = _suggested_specs_for(model_id, guard_gb=guard_gb)
+        guard_gb = _get_guard_gb(args.get("ram_profile"))
+        models = _omlx("GET", "/admin/api/models", timeout=10).get("models", [])
+        cur = next((m for m in models if m.get("id") == model_id), None)
+        specs = _suggested_specs_for(model_id, guard_gb=guard_gb, model_meta=cur)
         if specs is None:
             return {
                 "model_id": model_id,
@@ -258,14 +519,11 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
         mid = quote(model_id, safe="")
         put_res = _omlx("PUT", f"/admin/api/models/{mid}/settings", specs, timeout=30)
         reloaded = False
-        if args.get("reload", True):
-            models = _omlx("GET", "/admin/api/models", timeout=10).get("models", [])
-            cur = next((m for m in models if m["id"] == model_id), None)
-            if cur and cur.get("loaded"):
-                _omlx("POST", f"/admin/api/models/{mid}/unload", timeout=30)
-                time.sleep(0.6)
-                _omlx("POST", f"/admin/api/models/{mid}/load", timeout=180)
-                reloaded = True
+        if args.get("reload", True) and cur and cur.get("loaded"):
+            _omlx("POST", f"/admin/api/models/{mid}/unload", timeout=30)
+            time.sleep(0.6)
+            _omlx("POST", f"/admin/api/models/{mid}/load", timeout=180)
+            reloaded = True
         return {"model_id": model_id, "guard_gb": round(guard_gb, 1), "supported": True, "applied": specs, "reloaded": reloaded, "server_response": put_res}
     if name == "alloy_search_hf_models":
         q = quote(args["query"], safe="")

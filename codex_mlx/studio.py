@@ -7,8 +7,10 @@ from collections import OrderedDict
 import importlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -17,7 +19,9 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 BRIDGE_VERSION = 1
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,15 +151,51 @@ def _detect_t3_app() -> str | None:
     return None
 
 
+def compute_hardware_serve_defaults() -> dict[str, Any]:
+    """Return hardware-proportional oMLX memory guard (~75% physical RAM) and cache sizes."""
+    physical_gb = 64.0
+    if platform.system() == "Darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=True,
+            )
+            mem_bytes = int(res.stdout.strip())
+            if mem_bytes > 0:
+                physical_gb = round(mem_bytes / (1024**3), 1)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    auto_guard_gb = max(8, int(math.floor(physical_gb * 0.75)))
+    if physical_gb <= 38.0:
+        hot_cache, ssd_cache = "2GB", "32GB"
+    elif physical_gb <= 72.0:
+        hot_cache, ssd_cache = "4GB", "64GB"
+    else:
+        hot_cache, ssd_cache = "8GB", "64GB"
+    return {
+        "physical_gb": physical_gb,
+        "auto_guard_gb": auto_guard_gb,
+        "hot_cache_max_size": hot_cache,
+        "ssd_cache_max_size": ssd_cache,
+    }
+
+
 def _atomic_write_with_backup(path: Path, content: str, *, dry_run: bool) -> dict[str, Any]:
     before = path.read_text(encoding="utf-8") if path.is_file() else None
+    pre_backup = Path(f"{path}.pre-alloy.bak")
+    rolling_backup = Path(f"{path}.alloy.bak")
     backup: str | None = None
     if before is not None and before != content:
-        backup = f"{path}.{int(time.time())}.bak"
+        backup = str(rolling_backup)
     if not dry_run and before != content:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if backup is not None:
-            shutil.copy2(path, backup)
+        if before is not None:
+            if not pre_backup.exists():
+                shutil.copy2(path, pre_backup)
+            shutil.copy2(path, rolling_backup)
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -172,21 +212,470 @@ def _atomic_write_with_backup(path: Path, content: str, *, dry_run: bool) -> dic
         "before": before,
         "after": content,
         "backup": backup,
+        "pre_backup": str(pre_backup) if pre_backup.exists() else None,
         "changed": before != content,
+    }
+
+
+NON_CHAT_MODEL_TYPES = {
+    "embedding",
+    "embeddings",
+    "rerank",
+    "reranker",
+    "audio",
+    "tts",
+    "asr",
+    "whisper",
+    "speech",
+}
+
+
+def _sync_state_path(target_path: Path | None = None) -> Path:
+    override = os.getenv("ALLOY_SYNC_STATE_PATH")
+    if override:
+        return Path(override).expanduser()
+    base_env = os.getenv("OMLX_BASE_PATH")
+    if base_env:
+        return Path(base_env).expanduser() / "alloy-sync-state.json"
+    if target_path is not None:
+        try:
+            target_path.resolve().relative_to(Path.home().resolve())
+        except ValueError:
+            return target_path.parent / ".alloy-sync-state.json"
+    return Path("~/.omlx/alloy-sync-state.json").expanduser()
+
+
+def _read_sync_state(target_path: Path | None = None) -> dict[str, Any]:
+    path = _sync_state_path(target_path)
+    if path.is_file():
+        try:
+            data = _read_json(path)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {"version": 1, "clients": {}}
+
+
+def _record_managed_ids(client_key: str, managed_ids: list[str], *, target_path: Path | None = None) -> None:
+    path = _sync_state_path(target_path)
+    state = _read_sync_state(target_path)
+    clients = state.setdefault("clients", {})
+    clients[client_key] = {
+        "managed_ids": sorted(dict.fromkeys(managed_ids)),
+        "last_synced_at": int(time.time()),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".alloy-sync.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _manifest_index(manifest: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    if not manifest:
+        return {}
+    return {m["slug"]: m for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
+
+
+def _normalize_discovered_model(
+    model_id: str,
+    *,
+    display_name: str | None = None,
+    context_window: int | None = None,
+    max_tokens: int | None = None,
+    supports_images: bool = False,
+    supports_reasoning: bool = False,
+    reasoning_levels: list[str] | None = None,
+    thinking_modes: list[str] | None = None,
+    preserve_thinking: bool = False,
+    loaded: bool = False,
+    is_default: bool = False,
+    config_model_type: str = "",
+) -> dict[str, Any]:
+    ctx = int(context_window or 262_144)
+    if ctx <= 0:
+        ctx = 262_144
+    out_max = int(max_tokens) if max_tokens and int(max_tokens) > 0 else (65_536 if ctx >= 131_072 else max(4096, ctx // 4))
+    out_max = min(out_max, ctx)
+    levels = [lvl for lvl in (reasoning_levels or []) if isinstance(lvl, str) and lvl]
+    modes = [m for m in (thinking_modes or []) if isinstance(m, str) and m]
+    return {
+        "id": model_id,
+        "display_name": display_name or model_id,
+        "context_window": ctx,
+        "max_tokens": out_max,
+        "supports_images": bool(supports_images),
+        "supports_reasoning": bool(supports_reasoning or levels or modes),
+        "reasoning_levels": levels,
+        "thinking_modes": modes,
+        "preserve_thinking": bool(preserve_thinking),
+        "loaded": bool(loaded),
+        "is_default": bool(is_default),
+        "config_model_type": config_model_type,
+    }
+
+
+def _model_entry_fallback(
+    slug: str,
+    manifest: dict[str, Any] | None = None,
+    *,
+    context_window: int | None = None,
+) -> dict[str, Any]:
+    """Construct truthful defaults when an explicitly requested slug isn't discovered yet."""
+    m_idx = _manifest_index(manifest)
+    m_entry = m_idx.get(slug, {})
+    low = slug.lower()
+    is_qwen4 = "qwen4" in low
+    is_inkling = "inkling" in low
+    is_qwen35 = "qwen3.5" in low or "qwen3_5" in low
+    is_known_reasoning = is_qwen4 or is_inkling or is_qwen35 or any(
+        tag in low for tag in ("deepseek-r1", "qwq", "thinking", "reasoner", "gpt-oss", "r1-")
+    )
+    is_vlm = is_qwen4 or is_inkling or is_qwen35 or ("-vl" in low) or ("vlm" in low) or ("vision" in low)
+    ctx = context_window or m_entry.get("context_window") or (1_048_576 if (is_qwen4 or is_inkling) else 262_144)
+    levels = ["off", "low", "medium", "high", "xhigh"] if is_qwen4 else (
+        ["low", "medium", "high", "xhigh", "max"] if is_inkling else (
+            ["low", "medium", "high"] if is_known_reasoning else []
+        )
+    )
+    return _normalize_discovered_model(
+        slug,
+        context_window=ctx,
+        supports_images=is_vlm,
+        supports_reasoning=is_known_reasoning,
+        reasoning_levels=levels,
+        thinking_modes=["auto", "on_unlimit", "on_limit", "off"] if is_known_reasoning else [],
+        preserve_thinking=is_qwen4,
+    )
+
+
+def _discover_models_from_disk(models_dir: Path, manifest: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Offline fallback: scan ~/.omlx/models/*/config.json and ~/.omlx/model_settings.json."""
+    if not models_dir.is_dir():
+        return []
+
+    settings_file = Path(os.getenv("OMLX_BASE_PATH", "~/.omlx")).expanduser() / "model_settings.json"
+    saved_settings: dict[str, dict[str, Any]] = {}
+    if settings_file.is_file():
+        try:
+            raw = _read_json(settings_file)
+            if isinstance(raw.get("models"), dict):
+                saved_settings = raw["models"]
+        except (OSError, ValueError):
+            pass
+
+    m_idx = _manifest_index(manifest)
+    discovered_dirs: list[tuple[str, Path]] = []
+    for child in sorted(models_dir.iterdir()):
+        if child.name.startswith(".") or not child.is_dir():
+            continue
+        if (child / "config.json").is_file():
+            discovered_dirs.append((child.name, child))
+        else:
+            # Support nested org/model directories created by HF downloads
+            for nested in sorted(child.iterdir()):
+                if nested.name.startswith(".") or not nested.is_dir():
+                    continue
+                if (nested / "config.json").is_file():
+                    discovered_dirs.append((f"{child.name}/{nested.name}", nested))
+
+    out: list[dict[str, Any]] = []
+    for slug, model_dir in discovered_dirs:
+        try:
+            cfg = _read_json(model_dir / "config.json")
+        except (OSError, ValueError):
+            cfg = {}
+        model_type = str(cfg.get("model_type") or "").lower()
+        if any(bad in model_type for bad in NON_CHAT_MODEL_TYPES):
+            continue
+
+        tok_cfg_path = model_dir / "tokenizer_config.json"
+        tok_cfg: dict[str, Any] = {}
+        if tok_cfg_path.is_file():
+            try:
+                tok_cfg = _read_json(tok_cfg_path)
+            except (OSError, ValueError):
+                pass
+        chat_tpl = str(tok_cfg.get("chat_template") or "")
+        jinja_file = model_dir / "chat_template.jinja"
+        if not chat_tpl and jinja_file.is_file():
+            try:
+                chat_tpl = jinja_file.read_text(encoding="utf-8", errors="replace")[:8000]
+            except OSError:
+                pass
+
+        ms = saved_settings.get(slug, {}) if isinstance(saved_settings.get(slug), dict) else {}
+        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+        cfg_ctx = (
+            ms.get("max_context_window")
+            or cfg.get("max_position_embeddings")
+            or text_cfg.get("max_position_embeddings")
+            or cfg.get("max_sequence_length")
+            or cfg.get("n_positions")
+            or m_idx.get(slug, {}).get("context_window")
+            or 262_144
+        )
+        low = slug.lower()
+        supports_images = bool(
+            cfg.get("vision_config")
+            or "vl" in model_type
+            or "qwen4" in model_type
+            or "inkling" in model_type
+            or "qwen4" in low
+            or "inkling" in low
+        )
+        has_think_tpl = any(k in chat_tpl for k in ("enable_thinking", "reasoning_effort", "<think>"))
+        supports_reasoning = bool(
+            has_think_tpl
+            or "qwen4" in low
+            or "inkling" in low
+            or "qwen3.5" in low
+            or "qwen3_5" in low
+            or "qwen3" in model_type
+            or "deepseek" in low and "r1" in low
+            or "qwq" in low
+        )
+        is_qwen4 = "qwen4" in low or "qwen4" in model_type
+        is_inkling = "inkling" in low or "inkling" in model_type
+        levels = ["off", "low", "medium", "high", "xhigh"] if is_qwen4 else (
+            ["low", "medium", "high", "xhigh", "max"] if is_inkling else (
+                ["low", "medium", "high"] if "reasoning_effort" in chat_tpl else []
+            )
+        )
+        preserve_thinking = bool(ms.get("preserve_thinking") or is_qwen4 or "preserve_thinking" in chat_tpl)
+        out.append(_normalize_discovered_model(
+            slug,
+            context_window=int(cfg_ctx),
+            max_tokens=ms.get("max_tokens"),
+            supports_images=supports_images,
+            supports_reasoning=supports_reasoning,
+            reasoning_levels=levels,
+            thinking_modes=["auto", "on_unlimit", "on_limit", "off"] if supports_reasoning else [],
+            preserve_thinking=preserve_thinking,
+            is_default=bool(ms.get("is_default", False)),
+            config_model_type=model_type,
+        ))
+    return out
+
+
+def discover_local_models(
+    base_url: str = "http://127.0.0.1:8000",
+    *,
+    models_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Discover real local models from live oMLX `/admin/api/models` with offline disk fallback."""
+    root_url, _, _ = _normalize_urls(base_url)
+    m_idx = _manifest_index(manifest)
+
+    # 1. Live oMLX API
+    headers = {"Accept": "application/json"}
+    api_key = os.getenv("OMLX_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        req = Request(f"{root_url}/admin/api/models", headers=headers, method="GET")
+        with urlopen(req, timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+        live_out: list[dict[str, Any]] = []
+        for m in raw_models:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            if m.get("is_hidden") or m.get("is_helper"):
+                continue
+            mtype = str(m.get("model_type") or m.get("engine_type") or "").lower()
+            if mtype in NON_CHAT_MODEL_TYPES:
+                continue
+            slug = str(m["id"])
+            settings = m.get("settings") if isinstance(m.get("settings"), dict) else {}
+            ctx = (
+                settings.get("max_context_window")
+                or m.get("model_context_length")
+                or m_idx.get(slug, {}).get("context_window")
+                or 262_144
+            )
+            thinking_modes = list(m.get("thinking_modes") or [])
+            reasoning_levels = list(m.get("reasoning_levels") or m.get("reasoning_effort_options") or m.get("reasoning_efforts") or [])
+            supports_reasoning = bool(
+                thinking_modes
+                or reasoning_levels
+                or m.get("thinking_default") is not None
+                or m.get("thinking_forced")
+            )
+            supports_images = (mtype == "vlm") or (str(m.get("engine_type") or "").lower() == "vlm")
+            preserve_thinking = bool(
+                settings.get("preserve_thinking")
+                if settings.get("preserve_thinking") is not None
+                else (m.get("preserve_thinking_default") or ("qwen4" in slug.lower()))
+            )
+            live_out.append(_normalize_discovered_model(
+                slug,
+                display_name=m.get("display_name") or slug,
+                context_window=int(ctx),
+                max_tokens=settings.get("max_tokens"),
+                supports_images=supports_images,
+                supports_reasoning=supports_reasoning,
+                reasoning_levels=reasoning_levels,
+                thinking_modes=thinking_modes,
+                preserve_thinking=preserve_thinking,
+                loaded=bool(m.get("loaded", False)),
+                is_default=bool(m.get("is_default", False)),
+                config_model_type=str(m.get("config_model_type") or ""),
+            ))
+        return {"source": "live", "models": live_out}
+    except (OSError, URLError, ValueError, TimeoutError):
+        pass
+
+    # 2. Offline disk scan fallback
+    scan_dir = models_dir if models_dir is not None else _models_dir()
+    disk_models = _discover_models_from_disk(scan_dir, manifest=manifest)
+    return {"source": "disk", "models": disk_models}
+
+
+def _pi_model_entry(info: dict[str, Any]) -> dict[str, Any]:
+    slug = info["id"]
+    ctx = int(info["context_window"])
+    max_toks = int(info["max_tokens"])
+    inputs = ["text", "image"] if info["supports_images"] else ["text"]
+    ctx_label = f"{ctx // 1024}K" if ctx < 1_048_576 else f"{ctx // 1_048_576}M"
+    entry: dict[str, Any] = {
+        "id": slug,
+        "name": f"{slug} ({ctx_label})",
+        "reasoning": bool(info["supports_reasoning"]),
+        "input": inputs,
+        "contextWindow": ctx,
+        "maxTokens": max_toks,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+    }
+    if info["supports_reasoning"]:
+        levels_set = {lvl.lower() for lvl in info.get("reasoning_levels", [])}
+        if "qwen4" in slug.lower():
+            thinking_map: dict[str, str | None] = {
+                "off": "off",
+                "minimal": None,
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": None,
+            }
+        else:
+            thinking_map = {
+                "off": "off",
+                "minimal": "minimal" if "minimal" in levels_set else None,
+                "low": "low" if ("low" in levels_set or not levels_set) else None,
+                "medium": "medium" if ("medium" in levels_set or not levels_set) else None,
+                "high": "high" if ("high" in levels_set or not levels_set) else None,
+                "xhigh": "xhigh" if "xhigh" in levels_set else None,
+                "max": "max" if "max" in levels_set else None,
+            }
+        kwargs_block: dict[str, Any] = {
+            "enable_thinking": {"$var": "thinking.enabled"},
+        }
+        if levels_set or "qwen4" in slug.lower():
+            kwargs_block["reasoning_effort"] = {"$var": "thinking.effort", "omitWhenOff": True}
+        if info.get("preserve_thinking"):
+            kwargs_block["preserve_thinking"] = True
+        entry["thinkingLevelMap"] = thinking_map
+        entry["compat"] = {
+            "supportsReasoningEffort": bool(levels_set or "qwen4" in slug.lower()),
+            "thinkingFormat": "chat-template",
+            "chatTemplateKwargs": kwargs_block,
+        }
+    return entry
+
+
+def _opencode_model_entry(info: dict[str, Any]) -> dict[str, Any]:
+    supports_images = bool(info["supports_images"])
+    entry: dict[str, Any] = {
+        "name": info["id"],
+        "modalities": {
+            "input": ["text", "image"] if supports_images else ["text"],
+            "output": ["text"],
+        },
+        "limit": {
+            "context": int(info["context_window"]),
+            "output": int(info["max_tokens"]),
+        },
+    }
+    if supports_images:
+        entry["attachment"] = True
+    return entry
+
+
+def _codex_model_entry(info: dict[str, Any], thinking: str) -> dict[str, Any]:
+    slug = info["id"]
+    ctx = int(info["context_window"])
+    ctx_label = f"{ctx // 1024}K" if ctx < 1_048_576 else f"{ctx // 1_048_576}M"
+    supported_levels = [lvl for lvl in info.get("reasoning_levels", []) if lvl in ("low", "medium", "high", "xhigh")]
+    if info["supports_reasoning"] and not supported_levels:
+        supported_levels = ["low", "medium", "high", "xhigh"]
+    default_level = thinking if thinking in supported_levels else (supported_levels[-1] if supported_levels else "medium")
+    return {
+        "slug": slug,
+        "display_name": slug,
+        "description": f"Local MLX model served by oMLX ({ctx_label} context).",
+        "default_reasoning_level": default_level,
+        "supported_reasoning_levels": [
+            {"effort": lvl, "description": f"{lvl.title()} reasoning effort"}
+            for lvl in supported_levels
+        ],
+        "context_window": ctx,
+        "shell_type": "shell_command",
+        "visibility": "list",
+        "supported_in_api": True,
+        "input_modalities": ["text", "image"] if info["supports_images"] else ["text"],
+        "supports_reasoning_summaries": False,
+    }
+
+
+def configure_t3(
+    *,
+    driver: str = "pi",
+    enabled: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely enable or disable a provider instance (default `pi`) in ~/.t3/userdata/settings.json."""
+    t3_settings = Path(os.getenv("T3_SETTINGS_PATH", "~/.t3/userdata/settings.json")).expanduser()
+    existing_t3 = _read_json(t3_settings) if t3_settings.is_file() else {}
+    updated_t3 = json.loads(json.dumps(existing_t3))
+    # Preserve existing fields (such as usageAccess, customModels) on providerInstances[driver]
+    existing_inst = dict(updated_t3.get("providerInstances", {}).get(driver, {}))
+    existing_inst["driver"] = driver
+    existing_inst["enabled"] = bool(enabled)
+    updated_t3.setdefault("providerInstances", {})[driver] = existing_inst
+    write_info = _atomic_write_with_backup(t3_settings, json.dumps(updated_t3, indent=2) + "\n", dry_run=dry_run)
+    return {
+        "client": "t3",
+        "driver": driver,
+        "enabled": bool(enabled),
+        "dry_run": dry_run,
+        "writes": [write_info],
     }
 
 
 def configure_pi(
     manifest: dict[str, Any],
     *,
-    model: str,
+    model: str | None = None,
     thinking: str = "high",
     base_url: str = "http://127.0.0.1:8000",
     configure_t3: bool = False,
     make_default: bool = False,
     dry_run: bool = False,
+    discovered_models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Safely upsert oMLX models into ~/.pi/agent/{models,settings}.json and optionally enable Pi in T3 Code."""
+    """Safely sync live local oMLX models into ~/.pi/agent/{models,settings}.json without clobbering user entries."""
     agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
     _, openai_url, _ = _normalize_urls(base_url)
 
@@ -195,57 +684,27 @@ def configure_pi(
     updated_models = json.loads(json.dumps(existing_models))
     existing_omlx = updated_models.get("providers", {}).get("omlx", {})
     existing_list = [m for m in existing_omlx.get("models", []) if isinstance(m, dict) and "id" in m]
-    by_id: dict[str, dict[str, Any]] = {m["id"]: dict(m) for m in existing_list}
 
-    pi_thinking_map = {
-        "off": "off",
-        "minimal": None,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": "xhigh",
-        "max": None,
-    }
-    pi_omlx_compat = {
-        "supportsReasoningEffort": True,
-        "thinkingFormat": "chat-template",
-        "chatTemplateKwargs": {
-            "enable_thinking": {"$var": "thinking.enabled"},
-            "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
-            "preserve_thinking": True,
-        },
-    }
+    if discovered_models is None:
+        discovered_models = discover_local_models(base_url, manifest=manifest)["models"]
+    target_infos: dict[str, dict[str, Any]] = {info["id"]: dict(info) for info in discovered_models}
+    if model and model not in target_infos:
+        target_infos[model] = _model_entry_fallback(model, manifest)
 
-    for entry in manifest["models"]:
-        slug = entry["slug"]
-        ctx = entry.get("context_window", 262144)
-        by_id[slug] = {
-            "id": slug,
-            "name": f"{slug} ({ctx // 1024}K)",
-            "reasoning": True,
-            "thinkingLevelMap": pi_thinking_map,
-            "input": ["text", "image"],
-            "contextWindow": ctx,
-            "maxTokens": 65536,
-            "compat": pi_omlx_compat,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        }
-    if model and model not in by_id:
-        by_id[model] = {
-            "id": model,
-            "name": model,
-            "reasoning": True,
-            "thinkingLevelMap": pi_thinking_map,
-            "input": ["text", "image"],
-            "contextWindow": 262144,
-            "maxTokens": 65536,
-            "compat": pi_omlx_compat,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        }
-    for m_obj in by_id.values():
-        if m_obj.get("reasoning", True):
-            m_obj.setdefault("thinkingLevelMap", pi_thinking_map)
-            m_obj.setdefault("compat", pi_omlx_compat)
+    sync_state = _read_sync_state(models_path)
+    prev_managed = set(sync_state.get("clients", {}).get("pi", {}).get("managed_ids", []))
+    legacy_manifest_ids = {m["slug"] for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
+    prune_pool = prev_managed | legacy_manifest_ids
+
+    by_id: dict[str, dict[str, Any]] = {}
+    # Keep custom (non-Alloy-managed) user entries intact; prune only removed Alloy-managed slugs
+    for m in existing_list:
+        mid = m["id"]
+        if mid in target_infos or mid not in prune_pool:
+            by_id[mid] = dict(m)
+    # Upsert all discovered local models with truthful metadata
+    for mid, info in target_infos.items():
+        by_id[mid] = _pi_model_entry(info)
 
     omlx_provider = dict(existing_omlx)
     omlx_provider.update({
@@ -260,13 +719,14 @@ def configure_pi(
     settings_path = agent_dir / "settings.json"
     existing_settings = _read_json(settings_path) if settings_path.is_file() else {}
     updated_settings = json.loads(json.dumps(existing_settings))
-    if make_default or not existing_settings.get("defaultModel"):
+    effective_model = model or (next(iter(target_infos), None))
+    if effective_model and (make_default or not existing_settings.get("defaultModel")):
         updated_settings.update({
             "defaultProvider": "omlx",
-            "defaultModel": model,
+            "defaultModel": effective_model,
             "defaultThinkingLevel": thinking,
         })
-    elif existing_settings.get("defaultProvider") == "omlx":
+    elif model is not None and existing_settings.get("defaultProvider") == "omlx":
         updated_settings["defaultThinkingLevel"] = thinking
 
     writes = [
@@ -275,25 +735,20 @@ def configure_pi(
     ]
 
     if configure_t3:
-        t3_settings = Path(os.getenv("T3_SETTINGS_PATH", "~/.t3/userdata/settings.json")).expanduser()
-        existing_t3 = _read_json(t3_settings) if t3_settings.is_file() else {}
-        updated_t3 = json.loads(json.dumps(existing_t3))
-        # Preserve existing fields (such as usageAccess) on providerInstances.pi!
-        existing_pi_inst = dict(updated_t3.get("providerInstances", {}).get("pi", {}))
-        existing_pi_inst["driver"] = "pi"
-        existing_pi_inst["enabled"] = True
-        updated_t3.setdefault("providerInstances", {})["pi"] = existing_pi_inst
-        writes.append(
-            _atomic_write_with_backup(t3_settings, json.dumps(updated_t3, indent=2) + "\n", dry_run=dry_run)
-        )
+        t3_res = globals()["configure_t3"](driver="pi", enabled=True, dry_run=dry_run)
+        writes.extend(t3_res["writes"])
+
+    if not dry_run:
+        _record_managed_ids("pi", list(target_infos.keys()), target_path=models_path)
 
     return {
         "client": "pi",
         "agent_dir": str(agent_dir),
-        "model": model,
+        "model": effective_model,
         "thinking": thinking,
         "configure_t3": configure_t3,
         "make_default": make_default,
+        "managed_models": sorted(target_infos.keys()),
         "dry_run": dry_run,
         "writes": writes,
     }
@@ -302,13 +757,14 @@ def configure_pi(
 def configure_opencode(
     manifest: dict[str, Any],
     *,
-    model: str,
+    model: str | None = None,
     context_window: int | None = None,
     base_url: str = "http://127.0.0.1:8000",
     make_default: bool = False,
     dry_run: bool = False,
+    discovered_models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Safely add/update provider.omlx in ~/.config/opencode/opencode.json without clobbering default model."""
+    """Safely sync provider.omlx in ~/.config/opencode/opencode.json without clobbering user entries or defaults."""
     config_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
     _, openai_url, _ = _normalize_urls(base_url)
 
@@ -316,27 +772,32 @@ def configure_opencode(
     updated = json.loads(json.dumps(existing))
     updated.setdefault("provider", {})
 
+    if discovered_models is None:
+        discovered_models = discover_local_models(base_url, manifest=manifest)["models"]
+    target_infos: dict[str, dict[str, Any]] = {info["id"]: dict(info) for info in discovered_models}
+    if model and model not in target_infos:
+        target_infos[model] = _model_entry_fallback(model, manifest, context_window=context_window)
+    elif model and context_window:
+        target_infos[model] = {**target_infos[model], "context_window": int(context_window)}
+
+    sync_state = _read_sync_state(config_path)
+    prev_managed = set(sync_state.get("clients", {}).get("opencode", {}).get("managed_ids", []))
+    legacy_manifest_ids = {m["slug"] for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
+    prune_pool = prev_managed | legacy_manifest_ids
+
+    existing_omlx = updated["provider"].get("omlx", {})
+    existing_models_map = existing_omlx.get("models", {}) if isinstance(existing_omlx.get("models"), dict) else {}
     models_map: dict[str, Any] = {}
-    for entry in manifest["models"]:
-        slug = entry["slug"]
-        ctx = context_window if (slug == model and context_window) else entry.get("context_window", 262144)
-        models_map[slug] = {
-            "name": slug,
-            "modalities": {"input": ["text", "image"], "output": ["text"]},
-            "attachment": True,
-            "limit": {"context": ctx, "output": 65536},
-        }
-    if model and model not in models_map:
-        models_map[model] = {
-            "name": model,
-            "modalities": {"input": ["text"], "output": ["text"]},
-            "limit": {"context": context_window or 262144, "output": 65536},
-        }
+    for mid, m_val in existing_models_map.items():
+        if mid in target_infos or mid not in prune_pool:
+            models_map[mid] = m_val
+    for mid, info in target_infos.items():
+        models_map[mid] = _opencode_model_entry(info)
 
     provider_block: dict[str, Any] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "oMLX",
-        "options": {"baseURL": openai_url},
+        "options": {**(existing_omlx.get("options") if isinstance(existing_omlx.get("options"), dict) else {}), "baseURL": openai_url},
         "models": models_map,
     }
     api_key = os.getenv("OMLX_API_KEY")
@@ -348,10 +809,13 @@ def configure_opencode(
         updated["model"] = f"omlx/{model}"
 
     write_info = _atomic_write_with_backup(config_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run)
+    if not dry_run:
+        _record_managed_ids("opencode", list(target_infos.keys()), target_path=config_path)
     return {
         "client": "opencode",
         "model": model,
         "make_default": make_default,
+        "managed_models": sorted(target_infos.keys()),
         "dry_run": dry_run,
         "writes": [write_info],
     }
@@ -360,13 +824,14 @@ def configure_opencode(
 def configure_codex_profile(
     manifest: dict[str, Any],
     *,
-    model: str,
+    model: str | None = None,
     thinking: str = "high",
     context_window: int | None = None,
     base_url: str = "http://127.0.0.1:8000",
     dry_run: bool = False,
+    discovered_models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Write self-contained ~/.codex/omlx.config.toml + model catalog JSON without touching config.toml."""
+    """Write self-contained ~/.codex/omlx.config.toml + live model catalog JSON without touching config.toml."""
     import hashlib
 
     _, openai_url, _ = _normalize_urls(base_url)
@@ -375,30 +840,9 @@ def configure_codex_profile(
     endpoint_hash = hashlib.sha256(openai_url.encode("utf-8")).hexdigest()[:12]
     catalog_path = codex_home / f"omlx-codex-models-{endpoint_hash}.json"
 
-    # Build Codex model catalog matching oMLX's format
-    catalog_models = []
-    for entry in manifest["models"]:
-        slug = entry["slug"]
-        ctx = context_window if (slug == model and context_window) else entry.get("context_window", 262144)
-        catalog_models.append({
-            "slug": slug,
-            "display_name": slug,
-            "description": f"Local MLX model served by oMLX ({ctx // 1024}K context).",
-            "default_reasoning_level": thinking if thinking in ("low", "medium", "high", "xhigh") else "high",
-            "supported_reasoning_levels": [
-                {"effort": lvl, "description": f"{lvl.title()} reasoning effort"}
-                for lvl in ("low", "medium", "high", "xhigh")
-            ],
-            "context_window": ctx,
-            "shell_type": "shell_command",
-            "visibility": "list",
-            "supported_in_api": True,
-            "input_modalities": ["text", "image"],
-            "supports_reasoning_summaries": False,
-        })
-    catalog_text = json.dumps({"models": catalog_models}, indent=2) + "\n"
-
-    # Preserve extra tables (e.g. [tui]) if omlx.config.toml already exists
+    # Preserve existing selected model & reasoning effort if doing a catalog-only sync (model=None)
+    existing_model: str | None = None
+    existing_effort: str | None = None
     extra_lines: list[str] = []
     if profile_path.is_file():
         in_owned_table = False
@@ -411,18 +855,40 @@ def configure_codex_profile(
                 continue
             if in_owned_table:
                 continue
-            if re.match(r"^(model|model_provider|model_catalog_json|model_reasoning_effort|model_context_window)\s*=", stripped):
+            m_mod = re.match(r'^model\s*=\s*"([^"]+)"', stripped)
+            if m_mod:
+                existing_model = m_mod.group(1)
+                continue
+            m_eff = re.match(r'^model_reasoning_effort\s*=\s*"([^"]+)"', stripped)
+            if m_eff:
+                existing_effort = m_eff.group(1)
+                continue
+            if re.match(r"^(model_provider|model_catalog_json|model_context_window)\s*=", stripped):
                 continue
             if stripped:
                 extra_lines.append(line)
 
+    if discovered_models is None:
+        discovered_models = discover_local_models(base_url, manifest=manifest)["models"]
+    target_infos: dict[str, dict[str, Any]] = {info["id"]: dict(info) for info in discovered_models}
+    effective_model = model or existing_model or (next(iter(target_infos), None)) or "qwen4-35b-oq6e-mtp"
+    effective_thinking = thinking if model is not None else (existing_effort or thinking)
+
+    if effective_model and effective_model not in target_infos:
+        target_infos[effective_model] = _model_entry_fallback(effective_model, manifest, context_window=context_window)
+    elif effective_model and context_window:
+        target_infos[effective_model] = {**target_infos[effective_model], "context_window": int(context_window)}
+
+    catalog_models = [_codex_model_entry(info, effective_thinking) for info in target_infos.values()]
+    catalog_text = json.dumps({"models": catalog_models}, indent=2) + "\n"
+
     owned_lines = [
-        f'model = {json.dumps(model)}',
+        f'model = {json.dumps(effective_model)}',
         'model_provider = "omlx"',
         f'model_catalog_json = {json.dumps(str(catalog_path))}',
     ]
-    if thinking in ("low", "medium", "high", "xhigh"):
-        owned_lines.append(f'model_reasoning_effort = {json.dumps(thinking)}')
+    if effective_thinking in ("low", "medium", "high", "xhigh"):
+        owned_lines.append(f'model_reasoning_effort = {json.dumps(effective_thinking)}')
     if context_window:
         owned_lines.append(f'model_context_window = {int(context_window)}')
     owned_lines.extend([
@@ -451,13 +917,132 @@ def configure_codex_profile(
         _atomic_write_with_backup(catalog_path, catalog_text, dry_run=dry_run),
         _atomic_write_with_backup(profile_path, profile_text, dry_run=dry_run),
     ]
+    if not dry_run:
+        _record_managed_ids("codex-profile", list(target_infos.keys()), target_path=profile_path)
     return {
         "client": "codex-profile",
-        "model": model,
+        "model": effective_model,
         "profile_path": str(profile_path),
         "catalog_path": str(catalog_path),
-        "launch_command": f"OMLX_API_KEY=omlx codex --profile omlx -m {model}",
+        "launch_command": f"OMLX_API_KEY=omlx codex --profile omlx -m {effective_model}",
         "legacy_warning": legacy_warning,
+        "managed_models": sorted(target_infos.keys()),
+        "dry_run": dry_run,
+        "writes": writes,
+    }
+
+
+def sync_clients(
+    manifest: dict[str, Any],
+    *,
+    clients: list[str] | None = None,
+    base_url: str = "http://127.0.0.1:8000",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Sync live local models across already-configured harnesses without changing defaults or cloud configs."""
+    discovery = discover_local_models(base_url, manifest=manifest)
+    discovered = discovery["models"]
+    live_ids = {m["id"] for m in discovered}
+
+    agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
+    pi_models_path = agent_dir / "models.json"
+    pi_settings_path = agent_dir / "settings.json"
+    oc_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
+    codex_profile_path = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser() / "omlx.config.toml"
+
+    pi_configured = False
+    if pi_models_path.is_file():
+        try:
+            pi_configured = bool(_read_json(pi_models_path).get("providers", {}).get("omlx"))
+        except (OSError, ValueError):
+            pass
+    oc_configured = False
+    if oc_path.is_file():
+        try:
+            oc_configured = bool(_read_json(oc_path).get("provider", {}).get("omlx"))
+        except (OSError, ValueError):
+            pass
+    codex_configured = codex_profile_path.is_file()
+
+    if clients is None:
+        targets: list[str] = []
+        if pi_configured:
+            targets.append("pi")
+        if oc_configured:
+            targets.append("opencode")
+        if codex_configured:
+            targets.append("codex-profile")
+    else:
+        targets = [("codex-profile" if c == "codex" else c) for c in clients]
+
+    writes: list[dict[str, Any]] = []
+    synced: list[str] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+
+    for target in dict.fromkeys(targets):
+        if target == "pi":
+            res = configure_pi(
+                manifest,
+                model=None,
+                base_url=base_url,
+                configure_t3=False,
+                make_default=False,
+                dry_run=dry_run,
+                discovered_models=discovered,
+            )
+            writes.extend(res["writes"])
+            synced.append("pi")
+            if pi_settings_path.is_file():
+                try:
+                    ps = _read_json(pi_settings_path)
+                    if ps.get("defaultProvider") == "omlx" and ps.get("defaultModel") and ps["defaultModel"] not in live_ids:
+                        warnings.append(f"Pi default model omlx/{ps['defaultModel']} is no longer on disk.")
+                except (OSError, ValueError):
+                    pass
+        elif target == "opencode":
+            res = configure_opencode(
+                manifest,
+                model=None,
+                base_url=base_url,
+                make_default=False,
+                dry_run=dry_run,
+                discovered_models=discovered,
+            )
+            writes.extend(res["writes"])
+            synced.append("opencode")
+            if oc_path.is_file():
+                try:
+                    oc = _read_json(oc_path)
+                    default_m = str(oc.get("model") or "")
+                    if default_m.startswith("omlx/") and default_m.removeprefix("omlx/") not in live_ids:
+                        warnings.append(f"OpenCode default model {default_m} is no longer on disk.")
+                except (OSError, ValueError):
+                    pass
+        elif target == "codex-profile":
+            res = configure_codex_profile(
+                manifest,
+                model=None,
+                base_url=base_url,
+                dry_run=dry_run,
+                discovered_models=discovered,
+            )
+            writes.extend(res["writes"])
+            synced.append("codex-profile")
+        elif target == "t3":
+            res = configure_t3(driver="pi", enabled=True, dry_run=dry_run)
+            writes.extend(res["writes"])
+            synced.append("t3")
+        else:
+            skipped.append(target)
+
+    return {
+        "client": "sync",
+        "source": discovery["source"],
+        "discovered_models": [m["id"] for m in discovered],
+        "synced_clients": synced,
+        "skipped_clients": skipped,
+        "warnings": warnings,
         "dry_run": dry_run,
         "writes": writes,
     }
@@ -522,12 +1107,54 @@ def _collect_info(manifest: dict[str, Any], *, probe_runtime: bool) -> dict[str,
     return data
 
 
-def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = None) -> dict[str, Any]:
+def _compute_catalog_drift(
+    *,
+    configured_ctx: dict[str, int | None],
+    discovered_by_id: dict[str, dict[str, Any]],
+    managed_pool: set[str],
+    default_omlx_slug: str | None = None,
+) -> dict[str, Any]:
+    added = sorted(mid for mid in discovered_by_id if mid not in configured_ctx)
+    removed = sorted(mid for mid in configured_ctx if mid not in discovered_by_id and mid in managed_pool)
+    updated = sorted(
+        mid for mid in discovered_by_id
+        if mid in configured_ctx
+        and configured_ctx[mid] is not None
+        and int(configured_ctx[mid] or 0) != int(discovered_by_id[mid]["context_window"])
+    )
+    deleted_default = (
+        default_omlx_slug
+        if (default_omlx_slug and discovered_by_id and default_omlx_slug not in discovered_by_id)
+        else None
+    )
+    return {
+        "has_drift": bool(added or removed or updated or deleted_default),
+        "added": added,
+        "removed": removed,
+        "updated": updated,
+        "deleted_default": deleted_default,
+    }
+
+
+def _collect_clients(
+    manifest: dict[str, Any],
+    *,
+    default_model: str | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
     clients: dict[str, Any] = {}
+    resolved_base = base_url or os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000")
+    discovery = discover_local_models(resolved_base, manifest=manifest)
+    discovered_models = discovery["models"]
+    discovered_by_id = {m["id"]: m for m in discovered_models}
+    discovered_ids = [m["id"] for m in discovered_models]
+    legacy_manifest_ids = {m["slug"] for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
 
     # 1. Codex CLI
     codex_bin = _find_binary("codex")
-    codex_cfg_path = Path("~/.codex/config.toml").expanduser()
+    codex_home = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
+    codex_cfg_path = codex_home / "config.toml"
+    codex_profile_path = codex_home / "omlx.config.toml"
     codex_default = None
     codex_mcp_registered = False
     if codex_cfg_path.is_file():
@@ -538,6 +1165,41 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
             if m:
                 codex_default = m.group(1)
                 break
+
+    codex_profile_models: list[str] = []
+    codex_ctx_map: dict[str, int | None] = {}
+    codex_profile_default: str | None = None
+    if codex_profile_path.is_file():
+        raw_profile = codex_profile_path.read_text(encoding="utf-8", errors="replace")
+        m_mod = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', raw_profile)
+        if m_mod:
+            codex_profile_default = m_mod.group(1)
+        m_cat = re.search(r'(?m)^\s*model_catalog_json\s*=\s*"([^"]+)"', raw_profile)
+        if m_cat:
+            cat_file = Path(m_cat.group(1)).expanduser()
+            if cat_file.is_file():
+                try:
+                    cat_json = _read_json(cat_file)
+                    for item in cat_json.get("models", []):
+                        if isinstance(item, dict) and item.get("slug"):
+                            codex_profile_models.append(item["slug"])
+                            codex_ctx_map[item["slug"]] = item.get("context_window")
+                except (OSError, ValueError):
+                    pass
+
+    codex_sync_state = _read_sync_state(codex_profile_path)
+    codex_managed = set(codex_sync_state.get("clients", {}).get("codex-profile", {}).get("managed_ids", [])) | legacy_manifest_ids
+    codex_catalog_drift = (
+        _compute_catalog_drift(
+            configured_ctx=codex_ctx_map,
+            discovered_by_id=discovered_by_id,
+            managed_pool=codex_managed,
+            default_omlx_slug=codex_profile_default,
+        )
+        if codex_profile_path.is_file()
+        else None
+    )
+
     clients["codex"] = {
         "id": "codex",
         "display_name": "Codex CLI",
@@ -546,19 +1208,21 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
         "version": _binary_version(codex_bin),
         "protocol": "/v1/responses",
         "install_hint": INSTALL_HINTS["codex"],
-        "config_paths": [str(codex_cfg_path)],
-        "configured": codex_bin is not None,
+        "config_paths": [str(codex_profile_path), str(codex_cfg_path)],
+        "configured": codex_profile_path.is_file() or codex_bin is not None,
+        "profile_configured": codex_profile_path.is_file(),
         "launch_scoped": True,
-        "omlx_models": [m["slug"] for m in manifest["models"]],
+        "omlx_models": codex_profile_models if codex_profile_models else discovered_ids,
         "current_default": codex_default,
         "drift": None,
+        "catalog_drift": codex_catalog_drift,
         "mcp_registered": codex_mcp_registered,
         "mcp_config_path": str(codex_cfg_path),
         "mcp_supports_auto": True,
-        "note": "Launch-scoped via `omlx launch codex` — never modifies your top-level ~/.codex/config.toml default.",
+        "note": "Launch-scoped via `omlx launch codex` or `~/.codex/omlx.config.toml` — never modifies your cloud ~/.codex/config.toml default.",
     }
 
-    # 2. Pi + T3 Code
+    # 2. Pi (coding agent harness) & 3. T3 Code (metaharness)
     pi_bin = _find_binary("pi")
     t3_bin = _find_binary("t3")
     t3_app = _detect_t3_app()
@@ -568,13 +1232,18 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
     t3_settings_path = Path(os.getenv("T3_SETTINGS_PATH", "~/.t3/userdata/settings.json")).expanduser()
 
     pi_omlx_models: list[str] = []
+    pi_ctx_map: dict[str, int | None] = {}
     pi_default: str | None = None
+    pi_default_omlx_slug: str | None = None
     pi_thinking: str | None = None
     if pi_models_path.is_file():
         try:
             pi_m = _read_json(pi_models_path)
-            pi_omlx_models = [m["id"] for m in pi_m.get("providers", {}).get("omlx", {}).get("models", []) if "id" in m]
-        except ValueError:
+            for m_item in pi_m.get("providers", {}).get("omlx", {}).get("models", []):
+                if isinstance(m_item, dict) and m_item.get("id"):
+                    pi_omlx_models.append(m_item["id"])
+                    pi_ctx_map[m_item["id"]] = m_item.get("contextWindow")
+        except (OSError, ValueError):
             pass
     if pi_settings_path.is_file():
         try:
@@ -582,24 +1251,42 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
             prov = pi_s.get("defaultProvider")
             mod = pi_s.get("defaultModel")
             pi_default = f"{prov}/{mod}" if prov and mod else mod
+            if prov == "omlx" and mod:
+                pi_default_omlx_slug = str(mod)
             pi_thinking = pi_s.get("defaultThinkingLevel")
-        except ValueError:
+        except (OSError, ValueError):
             pass
 
     t3_pi_enabled = False
     t3_pi_models: list[str] = []
+    t3_raw_instances: dict[str, Any] = {}
     if t3_settings_path.is_file():
         try:
             t3_cfg = _read_json(t3_settings_path)
-            pi_inst = t3_cfg.get("providerInstances", {}).get("pi", {})
+            if isinstance(t3_cfg.get("providerInstances"), dict):
+                t3_raw_instances = t3_cfg["providerInstances"]
+            pi_inst = t3_raw_instances.get("pi", {}) if isinstance(t3_raw_instances.get("pi"), dict) else {}
             t3_pi_enabled = bool(pi_inst.get("enabled"))
             t3_pi_models = list(pi_inst.get("customModels") or [])
-        except ValueError:
+        except (OSError, ValueError):
             pass
 
     pi_drift = None
     if default_model and pi_default and pi_default != f"omlx/{default_model}":
         pi_drift = f"Configured for {pi_default}; server default is {default_model}."
+
+    pi_sync_state = _read_sync_state(pi_models_path)
+    pi_managed = set(pi_sync_state.get("clients", {}).get("pi", {}).get("managed_ids", [])) | legacy_manifest_ids
+    pi_catalog_drift = (
+        _compute_catalog_drift(
+            configured_ctx=pi_ctx_map,
+            discovered_by_id=discovered_by_id,
+            managed_pool=pi_managed,
+            default_omlx_slug=pi_default_omlx_slug,
+        )
+        if pi_omlx_models
+        else None
+    )
 
     # T3 Code inherits all models registered in ~/.pi/agent/models.json whenever providerInstances.pi.enabled is true.
     effective_t3_models = list(dict.fromkeys([
@@ -607,9 +1294,88 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
         *([f"omlx/{m}" for m in pi_omlx_models] if t3_pi_enabled else []),
     ]))
 
+    # Build compositional T3 Code providerInstances summary (T3 Code is a metaharness over multiple drivers)
+    t3_instances: list[dict[str, Any]] = []
+    seen_inst_keys: set[str] = set()
+    # Always surface Pi bridge first since it's the primary local oMLX catalog bridge
+    pi_raw = t3_raw_instances.get("pi") if isinstance(t3_raw_instances.get("pi"), dict) else {}
+    t3_instances.append({
+        "id": "pi",
+        "driver": str(pi_raw.get("driver") or "pi"),
+        "display_name": "Pi (Local oMLX Bridge)",
+        "enabled": bool(pi_raw.get("enabled", False)),
+        "local_bridge": True,
+        "model_count": len(effective_t3_models),
+        "detail": (
+            f"Bridges {len(pi_omlx_models)} local oMLX model(s) from ~/.pi/agent/models.json"
+            if t3_pi_enabled and pi_omlx_models
+            else ("Enabled — configure Pi to populate local oMLX models" if t3_pi_enabled else "Disabled in ~/.t3/userdata/settings.json")
+        ),
+    })
+    seen_inst_keys.add("pi")
+
+    driver_labels = {
+        "codex": "Codex CLI",
+        "claudeAgent": "Claude Code",
+        "opencode": "OpenCode",
+        "antigravity": "Antigravity",
+    }
+    for inst_key, inst_val in sorted(t3_raw_instances.items()):
+        if inst_key in seen_inst_keys or not isinstance(inst_val, dict):
+            continue
+        driver = str(inst_val.get("driver") or inst_key)
+        # In T3 Code settings, omitting `enabled` (as Codex does) means active unless explicitly `false`.
+        is_enabled = inst_val.get("enabled") is not False
+        detail = (
+            "Cloud-managed in ~/.codex/config.toml (use omlx launch codex for local CLI sessions)"
+            if driver == "codex"
+            else (
+                "Cloud-managed in Claude Code (use omlx launch claude for local CLI sessions)"
+                if driver == "claudeAgent"
+                else "Managed inside T3 Code"
+            )
+        )
+        t3_instances.append({
+            "id": inst_key,
+            "driver": driver,
+            "display_name": driver_labels.get(driver, driver),
+            "enabled": is_enabled,
+            "local_bridge": False,
+            "model_count": len(inst_val.get("customModels") or []),
+            "detail": detail,
+        })
+
+    clients["t3"] = {
+        "id": "t3",
+        "display_name": "T3 Code",
+        "binary": t3_bin,
+        "installed": bool(t3_app or t3_bin),
+        "version": _binary_version(t3_bin),
+        "protocol": "metaharness",
+        "install_hint": INSTALL_HINTS["t3"],
+        "t3_install_hint": INSTALL_HINTS["t3"],
+        "t3_app": t3_app,
+        "t3_binary": t3_bin,
+        "t3_installed": bool(t3_app or t3_bin),
+        "t3_pi_enabled": t3_pi_enabled,
+        "t3_pi_models": effective_t3_models,
+        "provider_instances": t3_instances,
+        "config_paths": [str(t3_settings_path), str(pi_models_path)],
+        "configured": bool(t3_pi_enabled and pi_omlx_models),
+        "omlx_models": pi_omlx_models if t3_pi_enabled else [],
+        "current_default": None,
+        "current_thinking": None,
+        "drift": None,
+        "catalog_drift": pi_catalog_drift if t3_pi_enabled else None,
+        "mcp_registered": False,
+        "mcp_config_path": None,
+        "mcp_supports_auto": False,
+        "note": "T3 Code orchestrates multiple agent drivers (Pi, Codex, Claude Code). Alloy bridges local MLX models through T3's Pi provider without altering your cloud Codex or Claude accounts.",
+    }
+
     clients["pi"] = {
         "id": "pi",
-        "display_name": "Pi + T3 Code",
+        "display_name": "Pi",
         "binary": pi_bin,
         "installed": pi_bin is not None,
         "version": _binary_version(pi_bin),
@@ -621,37 +1387,59 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
         "t3_installed": bool(t3_app or t3_bin),
         "t3_pi_enabled": t3_pi_enabled,
         "t3_pi_models": effective_t3_models,
-        "config_paths": [str(pi_models_path), str(pi_settings_path), str(t3_settings_path)],
+        "config_paths": [str(pi_models_path), str(pi_settings_path)],
         "configured": bool(pi_omlx_models),
         "omlx_models": pi_omlx_models,
         "current_default": pi_default,
         "current_thinking": pi_thinking,
         "drift": pi_drift,
+        "catalog_drift": pi_catalog_drift,
         "mcp_registered": False,
         "mcp_config_path": None,
         "mcp_supports_auto": False,
         "install_steps": [
-            "1. Install T3 Code desktop app (or CLI `t3`) on macOS.",
-            "2. Install the Pi coding agent harness: `npm install -g @earendil-works/pi-coding-agent`",
-            "3. Click Configure (or run `uv run alloy pi --configure-t3`) to register local oMLX models in `~/.pi/agent/` and enable the `pi` provider in `~/.t3/userdata/settings.json`.",
-            "4. Restart or reload T3 Code and pick `Pi -> omlx/qwen4-35b-oq6e-mtp` (1M context, high thinking).",
+            "1. Install the Pi coding agent harness: `npm install -g @earendil-works/pi-coding-agent`",
+            "2. Click Configure (or run `uv run alloy pi`) to sync local oMLX models into `~/.pi/agent/models.json`.",
+            "3. Optionally enable the Pi provider bridge on the T3 Code tab so T3 Code picks up your local models automatically.",
         ],
     }
 
-    # 3. OpenCode
+    # 4. OpenCode
     oc_bin = _find_binary("opencode")
     oc_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
     oc_omlx_models: list[str] = []
+    oc_ctx_map: dict[str, int | None] = {}
     oc_default: str | None = None
+    oc_default_omlx_slug: str | None = None
     oc_mcp_registered = False
     if oc_path.is_file():
         try:
             oc_cfg = _read_json(oc_path)
             oc_default = oc_cfg.get("model")
-            oc_omlx_models = list(oc_cfg.get("provider", {}).get("omlx", {}).get("models", {}).keys())
+            if isinstance(oc_default, str) and oc_default.startswith("omlx/"):
+                oc_default_omlx_slug = oc_default.removeprefix("omlx/")
+            oc_models_dict = oc_cfg.get("provider", {}).get("omlx", {}).get("models", {})
+            if isinstance(oc_models_dict, dict):
+                for mid, mobj in oc_models_dict.items():
+                    oc_omlx_models.append(mid)
+                    oc_ctx_map[mid] = (mobj.get("limit") or {}).get("context") if isinstance(mobj, dict) else None
             oc_mcp_registered = isinstance(oc_cfg.get("mcp", {}).get("alloy"), dict)
-        except ValueError:
+        except (OSError, ValueError):
             pass
+
+    oc_sync_state = _read_sync_state(oc_path)
+    oc_managed = set(oc_sync_state.get("clients", {}).get("opencode", {}).get("managed_ids", [])) | legacy_manifest_ids
+    oc_catalog_drift = (
+        _compute_catalog_drift(
+            configured_ctx=oc_ctx_map,
+            discovered_by_id=discovered_by_id,
+            managed_pool=oc_managed,
+            default_omlx_slug=oc_default_omlx_slug,
+        )
+        if oc_omlx_models
+        else None
+    )
+
     clients["opencode"] = {
         "id": "opencode",
         "display_name": "OpenCode",
@@ -665,13 +1453,14 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
         "omlx_models": oc_omlx_models,
         "current_default": oc_default,
         "drift": None,
+        "catalog_drift": oc_catalog_drift,
         "mcp_registered": oc_mcp_registered,
         "mcp_config_path": str(oc_path),
         "mcp_supports_auto": True,
-        "note": "Adds/updates provider.omlx cleanly; preserves your existing default model unless 'Make default' is checked.",
+        "note": "Adds/updates provider.omlx cleanly; preserves custom entries and your existing default model unless 'Make default' is checked.",
     }
 
-    # 4. Claude Code
+    # 5. Claude Code
     claude_bin = _find_binary("claude")
     claude_json_path = Path(os.getenv("CLAUDE_CONFIG_PATH", "~/.claude.json")).expanduser()
     claude_mcp_registered = False
@@ -679,7 +1468,7 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
         try:
             c_cfg = _read_json(claude_json_path)
             claude_mcp_registered = isinstance(c_cfg.get("mcpServers", {}).get("alloy"), dict)
-        except ValueError:
+        except (OSError, ValueError):
             pass
     clients["claude"] = {
         "id": "claude",
@@ -692,17 +1481,21 @@ def _collect_clients(manifest: dict[str, Any], *, default_model: str | None = No
         "config_paths": [str(claude_json_path)],
         "configured": claude_bin is not None,
         "launch_scoped": True,
-        "omlx_models": [m["slug"] for m in manifest["models"]],
+        "omlx_models": discovered_ids,
         "current_default": None,
         "drift": None,
+        "catalog_drift": None,
         "mcp_registered": claude_mcp_registered,
         "mcp_config_path": str(claude_json_path),
         "mcp_supports_auto": True,
-        "drift": None,
         "note": "Uses Anthropic /v1/messages via `omlx launch claude` (disables LSP tool to preserve KV prefix cache; sets auto-compact window for 100K-1M).",
     }
 
-    return {"clients": clients}
+    return {
+        "clients": clients,
+        "discovered_models": discovered_ids,
+        "discovery_source": discovery["source"],
+    }
 
 
 def _build_command(
@@ -1125,6 +1918,10 @@ EXPECTED_MCP_TOOLS = {
     "alloy_unload_model",
     "alloy_set_default_model",
     "alloy_apply_suggested_specs",
+    "alloy_get_model_settings",
+    "alloy_update_model_settings",
+    "alloy_speed_check",
+    "alloy_sync_clients",
     "alloy_search_hf_models",
     "alloy_download_hf_model",
     "alloy_quick_test",
@@ -1224,14 +2021,19 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     info.add_argument("--json", action="store_true", default=True)
     info.set_defaults(studio_run=lambda a: _emit(_envelope_ok(_collect_info(manifest, probe_runtime=a.probe_runtime))))
 
-    clients = sc.add_parser("clients", help="Inspect Codex, Pi/T3, OpenCode, and Claude Code status")
+    clients = sc.add_parser("clients", help="Inspect T3 Code, Pi, Codex, OpenCode, and Claude Code status")
     clients.add_argument("--default-model", default=None)
+    clients.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
     clients.add_argument("--json", action="store_true", default=True)
-    clients.set_defaults(studio_run=lambda a: _emit(_envelope_ok(_collect_clients(manifest, default_model=a.default_model))))
+    clients.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
+        _collect_clients(manifest, default_model=a.default_model, base_url=a.base_url)
+    )))
 
-    cfg = sc.add_parser("configure", help="Safely configure Pi (+T3), OpenCode, or Codex profile (supports --dry-run)")
-    cfg.add_argument("client", choices=("pi", "opencode", "codex-profile"))
-    cfg.add_argument("--model", required=True)
+    cfg = sc.add_parser("configure", help="Safely configure T3 Code, Pi, OpenCode, or Codex profile (supports --dry-run)")
+    cfg.add_argument("client", choices=("t3", "pi", "opencode", "codex-profile"))
+    cfg.add_argument("--model", default=None)
+    cfg.add_argument("--driver", default="pi")
+    cfg.add_argument("--disable", action="store_true")
     cfg.add_argument("--thinking", default="high")
     cfg.add_argument("--context", type=int, default=None)
     cfg.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
@@ -1241,38 +2043,50 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     cfg.add_argument("--json", action="store_true", default=True)
 
     def _run_cfg(a: argparse.Namespace) -> None:
-        model_slug = ALIASES.get(a.model, a.model)
-        if a.client == "pi":
-            res = configure_pi(
-                manifest,
-                model=model_slug,
-                thinking=a.thinking,
-                base_url=a.base_url,
-                configure_t3=a.t3,
-                make_default=a.make_default,
-                dry_run=a.dry_run,
-            )
-        elif a.client == "codex-profile":
-            res = configure_codex_profile(
-                manifest,
-                model=model_slug,
-                thinking=a.thinking,
-                context_window=a.context,
-                base_url=a.base_url,
-                dry_run=a.dry_run,
-            )
+        if a.client == "t3":
+            res = configure_t3(driver=a.driver, enabled=not a.disable, dry_run=a.dry_run)
         else:
-            res = configure_opencode(
-                manifest,
-                model=model_slug,
-                context_window=a.context,
-                base_url=a.base_url,
-                make_default=a.make_default,
-                dry_run=a.dry_run,
-            )
+            model_slug = ALIASES.get(a.model, a.model) if a.model else None
+            if a.client == "pi":
+                res = configure_pi(
+                    manifest,
+                    model=model_slug,
+                    thinking=a.thinking,
+                    base_url=a.base_url,
+                    configure_t3=a.t3,
+                    make_default=a.make_default,
+                    dry_run=a.dry_run,
+                )
+            elif a.client == "codex-profile":
+                res = configure_codex_profile(
+                    manifest,
+                    model=model_slug,
+                    thinking=a.thinking,
+                    context_window=a.context,
+                    base_url=a.base_url,
+                    dry_run=a.dry_run,
+                )
+            else:
+                res = configure_opencode(
+                    manifest,
+                    model=model_slug,
+                    context_window=a.context,
+                    base_url=a.base_url,
+                    make_default=a.make_default,
+                    dry_run=a.dry_run,
+                )
         _emit(_envelope_ok(res))
 
     cfg.set_defaults(studio_run=_run_cfg)
+
+    sync = sc.add_parser("sync", help="Sync live local models across already-configured harnesses")
+    sync.add_argument("--clients", nargs="*", default=None)
+    sync.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
+    sync.add_argument("--dry-run", action="store_true")
+    sync.add_argument("--json", action="store_true", default=True)
+    sync.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
+        sync_clients(manifest, clients=a.clients or None, base_url=a.base_url, dry_run=a.dry_run)
+    )))
 
     mcp_cfg = sc.add_parser("configure-mcp", help="Safely register Alloy MCP in OpenCode, Claude Code, or Codex CLI")
     mcp_cfg.add_argument("client", choices=("opencode", "claude", "codex"))

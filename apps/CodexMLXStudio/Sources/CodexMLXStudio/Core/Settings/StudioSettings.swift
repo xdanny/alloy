@@ -53,10 +53,11 @@ final class StudioSettings {
     var terminal: TerminalApp { didSet { defaults.set(terminal.rawValue, forKey: "terminal") } }
     var projectDirectory: String { didSet { defaults.set(projectDirectory, forKey: "projectDirectory") } }
     var serverProfile: ServerProfile { didSet { defaults.set(serverProfile.rawValue, forKey: "serverProfile") } }
-    /// Optional custom memory guard; nil = profile default.
+    /// Optional custom memory guard in GB; nil = hardware-proportional Auto (~75% of physical RAM).
     var customGuardGB: Double? { didSet { defaults.set(customGuardGB, forKey: "customGuardGB") } }
     var ramBudgetGB: Double { didSet { defaults.set(ramBudgetGB, forKey: "ramBudgetGB") } }
     var autoSaveSpeedChecks: Bool { didSet { defaults.set(autoSaveSpeedChecks, forKey: "autoSaveSpeedChecks") } }
+    var autoSyncHarnesses: Bool { didSet { defaults.set(autoSyncHarnesses, forKey: "autoSyncHarnesses") } }
     var confirmBeforeRestart: Bool { didSet { defaults.set(confirmBeforeRestart, forKey: "confirmBeforeRestart") } }
     var showLogOnFailure: Bool { didSet { defaults.set(showLogOnFailure, forKey: "showLogOnFailure") } }
     var apiKey: String? {
@@ -86,9 +87,11 @@ final class StudioSettings {
         let detectedProfile: ServerProfile = physicalGB <= 42.0 ? .codex36 : .codex64
         serverProfile = ServerProfile(rawValue: defaults.string(forKey: "serverProfile") ?? "") ?? detectedProfile
         customGuardGB = defaults.object(forKey: "customGuardGB") as? Double
+        let autoGuard = StudioSettings.autoMemoryGuardGB(forPhysicalGB: physicalGB)
         let budget = defaults.double(forKey: "ramBudgetGB")
-        ramBudgetGB = budget == 0 ? (detectedProfile.defaultGuardGB ?? 48) : budget
+        ramBudgetGB = budget == 0 ? autoGuard : budget
         autoSaveSpeedChecks = defaults.object(forKey: "autoSaveSpeedChecks") as? Bool ?? true
+        autoSyncHarnesses = defaults.object(forKey: "autoSyncHarnesses") as? Bool ?? true
         confirmBeforeRestart = defaults.object(forKey: "confirmBeforeRestart") as? Bool ?? true
         showLogOnFailure = defaults.object(forKey: "showLogOnFailure") as? Bool ?? true
         apiKey = Keychain.read()
@@ -99,7 +102,33 @@ final class StudioSettings {
     var anthropicBase: String { "http://\(host):\(port)" }
     var hostPort: String { "\(host):\(port)" }
 
-    var effectiveGuardGB: Double? { customGuardGB ?? serverProfile.defaultGuardGB }
+    var physicalMemoryGB: Double { Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0 }
+    var autoMemoryGuardGB: Double { StudioSettings.autoMemoryGuardGB(forPhysicalGB: physicalMemoryGB) }
+    var effectiveGuardGB: Double { customGuardGB ?? autoMemoryGuardGB }
+
+    var memoryLimitDisplayLabel: String {
+        if let custom = customGuardGB {
+            let formatted = custom.rounded() == custom ? "\(Int(custom))" : String(format: "%.1f", custom)
+            return "\(formatted) GB limit"
+        }
+        return "Auto (\(Int(autoMemoryGuardGB)) GB)"
+    }
+
+    var ramScaledCacheSizes: (hot: String, ssd: String) {
+        StudioSettings.ramScaledCacheSizes(forPhysicalGB: physicalMemoryGB)
+    }
+
+    /// Hardware-proportional memory limit (~75% of physical RAM, minimum 8 GB).
+    static func autoMemoryGuardGB(forPhysicalGB physicalGB: Double) -> Double {
+        max(8.0, floor(physicalGB * 0.75))
+    }
+
+    /// RAM-proportional KV hot/SSD cache sizes for declarative direct `omlx serve` launches.
+    static func ramScaledCacheSizes(forPhysicalGB physicalGB: Double) -> (hot: String, ssd: String) {
+        if physicalGB <= 38.0 { return ("2GB", "32GB") }
+        if physicalGB <= 72.0 { return ("4GB", "64GB") }
+        return ("8GB", "64GB")
+    }
 
     var repoIsValid: Bool { StudioSettings.isValidRepo(repoPath) }
 
