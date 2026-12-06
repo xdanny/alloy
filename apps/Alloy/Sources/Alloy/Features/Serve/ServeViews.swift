@@ -5,7 +5,7 @@ import SwiftUI
 
 struct ServeView: View {
     @Environment(AppModel.self) private var app
-    @State private var applyingModelID: String?
+    @State private var retryingLibraryScan = false
 
     var body: some View {
         let t = app.telemetry
@@ -14,6 +14,28 @@ struct ServeView: View {
         Group {
             if !app.phase.isRunning {
                 ServerOfflineEmptyState()
+            } else if !t.hasLoadedModels {
+                if let error = t.modelsError {
+                    EmptyState(symbol: "exclamationmark.triangle", title: "Couldn't load model library", message: error) {
+                        Button("Retry library scan") {
+                            retryingLibraryScan = true
+                            Task {
+                                defer { retryingLibraryScan = false }
+                                await t.refreshModels()
+                            }
+                        }
+                        .buttonStyle(AlloyPrimaryButtonStyle())
+                        .disabled(retryingLibraryScan)
+                    }
+                } else {
+                    VStack(spacing: Space.m) {
+                        ProgressView().controlSize(.regular)
+                        Text("Loading model library…")
+                            .font(.callout)
+                            .foregroundStyle(Palette.text2)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else if let model {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.l) {
@@ -23,7 +45,7 @@ struct ServeView: View {
                             }
                         }
 
-                        ModelHeroCockpitCard(model: model, applyingModelID: $applyingModelID)
+                        ModelHeroCockpitCard(model: model)
 
                         // Active request telemetry bar when THIS model is generating or prefilling
                         if let active = t.stats?.activeModels.models.first(where: { $0.id == model.id }),
@@ -40,14 +62,6 @@ struct ServeView: View {
                 }
                 .softTopScrollEdge()
                 .accessibilityIdentifier(AccessibilityID.modelsScreen)
-            } else if !t.hasLoadedModels {
-                VStack(spacing: Space.m) {
-                    ProgressView().controlSize(.regular)
-                    Text("Loading model library…")
-                        .font(.callout)
-                        .foregroundStyle(Palette.text2)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 EmptyState(
                     symbol: "cube",
@@ -69,19 +83,22 @@ private struct ModelHeroCockpitCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loadCompletedPulse = 0
     let model: ModelEntry
-    @Binding var applyingModelID: String?
 
     var body: some View {
-        let isApplyingThis = applyingModelID == model.id
-        let busy = app.telemetry.busyModels.contains(model.id) || model.isLoading || isApplyingThis
+        let busy = app.telemetry.busyModels.contains(model.id) || model.isLoading
         let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
         let guardGB = Double(guardBytes) / Fmt.gib
-        let suggestion = SuggestedSpec.forModel(model, guardGB: guardGB, draftsDir: app.draftsDir)
-        let matchesSuggested = suggestion?.matches(model: model, draftsDir: app.draftsDir) ?? false
         let otherLoaded = app.telemetry.loadedModels.first { $0.id != model.id }
-        let otherLoadedBytes = app.telemetry.loadedModels
-            .filter { $0.id != model.id }
-            .reduce(Int64(0)) { $0 + $1.estimatedRamBytes }
+        let otherLoadedBytes: Int64 = {
+            let sum = app.telemetry.loadedModels
+                .filter { $0.id != model.id }
+                .reduce(Int64(0)) { $0 + $1.estimatedRamBytes }
+            if !model.loaded && app.telemetry.modelMemory > 0 {
+                // Include measured oMLX overhead so projection matches the sidebar oMLX RAM bar
+                return max(sum, app.telemetry.modelMemory)
+            }
+            return sum
+        }()
 
         VStack(alignment: .leading, spacing: Space.l) {
             // Top Split: Model Identity & Actions (left) + 108pt Unified Memory Ring (right)
@@ -118,12 +135,12 @@ private struct ModelHeroCockpitCard: View {
                             StatusLine(kind: .bad, text: loadErr)
                             if let otherLoaded {
                                 Button {
-                                    unloadAndLoad(unloadID: otherLoaded.id, suggestion: suggestion)
+                                    unloadAndLoad(unloadID: otherLoaded.id)
                                 } label: {
                                     Label("Unload \(otherLoaded.alias) & Load \(model.alias)", systemImage: "arrow.triangle.2.circlepath")
                                 }
                                 .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.accent))
-                                .disabled(busy)
+                                .disabled(busy || app.telemetry.busyModels.contains(otherLoaded.id))
                             }
                         }
                     }
@@ -132,7 +149,7 @@ private struct ModelHeroCockpitCard: View {
                     HStack(spacing: Space.s) {
                         if !model.loaded {
                             Button {
-                                loadDirectly()
+                                app.load(model.id)
                             } label: {
                                 if busy {
                                     HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Loading…") }
@@ -158,14 +175,6 @@ private struct ModelHeroCockpitCard: View {
                             .disabled(busy)
                         }
 
-                        if !model.isDefault {
-                            Button("Set as Default") {
-                                app.setDefault(model.id)
-                            }
-                            .buttonStyle(AlloySecondaryButtonStyle())
-                            .disabled(busy)
-                        }
-
                         Button {
                             app.showModelSettings = true
                         } label: {
@@ -175,19 +184,12 @@ private struct ModelHeroCockpitCard: View {
                         .accessibilityIdentifier(AccessibilityID.modelsSettingsButton)
 
                         Menu {
-                            if let suggestion, !matchesSuggested {
-                                Button(model.loaded ? "Apply Recommended Settings & Reload" : "Apply Recommended Settings") {
-                                    applyAndLoad(suggestion, shouldLoad: model.loaded)
-                                }
-                                .disabled(busy)
-                                Divider()
+                            if !model.isDefault {
+                                Button("Set as Default") { app.setDefault(model.id) }
+                                    .disabled(busy)
                             }
                             if model.loaded {
                                 Button("Connect Client…") { app.open(.connect) }
-                            }
-                            Button("Copy Model ID") {
-                                Clipboard.copy(model.id)
-                                app.toasts.show("Copied \(model.id)", kind: .success)
                             }
                             Button("Inspect Prompt Template…") { app.showTemplateInspector = true }
                             if !model.modelPath.isEmpty {
@@ -222,6 +224,11 @@ private struct ModelHeroCockpitCard: View {
 
                 // Signature Apple Silicon Unified Memory Ring (108pt)
                 VStack(spacing: 6) {
+                    if !model.loaded {
+                        Text("After loading")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Palette.text2)
+                    }
                     MemoryRingGauge(
                         primaryBytes: model.estimatedRamBytes,
                         otherBytes: otherLoadedBytes,
@@ -234,16 +241,16 @@ private struct ModelHeroCockpitCard: View {
                         showCenterText: true
                     )
                     .accessibilityIdentifier(AccessibilityID.modelsMemoryRing)
-
-                    if !model.loaded {
-                        Text("Est. RAM after loading")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Palette.text2)
+                    if otherLoadedBytes > 0 {
+                        Text("\(Fmt.gibString(model.estimatedRamBytes, decimals: 1)) + \(Fmt.gibString(otherLoadedBytes, decimals: 1)) loaded")
+                            .font(Typo.monoCaption.monospacedDigit())
+                            .foregroundStyle(Palette.text3)
+                            .help("This model plus models currently loaded in oMLX against the \(Fmt.gibString(guardBytes, decimals: 0)) GiB server cap")
                     }
                 }
             }
 
-            // Quiet disk / PLE + Speculative summary footnote (click speculative status to tune before loading)
+            // Disk, PLE offload, and saved speculative decoding settings.
             let ssdOffload = model.pleSupported && model.pleSSD
                 ? max(Int64(0), model.diskFootprintBytes - (model.pleMmapBytes > 0 ? model.pleMmapBytes : model.estimatedRamBytes))
                 : Int64(0)
@@ -254,42 +261,33 @@ private struct ModelHeroCockpitCard: View {
                 pleSSD: model.pleSSD
             )
             let specSummary = model.speculativeSummary
-            let specOffButRecommended = !model.dflashEnabled && !model.mtpEnabled && specRec.mode != .off
+            let specOffButRecommended = specSummary == "Off" && specRec.mode != .off
+            let diskSummary = Group {
+                if model.diskFootprintBytes > 0 {
+                    let offloadNote = ssdOffload > 0 ? " · \(Fmt.bytes(ssdOffload)) offloaded to SSD via PLE" : ""
+                    Text("\(Fmt.bytes(model.diskFootprintBytes)) on disk\(offloadNote)")
+                        .foregroundStyle(Palette.text2)
+                }
+            }
+            let specNote = specOffButRecommended ? " · recommendation available" : ""
+            let speculative = Text("Speculative: \(specSummary)\(specNote)")
+                .foregroundStyle(Palette.text2)
+                .help(specOffButRecommended ? specRec.summary : specSummary)
 
             Hairline()
-            HStack(spacing: Space.s) {
-                if model.diskFootprintBytes > 0 {
-                    Text("\(Fmt.bytes(model.diskFootprintBytes)) on disk")
-                        .font(Typo.monoCaption.monospacedDigit())
-                        .foregroundStyle(Palette.text2)
-                    if ssdOffload > 0 {
-                        Text("· \(Fmt.bytes(ssdOffload)) offloaded to SSD via PLE")
-                            .font(Typo.monoCaption.monospacedDigit())
-                            .foregroundStyle(Palette.text3)
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) {
+                    diskSummary.fixedSize()
+                    Spacer(minLength: Space.s)
+                    speculative.fixedSize()
                 }
-                Spacer(minLength: Space.s)
-                Button {
-                    app.showModelSettings = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("Speculative:")
-                            .foregroundStyle(Palette.text3)
-                        Text(specSummary)
-                            .foregroundStyle(specSummary == "Off" ? Palette.text2 : Palette.text)
-                        if specOffButRecommended {
-                            Text("· \(specRec.summary) available")
-                                .foregroundStyle(Palette.compute)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Palette.text3)
-                    }
-                    .font(Typo.monoCaption.monospacedDigit())
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    diskSummary
+                    speculative.frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .buttonStyle(.plain)
-                .help("Open Model Settings to tune speculative decoding before loading")
+                .fixedSize(horizontal: false, vertical: true)
             }
+            .font(Typo.monoCaption.monospacedDigit())
             .accessibilityIdentifier(AccessibilityID.modelsCheckpointBar)
         }
         .padding(Space.xl)
@@ -301,68 +299,32 @@ private struct ModelHeroCockpitCard: View {
         }
     }
 
-    private func loadDirectly() {
+    private func unloadAndLoad(unloadID: String) {
+        let t = app.telemetry
         let targetID = model.id
-        applyingModelID = targetID
-        app.telemetry.loadErrors[targetID] = nil
+        let swapIDs = [targetID, unloadID]
+        guard t.busyModels.isDisjoint(with: swapIDs) else { return }
+        let startGen = app.endpointGeneration
+        t.busyModels.formUnion(swapIDs)
+        t.loadErrors[targetID] = nil
         Task {
-            defer { if applyingModelID == targetID { applyingModelID = nil } }
-            do {
-                _ = try await app.client.load(targetID)
-                await app.telemetry.refreshModels()
-                app.toasts.show("Loaded \(model.alias)", kind: .success)
-            } catch let err as OMLXError {
-                app.telemetry.loadErrors[targetID] = err.localizedDescription
-            } catch {
-                app.telemetry.loadErrors[targetID] = error.localizedDescription
+            defer {
+                if app.endpointGeneration == startGen { t.busyModels.subtract(swapIDs) }
             }
-        }
-    }
-
-    private func applyAndLoad(_ spec: SuggestedSpec, shouldLoad: Bool) {
-        let targetID = model.id
-        applyingModelID = targetID
-        app.telemetry.loadErrors[targetID] = nil
-        let wasLoaded = model.loaded
-        Task {
-            defer { if applyingModelID == targetID { applyingModelID = nil } }
-            do {
-                let putResp = try await app.client.putSettings(targetID, patch: ModelSettingsPatch(spec.settings))
-                let autoUnloaded = putResp["auto_unloaded"]?.bool ?? false
-                let autoReloaded = putResp["auto_reloaded"]?.bool ?? false
-                if wasLoaded && !autoUnloaded && !autoReloaded {
-                    _ = try? await app.client.unload(targetID)
-                    try? await Task.sleep(for: .milliseconds(600))
-                }
-                if shouldLoad && !autoReloaded {
-                    _ = try await app.client.load(targetID)
-                }
-                await app.telemetry.refreshModels()
-                app.toasts.show(shouldLoad ? "Reloaded \(model.alias) with recommended settings" : "Applied recommended settings to \(model.alias)", kind: .success)
-            } catch let err as OMLXError {
-                app.telemetry.loadErrors[targetID] = err.localizedDescription
-            } catch {
-                app.telemetry.loadErrors[targetID] = error.localizedDescription
-            }
-        }
-    }
-
-    private func unloadAndLoad(unloadID: String, suggestion _: SuggestedSpec?) {
-        let targetID = model.id
-        applyingModelID = targetID
-        app.telemetry.loadErrors[targetID] = nil
-        Task {
-            defer { if applyingModelID == targetID { applyingModelID = nil } }
+            guard app.endpointGeneration == startGen else { return }
             do {
                 _ = try await app.client.unload(unloadID)
-                try? await Task.sleep(for: .milliseconds(700))
+                try await Task.sleep(for: .milliseconds(700))
+                guard app.endpointGeneration == startGen else { return }
                 _ = try await app.client.load(targetID)
-                await app.telemetry.refreshModels()
+                guard app.endpointGeneration == startGen else { return }
+                await t.refreshModels()
+                guard app.endpointGeneration == startGen else { return }
                 app.toasts.show("Swapped to \(model.alias)", kind: .success)
-            } catch let err as OMLXError {
-                app.telemetry.loadErrors[targetID] = err.localizedDescription
             } catch {
-                app.telemetry.loadErrors[targetID] = error.localizedDescription
+                guard app.endpointGeneration == startGen else { return }
+                t.loadErrors[targetID] = error.localizedDescription
+                await t.refreshModels()
             }
         }
     }
@@ -437,7 +399,7 @@ private struct ModelTelemetryPanel: View {
                         .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.Status.bad))
                 }
                 Button {
-                    app.showDiagnostics = true
+                    app.openDiagnostics()
                 } label: {
                     HStack(spacing: 3) {
                         Text("Diagnostics")
@@ -496,8 +458,12 @@ private struct ModelTelemetryPanel: View {
             }
             .padding(.top, 2)
 
-            // Show live decode sparkline ONLY when actively streaming (zero empty idle boxes!)
-            if !app.telemetry.decodeIsStale, let tps = app.telemetry.decodeTPS, tps > 0 {
+            // Show live decode sparkline ONLY when THIS model is loaded & actively streaming (or sole loaded model)
+            let thisModelActive = model.loaded && (
+                app.telemetry.stats?.activeModels.models.contains(where: { $0.id == model.id && !$0.generating.isEmpty }) == true
+                || app.telemetry.loadedModels.count == 1
+            )
+            if thisModelActive, !app.telemetry.decodeIsStale, let tps = app.telemetry.decodeTPS, tps > 0 {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("Live decode (60s)")
@@ -653,13 +619,20 @@ struct SuggestedSpec {
 struct ModelSettingsSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @State private var showUnsavedConfirmation = false
 
     var body: some View {
+        let tm = app.tweaks
+        let model = tm.activeModel(app: app)
+        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
+        let blocker = tm.isDirty ? model.flatMap { tm.blockingError(app: app, model: $0) } : nil
+        let modelBusy = model.map { app.telemetry.busyModels.contains($0.id) || $0.isLoading } ?? true
+
         VStack(spacing: 0) {
             HStack(spacing: Space.m) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Model Settings").font(.headline)
-                    if let m = app.selectedModel {
+                    if let m = model {
                         Text(m.alias == m.id ? m.id : "\(m.alias) · \(m.id)")
                             .font(Typo.monoCaption).foregroundStyle(Palette.text2)
                     } else {
@@ -668,9 +641,28 @@ struct ModelSettingsSheet: View {
                     }
                 }
                 Spacer()
-                Button("Done") { dismiss() }
+                if let model, let suggestion = SuggestedSpec.forModel(
+                    model, guardGB: Double(guardBytes) / Fmt.gib, draftsDir: app.draftsDir
+                ), !(suggestion.matches(model: model, draftsDir: app.draftsDir) && !tm.isDirty) {
+                    Button("Stage Recommended") {
+                        tm.stageRecommended(suggestion, model: model, draftsDir: app.draftsDir)
+                    }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    .keyboardShortcut(.escape, modifiers: [])
+                    .fixedSize()
+                    .help(suggestion.summary)
+                    .disabled(tm.isApplying)
+                }
+                Button("Done") {
+                    guard !tm.isApplying else { return }
+                    if tm.isDirty {
+                        showUnsavedConfirmation = true
+                    } else {
+                        dismiss()
+                    }
+                }
+                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                .keyboardShortcut(.escape, modifiers: [])
+                .disabled(tm.isApplying)
             }
             .padding(.horizontal, Space.xl)
             .padding(.vertical, Space.m)
@@ -681,6 +673,18 @@ struct ModelSettingsSheet: View {
         }
         .background(Palette.surface)
         .frame(minWidth: 680, idealWidth: 760, maxWidth: 880, minHeight: 580, idealHeight: 680, maxHeight: 820)
+        .interactiveDismissDisabled(tm.isDirty || tm.isApplying)
+        .alert("Unsaved settings for \(model?.alias ?? tm.boundModelID ?? "this model")", isPresented: $showUnsavedConfirmation) {
+            Button(tm.applyTitle(for: model)) { tm.apply(app: app, closeAfter: true) }
+                .disabled(blocker != nil || modelBusy || tm.isApplying)
+            Button("Discard & Close", role: .destructive) {
+                tm.discard()
+                dismiss()
+            }
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text(blocker ?? "Apply your changes before closing, or discard them.")
+        }
     }
 }
 
@@ -716,7 +720,11 @@ struct TemplateInspectorSheet: View {
 struct DiagnosticsSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
-    @State private var tab = "speed"
+    @State private var tab: String
+
+    init(initialTab: String) {
+        _tab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -755,13 +763,16 @@ struct DiagnosticsSheet: View {
             .background(Palette.surface)
         }
         .background(Palette.surface)
-        .frame(minWidth: 720, idealWidth: 820, maxWidth: 940, minHeight: 520, idealHeight: 600, maxHeight: 760)
+        .frame(minWidth: 720, idealWidth: 820, maxWidth: 940, minHeight: 460, idealHeight: 540, maxHeight: 740)
+        .onAppear { tab = app.diagnosticsInitialTab }
+        .onChange(of: app.diagnosticsInitialTab) { _, next in tab = next }
     }
 }
 
 private struct CacheAndLogsPane: View {
     @Environment(AppModel.self) private var app
     @State private var filter = ""
+    @State private var followLogs = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -793,11 +804,13 @@ private struct CacheAndLogsPane: View {
                 .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 Button("Clear") { app.log.clear() }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                Toggle("Follow logs", isOn: $followLogs)
+                    .controlSize(.small)
             }
             .padding(.horizontal, Space.xl)
             .padding(.vertical, Space.m)
             Hairline()
-            LogListView(filter: filter)
+            LogListView(filter: filter, followLogs: followLogs)
         }
     }
 }
@@ -824,7 +837,7 @@ struct ServerOfflineEmptyState: View {
                     HStack(spacing: Space.s) {
                         Button("Cancel") { app.stopServer() }
                             .buttonStyle(AlloySecondaryButtonStyle(tint: Palette.Status.bad))
-                        Button("View Logs") { app.showDiagnostics = true }
+                        Button("View Logs") { app.openDiagnostics(tab: "logs") }
                             .buttonStyle(AlloySecondaryButtonStyle())
                     }
                     .padding(.top, Space.xs)
@@ -868,6 +881,7 @@ struct ServerOfflineEmptyState: View {
 struct LogWindow: View {
     @Environment(AppModel.self) private var app
     @State private var filter = ""
+    @State private var followLogs = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -883,10 +897,12 @@ struct LogWindow: View {
                 .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 Button("Clear") { app.log.clear() }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                Toggle("Follow logs", isOn: $followLogs)
+                    .controlSize(.small)
             }
             .padding(Space.m)
             Hairline()
-            LogListView(filter: filter)
+            LogListView(filter: filter, followLogs: followLogs)
         }
         .background(Palette.surface)
     }
@@ -895,6 +911,7 @@ struct LogWindow: View {
 private struct LogListView: View {
     @Environment(AppModel.self) private var app
     let filter: String
+    let followLogs: Bool
 
     var body: some View {
         let filtered = filter.isEmpty ? app.log.lines : app.log.lines.filter { $0.text.localizedCaseInsensitiveContains(filter) }
@@ -913,7 +930,7 @@ private struct LogListView: View {
                 .padding(Space.m)
             }
             .background(Palette.textBackground)
-            .onChange(of: filtered.last?.id) { _, last in
+            .onChange(of: followLogs ? filtered.last?.id : nil, initial: true) { _, last in
                 if let last { proxy.scrollTo(last, anchor: .bottom) }
             }
         }

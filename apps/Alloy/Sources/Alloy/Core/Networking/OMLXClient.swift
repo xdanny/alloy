@@ -76,10 +76,13 @@ actor OMLXClient {
     func makeRequest(_ method: String, _ path: String, body: JSONValue? = nil, timeout: TimeInterval = 15,
                      accept: String = "application/json") -> URLRequest {
         var url = baseURL
-        let parts = path.split(separator: "?", maxSplits: 1)
-        url.append(path: String(parts[0]), directoryHint: .notDirectory)
-        if parts.count == 2, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.percentEncodedQuery = String(parts[1])
+        let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        if var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+            var basePath = comps.percentEncodedPath
+            while basePath.last == "/" { basePath.removeLast() }
+            let route = parts[0].drop(while: { $0 == "/" })
+            comps.percentEncodedPath = basePath + "/" + route
+            if parts.count == 2 { comps.percentEncodedQuery = String(parts[1]) }
             url = comps.url ?? url
         }
         var req = URLRequest(url: url)

@@ -34,7 +34,8 @@ nonisolated struct HFDownloadTask: Identifiable, Sendable, Equatable {
         error = json["error"]?.string
     }
 
-    var isActive: Bool { ["pending", "downloading", "running", "queued"].contains(status.lowercased()) }
+    var isFailed: Bool { status.lowercased() == "failed" || error != nil }
+    var isActive: Bool { !isFailed && ["pending", "downloading", "running", "queued"].contains(status.lowercased()) }
 }
 
 /// Pure fit calculator (unit-tested in AlloyTests).
@@ -92,6 +93,12 @@ struct HFModelBrowserSheet: View {
     @State private var hoveredRepo: String?
     @State private var error: String?
     @State private var pollTask: Task<Void, Never>?
+    @State private var startingDownloads: Set<String> = []
+    @State private var isRefreshingLibrary = false
+    @State private var libraryToasts = ToastCenter()
+
+    private let fitColumnWidth: CGFloat = 172
+    private let actionColumnWidth: CGFloat = 124
 
     private var hardwareLimitBytes: Int64 {
         let g = app.telemetry.guardBytes
@@ -226,7 +233,9 @@ struct HFModelBrowserSheet: View {
                             }
                             Spacer()
                             RoundedRectangle(cornerRadius: 4).fill(Palette.fill).frame(width: 96, height: 8)
+                                .frame(width: fitColumnWidth, alignment: .leading)
                             RoundedRectangle(cornerRadius: 6).fill(Palette.fill).frame(width: 84, height: 26)
+                                .frame(width: actionColumnWidth, alignment: .trailing)
                         }
                         .padding(.horizontal, Space.m)
                         .padding(.vertical, Space.m)
@@ -297,6 +306,7 @@ struct HFModelBrowserSheet: View {
         }
         .background(Palette.cardFill)
         .frame(width: 820)
+        .overlay { ToastOverlay(center: libraryToasts) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.hfSheet)
         .onAppear {
@@ -315,7 +325,7 @@ struct HFModelBrowserSheet: View {
         let owner = parts.count == 2 ? String(parts[0]) : ""
         let modelName = parts.count == 2 ? String(parts[1]) : item.repoID
         let match = localModelMatch(for: item.repoID)
-        let task = tasks.first { $0.repoID == item.repoID }
+        let task = tasks.last { $0.repoID.caseInsensitiveCompare(item.repoID) == .orderedSame }
         let fit = HFFitCalculator.estimate(repoID: item.repoID, sizeBytes: item.sizeBytes, limitBytes: hardwareLimitBytes)
         let fitTint = color(for: fit.band)
         let hovered = hoveredRepo == item.repoID
@@ -365,26 +375,27 @@ struct HFModelBrowserSheet: View {
                     }
                     .frame(width: 96, height: 5)
 
-                    Text("~\(Fmt.gibString(fit.estimatedRAMBytes, decimals: 1)) GiB · \(fit.label)")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
+                    Text("~\(Fmt.gibString(fit.estimatedRAMBytes, decimals: 1)) GiB RAM · \(fit.label)")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(Palette.text2)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                     if fit.usesPLE {
                         Text("\(Fmt.bytes(item.sizeBytes)) on disk")
-                            .font(.system(size: 9.5, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(Palette.text3)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Palette.text2)
                     }
                 }
             }
-            .frame(width: 212, alignment: .leading)
+            .frame(width: fitColumnWidth, alignment: .leading)
 
-            // Column 3: Fixed Trailing Action (Show in Models + Trash / Download / Progress)
-            HStack(spacing: 6) {
+            VStack(alignment: .trailing, spacing: 4) {
                 if let task, task.isActive {
-                    ProgressView(value: min(max(task.progress / 100.0, 0), 1)).frame(width: 64)
-                    Text("\(Int(task.progress))%").font(Typo.monoCaption.monospacedDigit()).frame(width: 30, alignment: .trailing)
-                    Button("Cancel") { cancelDownload(task.id) }
-                        .buttonStyle(.borderless).font(.caption).foregroundStyle(Palette.Status.bad)
+                    HStack(spacing: 4) {
+                        ProgressView(value: min(max(task.progress / 100.0, 0), 1)).frame(width: 48)
+                        Text("\(Int(task.progress))%").font(Typo.monoCaption.monospacedDigit()).fixedSize()
+                        Button("Cancel") { cancelDownload(task.id) }
+                            .buttonStyle(.borderless).font(.caption).foregroundStyle(Palette.Status.bad)
+                    }
                 } else if let entry = match.entry {
                     Button("Show in Models") {
                         app.selectModel(entry.id, navigateToModels: true)
@@ -393,7 +404,30 @@ struct HFModelBrowserSheet: View {
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                     .accessibilityIdentifier(AccessibilityID.hfRowAction(item.repoID))
                 } else if match.onDisk {
-                    Badge(text: "On disk", tint: Palette.live)
+                    Text("On disk · missing from library")
+                        .font(.caption)
+                        .foregroundStyle(Palette.text2)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(isRefreshingLibrary ? "Refreshing…" : "Refresh library") {
+                        refreshLibrary(for: item.repoID)
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .disabled(isRefreshingLibrary)
+                    .accessibilityIdentifier(AccessibilityID.hfRowAction(item.repoID))
+                } else if let task, task.isFailed {
+                    let message = task.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let summary = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Download failed"
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(Palette.Status.bad)
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(2)
+                        .help(message.isEmpty ? summary : message)
+                    Button("Retry download") { startDownload(item.repoID, retrying: task) }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                        .disabled(startingDownloads.contains(item.repoID))
+                        .accessibilityIdentifier(AccessibilityID.hfRowAction(item.repoID))
                 } else {
                     Button {
                         startDownload(item.repoID)
@@ -401,10 +435,11 @@ struct HFModelBrowserSheet: View {
                         Label("Download", systemImage: "arrow.down.circle")
                     }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .disabled(startingDownloads.contains(item.repoID))
                     .accessibilityIdentifier(AccessibilityID.hfRowAction(item.repoID))
                 }
             }
-            .frame(minWidth: 156, alignment: .trailing)
+            .frame(width: actionColumnWidth, alignment: .trailing)
         }
         .padding(.vertical, 10)
         .padding(.horizontal, Space.m)
@@ -418,7 +453,7 @@ struct HFModelBrowserSheet: View {
 
     private func color(for band: HFFitCalculator.Estimate.Band) -> Color {
         switch band {
-        case .comfortable: Palette.live
+        case .comfortable: Palette.live.opacity(0.65)
         case .tight: Palette.offload
         case .nearLimit: Palette.offload
         case .overLimit: Palette.Status.bad
@@ -539,11 +574,51 @@ struct HFModelBrowserSheet: View {
         }
     }
 
-    private func startDownload(_ repoID: String) {
+    private func refreshLibrary(for repoID: String) {
+        guard !isRefreshingLibrary else { return }
+        if !app.telemetry.loadedModels.isEmpty {
+            // Never silently call /admin/api/reload while models are loaded (oMLX unloads all engines).
+            isRefreshingLibrary = true
+            Task {
+                defer { isRefreshingLibrary = false }
+                await app.telemetry.refreshModels()
+                if localModelMatch(for: repoID).entry != nil {
+                    libraryToasts.show("Model is now in the library", kind: .success)
+                } else {
+                    libraryToasts.show("Unload active models first to rescan newly added disk folders.", kind: .warning, duration: .seconds(5))
+                }
+            }
+            return
+        }
+        isRefreshingLibrary = true
+        Task {
+            defer { isRefreshingLibrary = false }
+            do {
+                try await app.client.reloadModels()
+                await app.telemetry.refreshModels()
+                if localModelMatch(for: repoID).entry != nil {
+                    libraryToasts.show("Model is now in the library", kind: .success)
+                } else {
+                    libraryToasts.show("Model is still missing from the library", kind: .warning)
+                }
+            } catch {
+                libraryToasts.show("Library refresh failed: \(error.localizedDescription)", kind: .error)
+            }
+        }
+    }
+
+    private func startDownload(_ repoID: String, retrying task: HFDownloadTask? = nil) {
+        guard startingDownloads.insert(repoID).inserted else { return }
         error = nil
         Task {
+            defer { startingDownloads.remove(repoID) }
             do {
-                _ = try await app.client.hfDownload(repoID: repoID)
+                if let task, task.status.lowercased() == "failed" {
+                    let taskID = OMLXPaths.modelComponent(task.id)
+                    _ = try await app.client.send("POST", "/admin/api/hf/retry/\(taskID)", timeout: 30)
+                } else {
+                    _ = try await app.client.hfDownload(repoID: repoID)
+                }
                 app.toasts.show("Downloading \(repoID) to \(app.modelsLibraryDir)", kind: .info)
                 await refreshTasks()
             } catch {

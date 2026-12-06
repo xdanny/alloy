@@ -22,6 +22,16 @@ enum ConnectClientTab: String, CaseIterable, Identifiable {
     var bridgeID: String { rawValue }
 }
 
+private struct ConnectEndpoint: Equatable {
+    let generation: Int
+    let baseURL: String
+
+    init(_ app: AppModel) {
+        generation = app.endpointGeneration
+        baseURL = app.settings.rootURL.absoluteString
+    }
+}
+
 struct ProbeOutcome: Equatable {
     var modelID: String
     var ok: Bool
@@ -49,25 +59,38 @@ final class ConnectModel {
     var verifyingMCP = false
     var pendingProposal: ConfigureProposal?
     var isLoading = false
+    var inspectionError: String?
+    // All cached results and in-flight flags belong to this endpoint.
+    fileprivate private(set) var endpoint: ConnectEndpoint?
+    @ObservationIgnored private var inspectionID = 0
 
     func refresh(app: AppModel) {
-        isLoading = true
-        probes.removeAll()
-        if mcpVerify?.baseURL != app.settings.rootURL.absoluteString {
+        let target = ConnectEndpoint(app)
+        if endpoint != target {
+            endpoint = target
+            clients = []
+            probing.removeAll()
             mcpVerify = nil
+            verifyingMCP = false
         }
-        let baseURL = app.settings.rootURL.absoluteString
+        inspectionID &+= 1
+        let requestID = inspectionID
+        isLoading = true
+        inspectionError = nil
+        probes.removeAll()
+        let repo = app.settings.repoPath
+        let defaultModel = app.telemetry.defaultModelID
         Task {
-            defer { isLoading = false }
             do {
-                clients = try await BridgeRunner.clients(
-                    repo: app.settings.repoPath,
-                    defaultModel: app.telemetry.defaultModelID,
-                    baseURL: baseURL
-                )
+                let inspected = try await BridgeRunner.clients(repo: repo, defaultModel: defaultModel, baseURL: target.baseURL)
+                guard requestID == inspectionID, target == ConnectEndpoint(app) else { return }
+                clients = inspected
             } catch {
-                app.toasts.show("Failed to inspect clients: \(error.localizedDescription)", kind: .error)
+                guard requestID == inspectionID, target == ConnectEndpoint(app) else { return }
+                clients = []
+                inspectionError = error.localizedDescription
             }
+            isLoading = false
         }
     }
 
@@ -92,10 +115,16 @@ final class ConnectModel {
                     baseURL: capturedBaseURL,
                     dryRun: true
                 )
+                let previewedClients = plan.syncedClients
+                guard !previewedClients.isEmpty else {
+                    app.toasts.show("No configured clients to sync", kind: .info)
+                    refresh(app: app)
+                    return
+                }
                 pendingProposal = ConfigureProposal(plan: plan) { [weak self] in
                     let applied = try await BridgeRunner.syncClients(
                         repo: capturedRepo,
-                        clients: targets,
+                        clients: previewedClients,
                         baseURL: capturedBaseURL,
                         dryRun: false
                     )
@@ -230,15 +259,22 @@ final class ConnectModel {
     }
 
     func runVerifyMCP(app: AppModel) {
+        let target = ConnectEndpoint(app)
+        guard endpoint == target, !verifyingMCP else { return }
         verifyingMCP = true
-        let baseURL = app.settings.rootURL.absoluteString
+        let repo = app.settings.repoPath
         Task {
-            defer { verifyingMCP = false }
+            let result: MCPVerifyResult
             do {
-                mcpVerify = try await BridgeRunner.verifyMCP(repo: app.settings.repoPath, baseURL: baseURL)
+                result = try await BridgeRunner.verifyMCP(repo: repo, baseURL: target.baseURL)
             } catch {
-                mcpVerify = MCPVerifyResult(json: .object(["ok": .bool(false), "base_url": .string(baseURL), "error": .string(error.localizedDescription)]))
+                result = MCPVerifyResult(json: .object([
+                    "ok": .bool(false), "base_url": .string(target.baseURL), "error": .string(error.localizedDescription),
+                ]))
             }
+            guard target == ConnectEndpoint(app) else { return }
+            mcpVerify = result
+            verifyingMCP = false
         }
     }
 
@@ -283,16 +319,39 @@ final class ConnectModel {
     }
 
     func testModelAPI(tab: ConnectClientTab, app: AppModel) {
-        guard let model = app.effectiveSelectedModelID, let st = status(for: tab) else { return }
-        guard app.selectedModel?.loaded == true else {
-            app.toasts.show("Load \(ModelAliases.alias(for: model)) first.", kind: .warning)
-            return
-        }
+        let target = ConnectEndpoint(app)
+        guard endpoint == target, let selected = app.selectedModel, let st = status(for: tab) else { return }
+        let model = selected.id
         let key = "\(tab.rawValue):\(model)"
-        probing.insert(key)
+        guard !app.telemetry.busyModels.contains(model), probing.insert(key).inserted else { return }
+        let needsLoad = !selected.loaded
+        if needsLoad {
+            app.telemetry.busyModels.insert(model)
+            app.telemetry.loadErrors[model] = nil
+        }
         let ep: ChatEndpoint = st.proto.contains("responses") ? .responses : (st.proto.contains("messages") ? .messages : .chat)
         Task {
-            defer { probing.remove(key) }
+            defer {
+                if target == ConnectEndpoint(app) { probing.remove(key) }
+            }
+            if needsLoad {
+                defer {
+                    if target.generation == app.endpointGeneration { app.telemetry.busyModels.remove(model) }
+                }
+                guard target == ConnectEndpoint(app) else { return }
+                do {
+                    try await app.client.load(model)
+                    guard target == ConnectEndpoint(app) else { return }
+                    await app.telemetry.refreshModels()
+                } catch {
+                    guard target == ConnectEndpoint(app) else { return }
+                    let message = error.localizedDescription
+                    app.telemetry.loadErrors[model] = message
+                    probes[key] = ProbeOutcome(modelID: model, ok: false, ttft: nil, detail: "Model load failed · \(message)")
+                    return
+                }
+            }
+            guard target == ConnectEndpoint(app) else { return }
             let spec = ChatSpec(
                 endpoint: ep, model: model,
                 turns: [ChatTurn(role: "user", content: "Read src/app.py using the read_file tool.")],
@@ -301,9 +360,11 @@ final class ConnectModel {
             )
             do {
                 let res = try await ChatRunner.run(client: app.client, spec: spec)
+                guard target == ConnectEndpoint(app) else { return }
                 let v = TestValidators.toolCall(res.outcome, tools: [TestPresets.readFile])
                 probes[key] = ProbeOutcome(modelID: model, ok: v.passed, ttft: res.ttft, detail: v.detail)
             } catch {
+                guard target == ConnectEndpoint(app) else { return }
                 probes[key] = ProbeOutcome(modelID: model, ok: false, ttft: nil, detail: error.localizedDescription)
             }
         }
@@ -341,7 +402,7 @@ struct ConnectView: View {
                                 guard let st else { return Palette.text3 }
                                 if hasDrift { return Palette.offload }
                                 if item == .t3 {
-                                    return (st.t3Installed && st.t3PiEnabled && !st.t3PiModels.isEmpty) ? Palette.live : (st.t3Installed ? Palette.offload : Palette.text3)
+                                    return (st.t3Installed && st.t3PiEnabled && !st.omlxModels.isEmpty) ? Palette.live : (st.t3Installed ? Palette.offload : Palette.text3)
                                 }
                                 return st.configured ? Palette.live : (st.installed ? Palette.offload : Palette.text3)
                             }()
@@ -412,7 +473,7 @@ struct ConnectView: View {
                                     .foregroundStyle(Palette.text2)
                             }
                             Spacer()
-                            Button("Review & Sync All…") {
+                            Button("Review Changes…") {
                                 cm.previewSyncAll(app: app)
                             }
                             .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
@@ -422,7 +483,21 @@ struct ConnectView: View {
 
                 // 2. Job 1 (Client Model Setup) + Job 2 (Alloy MCP Server)
                 VStack(alignment: .leading, spacing: Space.l) {
-                    UseModelSection(tab: tab, client: client, model: model)
+                    if let error = cm.inspectionError {
+                        HStack(spacing: Space.m) {
+                            VStack(alignment: .leading, spacing: Space.xs) {
+                                Text("Couldn't inspect clients").font(.headline)
+                                Text(error).font(.callout).foregroundStyle(Palette.text2).textSelection(.enabled)
+                            }
+                            Spacer()
+                            Button("Retry") { cm.refresh(app: app) }
+                                .buttonStyle(AlloySecondaryButtonStyle())
+                        }
+                        .padding(Space.l)
+                        .elevatedCard(radius: Radius.panel)
+                    } else {
+                        UseModelSection(tab: tab, client: client, model: model)
+                    }
                     MCPSetupSection(tab: tab, client: client)
                 }
                 .id(tab)
@@ -437,8 +512,8 @@ struct ConnectView: View {
         .softTopScrollEdge()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.connectScreen)
-        .onAppear {
-            if cm.clients.isEmpty && !cm.isLoading { cm.refresh(app: app) }
+        .onChange(of: ConnectEndpoint(app), initial: true) { _, target in
+            if cm.endpoint != target { cm.refresh(app: app) }
         }
         .sheet(item: $cm.pendingProposal) { proposal in
             ConfigureDiffSheet(proposal: proposal)
@@ -458,7 +533,9 @@ private struct UseModelSection: View {
         @Bindable var cm = app.connect
         let modelID = model?.id ?? ""
         let probeKey = "\(tab.rawValue):\(modelID)"
-        let probe = cm.probes[probeKey]
+        let probe = cm.endpoint == ConnectEndpoint(app) ? cm.probes[probeKey] : nil
+        let isProbing = cm.probing.contains(probeKey)
+        let isBusy = app.telemetry.busyModels.contains(modelID)
         let endpointURL = tab == .claude ? app.settings.anthropicBase : app.settings.openAIBase
 
         VStack(alignment: .leading, spacing: Space.m) {
@@ -466,23 +543,23 @@ private struct UseModelSection: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(tab.label)
                         .font(.headline)
-                    Text(statusSummary)
-                        .font(.callout)
-                        .foregroundStyle(Palette.text2)
+                    if tab == .t3, isModelRegistered {
+                        let instruction = "Choose Pi → omlx/\(modelID)"
+                        HStack(spacing: Space.xs) {
+                            Text(instruction).font(Typo.monoSmall).textSelection(.enabled)
+                            CopyButton(value: instruction)
+                        }
+                    } else {
+                        Text(statusSummary)
+                            .font(.callout)
+                            .foregroundStyle(Palette.text2)
+                    }
                 }
                 Spacer(minLength: Space.m)
-                HStack(spacing: Space.s) {
-                    HStack(spacing: 4) {
-                        Text(endpointURL)
-                            .font(Typo.monoCaption)
-                            .foregroundStyle(Palette.text3)
-                        CopyButton(value: endpointURL)
-                    }
-                    if client != nil {
-                        Badge(text: readinessBadge.label, tint: readinessBadge.tint)
-                    } else if cm.isLoading {
-                        Badge(text: "Checking…", tint: Palette.text2)
-                    }
+                if client != nil {
+                    Badge(text: readinessBadge.label, tint: readinessBadge.tint)
+                } else if cm.isLoading {
+                    Badge(text: "Checking…", tint: Palette.text2)
                 }
             }
 
@@ -500,48 +577,34 @@ private struct UseModelSection: View {
 
             // Client-specific minimal controls (T3 Code shows compositional driver bridges; Pi owns Pi thinking & defaults)
             if tab == .t3 {
-                if let instances = client?.providerInstances, !instances.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Provider Bridges in ~/.t3/userdata/settings.json")
-                            .sectionLabelStyle()
-                        ForEach(instances) { inst in
-                            HStack(spacing: Space.m) {
-                                Circle()
-                                    .fill(inst.localBridge ? (inst.enabled && inst.modelCount > 0 ? Palette.live : Palette.offload) : (inst.enabled ? Palette.text2 : Palette.text3))
-                                    .frame(width: 6, height: 6)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    HStack(spacing: 6) {
-                                        Text(inst.displayName)
-                                            .font(.callout.weight(.medium))
-                                            .foregroundStyle(inst.localBridge ? Palette.text : Palette.text2)
-                                        if inst.localBridge {
-                                            Badge(
-                                                text: inst.enabled ? "\(inst.modelCount) local models" : "Disabled",
-                                                tint: inst.enabled && inst.modelCount > 0 ? Palette.live : Palette.offload
-                                            )
-                                        } else {
-                                            Text(inst.enabled ? "Enabled" : "Disabled")
-                                                .font(Typo.monoCaption)
-                                                .foregroundStyle(Palette.text3)
-                                        }
-                                    }
-                                    Text(inst.detail)
-                                        .font(.caption)
-                                        .foregroundStyle(Palette.text3)
-                                        .lineLimit(1)
+                if let client {
+                    HStack(spacing: Space.s) {
+                        Text("Pi").font(.callout.weight(.medium))
+                        let count = client.omlxModels.count
+                        Text(client.t3PiEnabled ? "\(count) local model\(count == 1 ? "" : "s")" : "Disabled")
+                            .font(.callout)
+                            .foregroundStyle(Palette.text2)
+                        Spacer()
+                        Button("Pi Settings") { cm.selectedTab = .pi }
+                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    }
+
+                    let others = client.providerInstances.filter { !$0.localBridge }
+                    if !others.isEmpty {
+                        DisclosureGroup("Other providers (\(others.count))") {
+                            ForEach(others) { provider in
+                                HStack {
+                                    Text(provider.displayName)
+                                    Spacer()
+                                    Text(provider.enabled ? "Enabled" : "Disabled")
                                 }
-                                Spacer(minLength: Space.s)
-                                if inst.localBridge {
-                                    Button("Pi Settings →") {
-                                        cm.selectedTab = .pi
-                                    }
-                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                                }
+                                .help(provider.detail)
+                                .padding(.vertical, 2)
                             }
-                            .padding(.horizontal, Space.m)
-                            .padding(.vertical, 8)
-                            .insetCodeWell(fallbackRadius: Radius.control)
                         }
+                        .font(.callout)
+                        .foregroundStyle(Palette.text2)
+                        .tint(Palette.text2)
                     }
                 }
             } else if tab == .pi {
@@ -598,17 +661,18 @@ private struct UseModelSection: View {
                 switch tab {
                 case .t3:
                     let piEnabled = client?.t3PiEnabled == true
-                    let needsSync = client?.catalogDrift?.hasDrift == true || (client?.t3PiModels.isEmpty ?? true)
+                    let needsSync = client?.catalogDrift?.hasDrift == true || !isModelRegistered
                     Button(!piEnabled ? "Enable Pi Bridge & Sync…" : (needsSync ? "Sync Local Catalog…" : "Review T3 Bridge Config…")) {
                         cm.previewConfigureT3Bridge(enablePi: true, alsoSyncPi: true, app: app)
                     }
-                    .buttonStyle(AlloyPrimaryButtonStyle())
+                    .connectActionStyle(primary: cm.driftedClients.isEmpty)
                     .accessibilityIdentifier(AccessibilityID.connectConfigureButton)
+                    .disabled(client == nil)
                 case .pi:
                     Button(isModelRegistered ? "Sync & Review Pi Config…" : "Configure Pi…") {
                         cm.previewConfigure(tab: .pi, app: app)
                     }
-                    .buttonStyle(AlloyPrimaryButtonStyle())
+                    .connectActionStyle(primary: cm.driftedClients.isEmpty)
                     .accessibilityIdentifier(AccessibilityID.connectConfigureButton)
                     .disabled(model == nil)
                     Button("Launch Pi in Terminal") { cm.launch(tab: .pi, app: app) }
@@ -616,7 +680,7 @@ private struct UseModelSection: View {
                         .disabled(!isInstalled || model == nil)
                 case .codex:
                     Button("Launch Codex in Terminal") { cm.launch(tab: .codex, app: app) }
-                        .buttonStyle(AlloyPrimaryButtonStyle())
+                        .connectActionStyle(primary: cm.driftedClients.isEmpty)
                         .accessibilityIdentifier(AccessibilityID.connectConfigureButton)
                         .disabled(!isInstalled || model == nil)
                     Button("Save Codex omlx Profile…") { cm.previewConfigure(tab: .codex, app: app) }
@@ -626,7 +690,7 @@ private struct UseModelSection: View {
                     Button(isModelRegistered ? "Sync & Review OpenCode Config…" : "Configure OpenCode…") {
                         cm.previewConfigure(tab: .opencode, app: app)
                     }
-                    .buttonStyle(AlloyPrimaryButtonStyle())
+                    .connectActionStyle(primary: cm.driftedClients.isEmpty)
                     .accessibilityIdentifier(AccessibilityID.connectConfigureButton)
                     .disabled(model == nil)
                     Button("Launch OpenCode in Terminal") { cm.launch(tab: .opencode, app: app) }
@@ -634,7 +698,7 @@ private struct UseModelSection: View {
                         .disabled(!isInstalled || model == nil)
                 case .claude:
                     Button("Launch Claude Code in Terminal") { cm.launch(tab: .claude, app: app) }
-                        .buttonStyle(AlloyPrimaryButtonStyle())
+                        .connectActionStyle(primary: cm.driftedClients.isEmpty)
                         .accessibilityIdentifier(AccessibilityID.connectConfigureButton)
                         .disabled(!isInstalled || model == nil)
                 }
@@ -644,34 +708,34 @@ private struct UseModelSection: View {
                         .buttonStyle(AlloySecondaryButtonStyle())
                         .disabled(model == nil)
                 }
+            }
 
+            Hairline()
+            HStack(spacing: Space.s) {
+                Text(endpointURL)
+                    .font(Typo.monoCaption)
+                    .foregroundStyle(Palette.text2)
+                CopyButton(value: endpointURL)
                 Spacer()
-
-                if let m = model, !m.loaded && app.phase.isRunning {
-                    Button("Load \(m.alias)") { app.load(m.id) }
-                        .buttonStyle(AlloySecondaryButtonStyle())
-                }
-
                 Button {
                     cm.testModelAPI(tab: tab, app: app)
                 } label: {
                     HStack(spacing: 5) {
-                        if cm.probing.contains(probeKey) { ProgressView().controlSize(.mini) }
-                        Text("Test API")
+                        if isProbing { ProgressView().controlSize(.mini) }
+                        Text(model?.loaded == false ? "Load & Test API" : "Test model API")
                     }
                 }
                 .buttonStyle(AlloySecondaryButtonStyle(tint: probe?.ok == true ? Palette.live : nil))
                 .accessibilityIdentifier(AccessibilityID.connectTestEndpointBtn)
-                .disabled(client == nil || model?.loaded != true || !app.phase.isRunning || cm.probing.contains(probeKey))
-                .help(model?.loaded == true ? "Send a direct \(client?.proto ?? "OpenAI") tool-call probe to \(endpointURL)" : "Load \(model?.alias ?? "model") first to test")
+                .disabled(client == nil || model == nil || !app.phase.isRunning || isBusy || isProbing)
+                .help("Send a direct tool-call probe to \(endpointURL)")
             }
 
-            if cm.probing.contains(probeKey) {
-                StatusLine(kind: .busy, text: "Probing \(client?.proto ?? "API") tool call on \(model?.alias ?? "")…")
+            if isProbing {
+                StatusLine(kind: .busy, text: isBusy ? "Loading \(model?.alias ?? modelID)…" : "Running direct API probe…")
             } else if let probe {
-                let proto = client?.proto ?? "API"
                 StatusLine(kind: probe.ok ? .ok : .bad,
-                           text: "Direct \(proto) probe · \(probe.ttft.map { Fmt.duration($0) + " first output · " } ?? "")\(probe.detail)")
+                           text: "Direct API probe · \(probe.ttft.map { Fmt.duration($0) + " first output · " } ?? "")\(probe.detail)")
             }
         }
         .padding(Space.l)
@@ -688,8 +752,7 @@ private struct UseModelSection: View {
         let mid = model?.id ?? ""
         switch tab {
         case .t3:
-            let hasModel = client.t3PiModels.contains("omlx/\(mid)") || client.omlxModels.contains(mid)
-            return client.t3PiEnabled && (mid.isEmpty ? !client.t3PiModels.isEmpty : hasModel)
+            return client.t3PiEnabled && !mid.isEmpty && client.omlxModels.contains(mid)
         case .pi, .opencode:
             return mid.isEmpty ? client.configured : client.omlxModels.contains(mid)
         case .codex, .claude:
@@ -701,7 +764,7 @@ private struct UseModelSection: View {
         if !isInstalled { return ("Not installed", Palette.text2) }
         if client?.catalogDrift?.hasDrift == true { return ("Needs sync", Palette.offload) }
         if tab == .t3 {
-            if client?.t3PiEnabled == true && !(client?.t3PiModels.isEmpty ?? true) {
+            if client?.t3PiEnabled == true && !(client?.omlxModels.isEmpty ?? true) {
                 return ("Pi bridge active", Palette.live)
             }
             return ("Needs bridge", Palette.offload)
@@ -712,18 +775,14 @@ private struct UseModelSection: View {
     }
 
     private var statusSummary: String {
-        guard let client else { return "Checking local harness installation…" }
-        let mid = model?.id ?? ""
+        guard let client else {
+            return app.connect.isLoading ? "Checking local harness installation…" : "Client status unavailable."
+        }
         switch tab {
         case .t3:
-            if client.t3PiEnabled && !client.t3PiModels.isEmpty {
-                let pick = mid.isEmpty ? "Pi → omlx/…" : "Pick Pi → omlx/\(mid) in T3 Code"
-                return "Metaharness with Pi local bridge (\(client.t3PiModels.count) models) · \(pick)."
-            }
-            if client.t3PiEnabled {
-                return "T3 Code Pi provider is enabled, but ~/.pi/agent has no local oMLX models synced yet."
-            }
-            return "T3 Code orchestrates Pi, Codex, and Claude Code. Enable its Pi provider bridge to expose local MLX models."
+            if !client.t3PiEnabled { return "Enable the Pi bridge to use local models in T3 Code." }
+            if model == nil { return "Select a local model to use in T3 Code." }
+            return "Sync the Pi catalog to use this model in T3 Code."
         case .pi:
             if client.configured { return "\(client.omlxModels.count) local oMLX models synced · default: \(client.currentDefault ?? "unset")." }
             return "Syncs live local oMLX models into ~/.pi/agent/models.json (never overwrites custom entries)."
@@ -755,7 +814,18 @@ private struct UseModelSection: View {
     }
 }
 
-// MARK: - Job 2: Interactive 13-Tool Alloy MCP Studio
+private extension View {
+    @ViewBuilder
+    func connectActionStyle(primary: Bool) -> some View {
+        if primary {
+            buttonStyle(AlloyPrimaryButtonStyle())
+        } else {
+            buttonStyle(AlloySecondaryButtonStyle())
+        }
+    }
+}
+
+// MARK: - Alloy MCP Server
 
 private struct MCPSetupSection: View {
     @Environment(AppModel.self) private var app
@@ -790,91 +860,67 @@ private struct MCPSetupSection: View {
         let baseURL = app.settings.rootURL.absoluteString
         let snippet = mcpSnippet(tab: tab, repo: repo, baseURL: baseURL)
         let supportsAuto = (tab == .opencode || tab == .claude || tab == .codex)
-        let tools = (cm.mcpVerify?.toolSpecs.isEmpty == false) ? (cm.mcpVerify?.toolSpecs ?? Self.fallbackTools) : Self.fallbackTools
+        let verification = cm.endpoint == ConnectEndpoint(app) ? cm.mcpVerify : nil
+        let liveTools = verification?.toolSpecs ?? []
+        let tools = liveTools.isEmpty ? Self.fallbackTools : liveTools
         let activeTool = tools.first { $0.name == selectedToolName } ?? tools.first
-
-        let isLiveVerified = cm.mcpVerify?.ok == true
+        let isLiveVerified = verification?.ok == true
+        let summary = verification.map { $0.ok ? "Verified · \($0.toolCount) tools" : "Verification failed" }
+            ?? "\(tools.count) stdio tools"
 
         VStack(alignment: .leading, spacing: Space.m) {
-            HStack(alignment: .center, spacing: Space.m) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Alloy MCP Server")
-                        .font(.headline)
-                    Text("\(tools.count) stdio tools · \(snippet.targetPath)")
-                        .font(Typo.monoCaption)
-                        .foregroundStyle(Palette.text3)
-                }
-                Spacer(minLength: Space.m)
-                if cm.isLoading && client == nil {
-                    Badge(text: "Checking…", tint: Palette.text2)
-                } else if let client {
-                    if let v = cm.mcpVerify, v.ok {
-                        Badge(text: client.mcpRegistered ? "Config found · MCP verified" : "MCP verified · \(v.toolCount) tools", tint: Palette.live)
-                    } else if client.mcpRegistered {
-                        Badge(text: "Config found", tint: Palette.live)
-                    } else if supportsAuto {
-                        Badge(text: "Not registered", tint: Palette.text2)
+            Button {
+                showDetails.toggle()
+            } label: {
+                HStack(spacing: Space.s) {
+                    Image(systemName: showDetails ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Palette.text2)
+                        .accessibilityHidden(true)
+                    Text("Alloy MCP Server").font(.headline)
+                    Spacer()
+                    if supportsAuto, let client {
+                        Text(client.mcpRegistered ? "Registered" : "Not registered")
+                            .font(.caption).foregroundStyle(Palette.text2)
                     }
-                } else {
-                    Badge(text: "Status unavailable", tint: Palette.text2)
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(isLiveVerified ? Palette.live : Palette.text2)
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityValue(showDetails ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier(AccessibilityID.connectMcpInspectToggle)
 
-            HStack(spacing: Space.s) {
-                if supportsAuto {
-                    Button((client?.mcpRegistered == true) ? "Update Alloy MCP…" : "Add Alloy MCP to \(tab.label)…") {
-                        cm.previewConfigureMCP(tab: tab, app: app)
-                    }
-                    .buttonStyle(AlloyPrimaryButtonStyle())
-                } else {
-                    Button {
-                        Clipboard.copy(snippet.text)
-                        app.toasts.show("Copied MCP JSON", kind: .success)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption.weight(.semibold))
-                            Text(snippet.buttonLabel)
-                        }
-                    }
-                    .buttonStyle(AlloyPrimaryButtonStyle())
-                }
-
-                Button {
-                    showDetails.toggle()
-                } label: {
-                    Label("Details", systemImage: showDetails ? "chevron.down" : "chevron.right")
-                }
-                .buttonStyle(AlloySecondaryButtonStyle())
-                .accessibilityIdentifier(AccessibilityID.connectMcpInspectToggle)
-
-                Spacer()
-
-                Button {
-                    cm.runVerifyMCP(app: app)
-                } label: {
-                    HStack(spacing: 5) {
-                        if cm.verifyingMCP { ProgressView().controlSize(.mini) }
-                        Text("Verify MCP")
-                    }
-                }
-                .buttonStyle(AlloySecondaryButtonStyle(tint: isLiveVerified ? Palette.live : nil))
-                .accessibilityIdentifier(AccessibilityID.connectMcpVerifyBtn)
-                .disabled(cm.verifyingMCP)
-            }
-
-            if let v = cm.mcpVerify {
-                let timing = v.elapsedMs.map { " (\($0) ms)" } ?? ""
-                StatusLine(
-                    kind: v.ok ? .ok : .bad,
-                    text: v.ok
-                        ? "Stdio handshake passed\(timing) · \(v.toolCount) tools verified"
-                        : (v.error ?? "MCP verification failed")
-                )
-            }
-
-            // Unified Details Drawer: Tools (9) + Configuration Snippet
             if showDetails {
+                HStack(spacing: Space.s) {
+                    Button(snippet.buttonLabel) {
+                        Clipboard.copy(snippet.text)
+                        app.toasts.show("Copied \(snippet.language == "json" ? "MCP JSON" : "CLI command")", kind: .success)
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle())
+                    if supportsAuto {
+                        Button(client?.mcpRegistered == true ? "Update MCP…" : "Add MCP…") {
+                            cm.previewConfigureMCP(tab: tab, app: app)
+                        }
+                        .buttonStyle(AlloySecondaryButtonStyle())
+                        .disabled(client == nil)
+                    }
+                    Spacer()
+                    Button("Verify MCP") { cm.runVerifyMCP(app: app) }
+                        .buttonStyle(AlloySecondaryButtonStyle())
+                        .accessibilityIdentifier(AccessibilityID.connectMcpVerifyBtn)
+                        .disabled(cm.verifyingMCP)
+                }
+
+                if cm.verifyingMCP {
+                    StatusLine(kind: .busy, text: "Verifying MCP…")
+                } else if let result = verification {
+                    StatusLine(kind: result.ok ? .ok : .bad,
+                               text: result.ok ? "Stdio handshake passed" : (result.error ?? "MCP verification failed"))
+                }
+
                 VStack(alignment: .leading, spacing: Space.s) {
                     HStack {
                         TactileSegmentedControl(
@@ -941,13 +987,20 @@ private struct MCPSetupSection: View {
                                         }
                                     }
                                 }
-                                if activeTool.name == "alloy_status", let out = cm.mcpVerify?.statusOutput, !out.isEmpty {
-                                    SyntaxCodeBlock(code: String(out.prefix(900)), language: "json")
-                                        .padding(.top, Space.xs)
+                                if activeTool.name == "alloy_status" {
+                                    Button("Run alloy_status") { cm.runVerifyMCP(app: app) }
+                                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                                        .accessibilityIdentifier(AccessibilityID.connectMcpRunStatusBtn)
+                                        .disabled(cm.verifyingMCP)
+                                    if let output = verification?.statusOutput, !output.isEmpty {
+                                        SyntaxCodeBlock(code: String(output.prefix(900)), language: "json")
+                                            .padding(.top, Space.xs)
+                                    }
                                 }
                             }
                         }
                     } else {
+                        Text(snippet.targetPath).font(Typo.monoCaption).foregroundStyle(Palette.text2)
                         SyntaxCodeBlock(code: snippet.text, language: snippet.language)
                     }
                 }
@@ -997,7 +1050,7 @@ private struct MCPSetupSection: View {
                     ])
                 ])
             ])
-            return ("Copy OpenCode JSON", "~/.config/opencode/opencode.json", "json", obj.prettyString)
+            return ("Copy MCP JSON", "~/.config/opencode/opencode.json", "json", obj.prettyString)
         case .t3, .pi:
             let obj: JSONValue = .object([
                 "mcpServers": .object([

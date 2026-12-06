@@ -60,11 +60,16 @@ enum PaletteScope: Equatable {
     case all, models
 }
 
-struct PaletteItem: Identifiable {
+private struct PaletteItem: Identifiable {
+    enum Section: String, CaseIterable {
+        case models = "Models"
+        case commands = "Commands"
+    }
+
     let id: String
-    let section: String
+    let section: Section
     let title: String
-    let subtitle: String
+    var subtitle: String? = nil
     let symbol: String
     let keywords: String
     let action: @MainActor () -> Void
@@ -73,26 +78,28 @@ struct PaletteItem: Identifiable {
 struct CommandPalette: View {
     @Environment(AppModel.self) private var app
     @State private var query = ""
-    @State private var selectedIndex = 0
-    @State private var hoveredIndex: Int?
+    @State private var selectedID: String?
+    @State private var hoveredID: String?
+    @State private var keyMonitor: Any?
     @FocusState private var focused: Bool
 
     var body: some View {
         let items = filteredItems
         ZStack {
-            Color.black.opacity(0.26)
+            Color.black.opacity(0.45)
                 .ignoresSafeArea()
                 .onTapGesture { app.showPalette = false }
 
             VStack(spacing: 0) {
                 HStack(spacing: Space.s) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Palette.text2)
-                    TextField("Select model, open Chat, Connect, or Add model…", text: $query)
+                    TextField(app.paletteScope == .all ? "Search commands and models…" : "Choose a model…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.body)
                         .focused($focused)
                         .accessibilityIdentifier(AccessibilityID.commandPaletteSearch)
                         .onSubmit { runSelected() }
+                        .onExitCommand { app.showPalette = false }
                     Button("Esc") { app.showPalette = false }
                         .buttonStyle(.plain)
                         .font(Typo.monoCaption)
@@ -110,44 +117,26 @@ struct CommandPalette: View {
                             if items.isEmpty {
                                 Text("No matches").font(.callout).foregroundStyle(Palette.text2).padding(Space.l)
                             } else {
-                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                    Button { execute(item) } label: {
-                                        HStack(spacing: Space.s) {
-                                            Image(systemName: item.symbol)
-                                                .foregroundStyle(idx == selectedIndex ? Palette.accent : Palette.text2)
-                                                .frame(width: 18)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(item.title).font(.callout.weight(.medium))
-                                                if !item.subtitle.isEmpty {
-                                                    Text(item.subtitle).font(Typo.monoCaption).foregroundStyle(Palette.text2)
-                                                }
-                                            }
-                                            Spacer()
-                                            Text(item.section).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                                ForEach(PaletteItem.Section.allCases, id: \.self) { section in
+                                    let matches = items.filter { $0.section == section }
+                                    if !matches.isEmpty {
+                                        Text(section.rawValue)
+                                            .sectionLabelStyle()
+                                            .accessibilityAddTraits(.isHeader)
+                                            .padding(.horizontal, Space.m)
+                                            .padding(.vertical, Space.xs)
+                                        ForEach(matches) { item in
+                                            resultRow(item)
                                         }
-                                        .padding(.horizontal, Space.m)
-                                        .padding(.vertical, Space.s)
-                                        .background(
-                                            idx == selectedIndex
-                                                ? Palette.fill
-                                                : (hoveredIndex == idx ? Palette.hoverFill : Color.clear),
-                                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                                        )
-                                        .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .id(item.id)
-                                    .onHover { hoveredIndex = $0 ? idx : (hoveredIndex == idx ? nil : hoveredIndex) }
                                 }
                             }
                         }
                         .padding(Space.s)
                     }
                     .frame(maxHeight: 340)
-                    .onChange(of: selectedIndex) { _, newIdx in
-                        if items.indices.contains(newIdx) {
-                            proxy.scrollTo(items[newIdx].id, anchor: .center)
-                        }
+                    .onChange(of: selectedID) { _, id in
+                        if let id { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
             }
@@ -157,19 +146,90 @@ struct CommandPalette: View {
             .frame(maxHeight: .infinity, alignment: .top)
         }
         .onKeyPress(.downArrow) {
-            if !items.isEmpty { selectedIndex = min(selectedIndex + 1, items.count - 1) }
+            moveSelection(by: 1, items: items)
             return .handled
         }
         .onKeyPress(.upArrow) {
-            if !items.isEmpty { selectedIndex = max(selectedIndex - 1, 0) }
+            moveSelection(by: -1, items: items)
             return .handled
         }
         .onKeyPress(.escape) {
             app.showPalette = false
             return .handled
         }
-        .onAppear { selectedIndex = 0; focused = true }
-        .onChange(of: query) { _, _ in selectedIndex = 0 }
+        .onAppear {
+            selectedID = items.first?.id
+            DispatchQueue.main.async { focused = true }
+            if let existing = keyMonitor {
+                NSEvent.removeMonitor(existing)
+                keyMonitor = nil
+            }
+            let targetWindow = NSApp.mainWindow ?? NSApp.keyWindow
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                guard app.showPalette,
+                      (targetWindow == nil || event.window == targetWindow || event.window == NSApp.mainWindow) else {
+                    return event
+                }
+                switch event.keyCode {
+                case 53: // Escape
+                    app.showPalette = false
+                    return nil
+                case 125: // Down arrow
+                    moveSelection(by: 1, items: filteredItems)
+                    return nil
+                case 126: // Up arrow
+                    moveSelection(by: -1, items: filteredItems)
+                    return nil
+                default:
+                    return event
+                }
+            }
+        }
+        .onDisappear {
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyMonitor = nil
+            }
+        }
+        .onChange(of: query) { _, _ in selectedID = items.first?.id }
+        .onChange(of: app.paletteScope) { _, _ in selectedID = items.first?.id }
+    }
+
+    private func resultRow(_ item: PaletteItem) -> some View {
+        let isSelected = selectedID == item.id
+        return Button { execute(item) } label: {
+            HStack(spacing: Space.s) {
+                Image(systemName: item.symbol)
+                    .foregroundStyle(isSelected ? Palette.accent : Palette.text2)
+                    .frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.title).font(.callout.weight(.medium))
+                    if let subtitle = item.subtitle {
+                        Text(subtitle).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+            .background(
+                isSelected ? Palette.fill : (hoveredID == item.id ? Palette.hoverFill : Color.clear),
+                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(item.id)
+        .onHover { hoveredID = $0 ? item.id : (hoveredID == item.id ? nil : hoveredID) }
+    }
+
+    private func moveSelection(by offset: Int, items: [PaletteItem]) {
+        guard !items.isEmpty else { return }
+        if let index = items.firstIndex(where: { $0.id == selectedID }) {
+            selectedID = items[min(max(index + offset, 0), items.count - 1)].id
+        } else {
+            selectedID = (offset > 0 ? items.first : items.last)?.id
+        }
     }
 
     private var allItems: [PaletteItem] {
@@ -178,11 +238,11 @@ struct CommandPalette: View {
         // Picking a model selects it in place when in Chat/Connect (zero surprise navigation or auto-load!)
         for m in app.telemetry.models {
             list.append(PaletteItem(
-                id: "model:\(m.id)", section: "Model",
-                title: "\(m.alias) · \(m.id)",
-                subtitle: "\(m.loaded ? "Loaded" : "Not loaded") · \(m.displaySize)" + (m.isDefault ? " · Default" : ""),
+                id: "model:\(m.id)", section: .models,
+                title: m.alias,
+                subtitle: m.alias == m.id ? nil : m.id,
                 symbol: m.loaded ? "circle.fill" : "circle",
-                keywords: "\(m.alias) \(m.id) model",
+                keywords: "model \(m.loaded ? "loaded" : "not loaded") \(m.displaySize) \(m.isDefault ? "default" : "")",
                 action: { app.selectModel(m.id, navigateToModels: app.destination == .serve) }
             ))
         }
@@ -190,27 +250,30 @@ struct CommandPalette: View {
         if app.paletteScope == .all {
             if app.phase.isRunning {
                 list.append(
-                    PaletteItem(id: "act:add", section: "Library", title: "Add model from Hugging Face…", subtitle: "Hardware-fit filtered MLX browser",
-                                symbol: "plus.circle", keywords: "add hf huggingface download mount", action: { app.showModelBrowser = true })
+                    PaletteItem(id: "act:add", section: .commands, title: "Add model from Hugging Face…",
+                                symbol: "plus.circle", keywords: "add hf huggingface download mount hardware-fit filtered MLX browser",
+                                action: { app.showModelBrowser = true })
                 )
             }
             list.append(contentsOf: [
-                PaletteItem(id: "act:chat", section: "Go", title: "Open Chat", subtitle: "Test the selected model",
-                            symbol: "text.bubble", keywords: "chat prompt test", action: { app.open(.playground) }),
-                PaletteItem(id: "act:settings", section: "Model", title: "Model Settings…", subtitle: "Edit speculative, PLE, context, and sampling",
-                            symbol: "slider.horizontal.3", keywords: "tweaks settings", action: { app.showModelSettings = true }),
-                PaletteItem(id: "act:tpl", section: "Model", title: "Inspect Rendered Prompt…", subtitle: "View tokenizer source & token ID parity",
-                            symbol: "curlybraces.square", keywords: "template token inspect", action: { app.showTemplateInspector = true }),
-                PaletteItem(id: "act:diag", section: "Diagnostics", title: "Performance & Benchmarks…", subtitle: "Speed Check, oMLX Bench, History, Logs",
-                            symbol: "speedometer", keywords: "speed bench diagnostics logs cache", action: { app.showDiagnostics = true }),
+                PaletteItem(id: "act:chat", section: .commands, title: "Open Chat",
+                            symbol: "text.bubble", keywords: "chat prompt test selected model", action: { app.open(.playground) }),
+                PaletteItem(id: "act:settings", section: .commands, title: "Model Settings…",
+                            symbol: "slider.horizontal.3", keywords: "tweaks settings speculative PLE context sampling",
+                            action: { app.showModelSettings = true }),
+                PaletteItem(id: "act:tpl", section: .commands, title: "Inspect Rendered Prompt…",
+                            symbol: "curlybraces.square", keywords: "template token inspect tokenizer source parity",
+                            action: { app.showTemplateInspector = true }),
+                PaletteItem(id: "act:diag", section: .commands, title: "Performance & Benchmarks…",
+                            symbol: "speedometer", keywords: "speed check oMLX bench history diagnostics logs cache",
+                            action: { app.openDiagnostics() }),
             ])
 
             for tab in ConnectClientTab.allCases {
                 list.append(PaletteItem(
-                    id: "client:\(tab.rawValue)", section: "Connect", title: "Connect \(tab.label) & MCP",
-                    subtitle: "Use selected model or set up Alloy MCP tools",
+                    id: "client:\(tab.rawValue)", section: .commands, title: "Connect \(tab.label) & MCP",
                     symbol: "point.3.connected.trianglepath.dotted",
-                    keywords: "\(tab.rawValue) \(tab.label) connect mcp harness",
+                    keywords: "\(tab.rawValue) \(tab.label) connect mcp harness selected model Alloy tools",
                     action: {
                         app.connect.selectedTab = tab
                         app.open(.connect)
@@ -225,18 +288,20 @@ struct CommandPalette: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if q.isEmpty {
             let recents = app.recentPaletteItems
-            return allItems.sorted { (recents.firstIndex(of: $0.id) ?? Int.max) < (recents.firstIndex(of: $1.id) ?? Int.max) }
+            return allItems.sorted {
+                if $0.section != $1.section { return $0.section == .models }
+                return (recents.firstIndex(of: $0.id) ?? Int.max) < (recents.firstIndex(of: $1.id) ?? Int.max)
+            }
         }
         return allItems.filter { item in
-            let hay = "\(item.title) \(item.subtitle) \(item.keywords)".lowercased()
+            let hay = "\(item.title) \(item.subtitle ?? "") \(item.keywords)".lowercased()
             return q.split(separator: " ").allSatisfy { hay.contains($0) }
         }
     }
 
     private func runSelected() {
-        let items = filteredItems
-        guard items.indices.contains(selectedIndex) else { return }
-        execute(items[selectedIndex])
+        guard let selectedID, let item = filteredItems.first(where: { $0.id == selectedID }) else { return }
+        execute(item)
     }
 
     private func execute(_ item: PaletteItem) {
