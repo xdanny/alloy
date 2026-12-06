@@ -13,7 +13,8 @@ nonisolated enum TweakSchema {
 
     /// Keys Tweaks edits directly.
     static let editableKeys: [String] = [
-        "mtp_enabled", "mtp_fixed_depth", "dflash_enabled", "dflash_draft_model", "dflash_block_size",
+        "mtp_enabled", "mtp_fixed_depth", "mtp_adaptive_max_depth",
+        "dflash_enabled", "dflash_draft_model", "dflash_block_size",
         "dflash_draft_window_size", "dflash_draft_quant_enabled", "dflash_draft_quant_weight_bits", "dflash_verify_mode",
         "max_context_window", "qwen4_ple_ssd_offload", "turboquant_kv_enabled", "turboquant_kv_scheme", "turboquant_kv_bits",
         "a8_prefill_enabled", "a8_prefill_min_tokens", "enable_thinking", "thinking_budget_enabled", "thinking_budget_tokens",
@@ -24,9 +25,11 @@ nonisolated enum TweakSchema {
     static let templateKeys: [String] = ["preserve_thinking", "cache_reasoning_output", "chat_template_kwargs", "trust_remote_code", "enable_thinking"]
 
     static let labels: [String: String] = [
-        "mtp_enabled": "MTP", "mtp_fixed_depth": "MTP depth", "dflash_enabled": "DFlash2",
+        "mtp_enabled": "MTP", "mtp_fixed_depth": "MTP depth", "mtp_adaptive_max_depth": "MTP max depth",
+        "dflash_enabled": "DFlash2",
         "dflash_draft_model": "Draft model", "dflash_block_size": "Block size", "dflash_draft_window_size": "Draft window",
         "dflash_draft_quant_enabled": "Draft quant", "dflash_draft_quant_weight_bits": "Draft bits",
+        "dflash_draft_quant_group_size": "Draft group size",
         "dflash_verify_mode": "Verify mode", "max_context_window": "Context", "qwen4_ple_ssd_offload": "PLE SSD offload",
         "turboquant_kv_enabled": "KV compression", "turboquant_kv_scheme": "KV scheme", "turboquant_kv_bits": "KV bits",
         "a8_prefill_enabled": "A8 prefill", "a8_prefill_min_tokens": "A8 threshold", "enable_thinking": "Thinking",
@@ -41,7 +44,19 @@ nonisolated enum TweakSchema {
 
     static let contextDetents: [Int] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
     static let a8Thresholds: [Int] = [2048, 4096, 8192]
-    static let verifyModes = ["dflash", "adaptive", "greedy"]
+    static let verifyModes = ["adaptive", "dflash", "greedy"]
+    static let dflashBlockOptions: [Int] = [2, 4, 6, 8]
+    static let mtpAdaptiveMaxOptions: [Int] = [0, 2, 3, 4, 6] // 0 = server Auto
+    static let dflashWindowOptions: [Int] = [0, 1024, 2048, 4096, 8192] // 0 = server Auto
+
+    static func affectsPerformance(_ key: String) -> Bool {
+        key.hasPrefix("dflash_")
+            || key.hasPrefix("mtp_")
+            || key == "qwen4_ple_ssd_offload"
+            || key == "a8_prefill_enabled"
+            || key == "a8_prefill_min_tokens"
+            || key.hasPrefix("turboquant_")
+    }
 
     /// Compact human summary of a diff, e.g. `DFlash2 block 16→8, KV off`.
     static func summarize(_ diff: [String: (JSONValue?, JSONValue?)]) -> String {

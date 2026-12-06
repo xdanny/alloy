@@ -375,33 +375,54 @@ struct TactileSegmentedControl<T: Hashable>: View {
     @Binding var selection: T
     let options: [(value: T, label: String)]
     var tint: Color = Palette.text
+    var isDisabled: (T) -> Bool = { _ in false }
+    var helpText: (T) -> String? = { _ in nil }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @Namespace private var slideNS
 
-    init(selection: Binding<T>, options: [(value: T, label: String)], tint: Color = Palette.text) {
+    init(
+        selection: Binding<T>,
+        options: [(value: T, label: String)],
+        tint: Color = Palette.text,
+        isDisabled: @escaping (T) -> Bool = { _ in false },
+        helpText: @escaping (T) -> String? = { _ in nil }
+    ) {
         self._selection = selection
         self.options = options
         self.tint = tint
+        self.isDisabled = isDisabled
+        self.helpText = helpText
     }
 
-    init(options: [T], selection: Binding<T>, tint: Color = Palette.text, label: (T) -> String) {
+    init(
+        options: [T],
+        selection: Binding<T>,
+        tint: Color = Palette.text,
+        isDisabled: @escaping (T) -> Bool = { _ in false },
+        helpText: @escaping (T) -> String? = { _ in nil },
+        label: (T) -> String
+    ) {
         self._selection = selection
         self.options = options.map { (value: $0, label: label($0)) }
         self.tint = tint
+        self.isDisabled = isDisabled
+        self.helpText = helpText
     }
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.value) { opt in
                 let active = selection == opt.value
+                let disabled = isDisabled(opt.value)
                 Button {
+                    guard !disabled else { return }
                     if reduceMotion { selection = opt.value }
                     else { withAnimation(.snappy(duration: 0.18)) { selection = opt.value } }
                 } label: {
                     Text(opt.label)
                         .font(.caption.weight(active ? .semibold : .medium))
-                        .foregroundStyle(active ? Palette.text : Palette.text2)
+                        .foregroundStyle(active ? Palette.text : (disabled ? Palette.text3.opacity(0.55) : Palette.text2))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background {
@@ -419,6 +440,8 @@ struct TactileSegmentedControl<T: Hashable>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(disabled)
+                .help(helpText(opt.value) ?? "")
             }
         }
         .padding(3)

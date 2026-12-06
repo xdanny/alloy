@@ -74,6 +74,7 @@ final class AppModel {
     private(set) var bridgeInfo: BridgeInfo?
     private(set) var bridgeError: String?
     private(set) var presets: [StudioPreset] = []
+    private(set) var draftScanTick: Int = 0
     private(set) var spawnedGuard: Double?
     private(set) var spawnedAt: Date?
     private var startTask: Task<Void, Never>?
@@ -140,10 +141,23 @@ final class AppModel {
     var draftsDir: String { bridgeInfo?.draftsDir ?? "\(NSHomeDirectory())/.omlx/drafts" }
 
     var drafts: [DraftModel] {
-        if let d = bridgeInfo?.drafts, !d.isEmpty { return d }
+        _ = draftScanTick
         let dir = draftsDir
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
-        return names.sorted().filter { !$0.hasPrefix(".") }.map { DraftModel(slug: $0, path: "\(dir)/\($0)") }
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
+        let diskDrafts = names.sorted().compactMap { name -> DraftModel? in
+            guard !name.hasPrefix(".") else { return nil }
+            let path = "\(dir)/\(name)"
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            return DraftModel(slug: name, path: path)
+        }
+        if !diskDrafts.isEmpty { return diskDrafts }
+        return bridgeInfo?.drafts ?? []
+    }
+
+    func refreshDrafts() {
+        draftScanTick &+= 1
     }
 
     private func updatePollMode() {

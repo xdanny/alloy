@@ -79,12 +79,52 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
     var dflashQuantBits: Int? {
         (setting("dflash_draft_quant_enabled")?.bool ?? false) ? setting("dflash_draft_quant_weight_bits")?.int : nil
     }
+    var dflashBlockSize: Int? { setting("dflash_block_size")?.int }
+    var dflashVerifyMode: String? { setting("dflash_verify_mode")?.string }
+    var dflashDraftWindowSize: Int? { setting("dflash_draft_window_size")?.int }
     var mtpDepth: Int? { setting("mtp_fixed_depth")?.int }
+    var mtpAdaptiveMaxDepth: Int? { setting("mtp_adaptive_max_depth")?.int }
     var pleSSD: Bool { setting("qwen4_ple_ssd_offload")?.bool ?? false }
     var kvCompressed: Bool { setting("turboquant_kv_enabled")?.bool ?? false }
     var kvScheme: String? { setting("turboquant_kv_scheme")?.string }
     var trustRemoteCode: Bool { setting("trust_remote_code")?.bool ?? false }
     var draftModel: String? { setting("dflash_draft_model")?.string }
+
+    /// Concise human-readable summary of saved speculative settings for strips and tables.
+    var speculativeSummary: String {
+        Self.speculativeSummary(from: settings)
+    }
+
+    static func speculativeSummary(from settings: [String: JSONValue]) -> String {
+        let dflashOn = settings["dflash_enabled"]?.bool ?? false
+        if dflashOn {
+            var parts = ["DFlash2"]
+            if settings["dflash_draft_quant_enabled"]?.bool ?? false,
+               let bits = settings["dflash_draft_quant_weight_bits"]?.int {
+                parts.append("Q\(bits)")
+            } else if settings["dflash_draft_quant_enabled"]?.bool == false {
+                parts.append("FP16")
+            }
+            if let verify = settings["dflash_verify_mode"]?.string {
+                parts.append(verify == "dflash" ? "Full" : verify.capitalized)
+            }
+            if let block = settings["dflash_block_size"]?.int {
+                parts.append("b\(block)")
+            }
+            return parts.joined(separator: " ")
+        }
+        let mtpOn = settings["mtp_enabled"]?.bool ?? false
+        if mtpOn {
+            if let depth = settings["mtp_fixed_depth"]?.int {
+                return "MTP d\(depth)"
+            }
+            if let maxD = settings["mtp_adaptive_max_depth"]?.int {
+                return "MTP auto≤\(maxD)"
+            }
+            return "MTP auto"
+        }
+        return "Off"
+    }
 
     /// Estimated unified RAM footprint for the active PLE mode (uses actualSize when loaded,
     /// pleMmapBytes when PLE SSD offload is active, otherwise estimatedSize).
