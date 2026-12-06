@@ -1,0 +1,30 @@
+{
+  "codex-64gb": {
+    "settings": {
+      "cache": {"enabled": true, "hot_cache_only": false, "hot_cache_max_size": "4GB", "hot_cache_write_through": true}
+    },
+    "args": ["--hot-cache-max-size", "4GB", "--hot-cache-write-through", "--paged-ssd-cache-max-size", "64GB"],
+    "model_profile": "64gb",
+    "default_memory_guard_gb": 48
+  },
+  "codex-36gb": {
+    "settings": {
+      "cache": {"enabled": true, "hot_cache_only": false, "hot_cache_max_size": "2GB", "hot_cache_write_through": true}
+    },
+    "args": ["--hot-cache-max-size", "2GB", "--hot-cache-write-through", "--paged-ssd-cache-max-size", "32GB"],
+    "model_profile": "36gb",
+    "default_memory_guard_gb": 27
+  },
+  "bench-nocache": {
+    "settings": {
+      "cache": {"enabled": false, "hot_cache_only": false, "hot_cache_max_size": "0", "hot_cache_write_through": false}
+    },
+    "args": ["--no-cache", "--hot-cache-max-size", "0"]
+  },
+  "bench-ssd-only": {
+    "settings": {
+      "cache": {"enabled": true, "hot_cache_only": false, "hot_cache_max_size": "0", "hot_cache_write_through": false}
+    },
+    "args": ["--hot-cache-max-size", "0", "--paged-ssd-cache-max-size", "64GB"]
+  }
+}

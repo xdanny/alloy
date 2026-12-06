@@ -1,0 +1,38 @@
+diff --git a/src/parser.ts b/src/parser.ts
+index f07c6ef..8a55dd7 100644
+--- a/src/parser.ts
++++ b/src/parser.ts
+@@ -5,11 +5,12 @@ export class NdjsonParser {
+   #splitter = new LineSplitter();
+ 
+   push(bytes: Uint8Array): unknown[] {
+-    return this.#records(this.#splitter.push(this.#decoder.decode(bytes)));
++    return this.#records(this.#splitter.push(this.#decoder.decode(bytes, { stream: true })));
+   }
+ 
+   flush(): unknown[] {
+-    return this.#records(this.#splitter.flush());
++    const complete = this.#splitter.push(this.#decoder.decode());
++    return this.#records([...complete, ...this.#splitter.flush()]);
+   }
+ 
+   #records(lines: string[]): unknown[] {
+diff --git a/src/splitter.ts b/src/splitter.ts
+index 9050fc4..3d9c48f 100644
+--- a/src/splitter.ts
++++ b/src/splitter.ts
+@@ -4,11 +4,12 @@ export class LineSplitter {
+   push(text: string): string[] {
+     const lines = (this.#pending + text).split("\n");
+     this.#pending = lines.pop() ?? "";
+-    return lines;
++    return lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
+   }
+ 
+   flush(): string[] {
++    const tail = this.#pending;
+     this.#pending = "";
+-    return [];
++    return tail ? [tail] : [];
+   }
+ }

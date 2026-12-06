@@ -1,0 +1,62 @@
+{
+  "defaults": {
+    "max_context_window": 1048576,
+    "is_pinned": false,
+    "force_sampling": false,
+    "trust_remote_code": false,
+    "qwen4_ple_ssd_offload": true,
+    "mtp_enabled": false,
+    "mtp_fixed_depth": null,
+    "dflash_enabled": false,
+    "dflash_draft_model": null,
+    "dflash_draft_quant_enabled": true,
+    "dflash_draft_quant_weight_bits": 4,
+    "dflash_verify_mode": "dflash",
+    "a8_prefill_enabled": false,
+    "a8_prefill_min_tokens": 4096,
+    "qwen35_ane_prefill_enabled": false,
+    "turboquant_kv_enabled": true,
+    "turboquant_kv_scheme": "affine8",
+    "turboquant_kv_bits": 8,
+    "thinking_budget_enabled": false
+  },
+  "models": {
+    "qwen4-35b-oq5e-mtp": {
+      "trust_remote_code": true,
+      "qwen4_ple_ssd_offload": true,
+      "dflash_enabled": true,
+      "dflash_draft_model": "qwen4-35b-dflash2",
+      "a8_prefill_enabled": true,
+      "turboquant_kv_enabled": true
+    },
+    "qwen4-35b-oq4e-mtp": {
+      "trust_remote_code": true,
+      "qwen4_ple_ssd_offload": true,
+      "dflash_enabled": true,
+      "dflash_draft_model": "qwen4-35b-dflash2",
+      "a8_prefill_enabled": true,
+      "turboquant_kv_enabled": true
+    },
+    "qwen4-35b-unsloth-4bit": {
+      "qwen4_ple_ssd_offload": true,
+      "dflash_enabled": true,
+      "dflash_draft_model": "qwen4-35b-dflash2",
+      "a8_prefill_enabled": true,
+      "turboquant_kv_enabled": true
+    },
+    "inkling-2-mini-oq4e-mtp": {
+      "qwen4_ple_ssd_offload": false,
+      "dflash_enabled": true,
+      "dflash_draft_model": "inkling-2-mini-dflash2",
+      "dflash_verify_mode": "adaptive",
+      "turboquant_kv_enabled": false
+    },
+    "qwen3.5-35b-optiq-4bit": {
+      "max_context_window": 262144,
+      "qwen4_ple_ssd_offload": false,
+      "mtp_enabled": true,
+      "a8_prefill_enabled": true,
+      "turboquant_kv_enabled": false
+    }
+  }
+}
