@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+/bench/coding/.cache/
+
+# Raw runs contain session logs and machine-local metadata.
+# This includes the full, thinking, Inkling budget, precheck, and sweep runs.
+/results/*
+!/results/m5pro-64gb/
+/results/m5pro-64gb/*
+!/results/m5pro-64gb/summary.json
+!/results/m5pro-64gb/SUMMARY.md
+!/results/m5pro-64gb/dflash2_speedup.json
