@@ -42,8 +42,8 @@ struct RootView: View {
         .sheet(isPresented: $app.showTemplateInspector) {
             TemplateInspectorSheet().environment(app)
         }
-        .sheet(isPresented: $app.showDiagnostics) {
-            DiagnosticsSheet().environment(app)
+        .sheet(isPresented: $app.showDiagnostics, onDismiss: { app.diagnosticsInitialTab = "speed" }) {
+            DiagnosticsSheet(initialTab: app.diagnosticsInitialTab).environment(app)
         }
         .onAppear {
             app.windowVisible = true
@@ -79,10 +79,11 @@ private struct Sidebar: View {
     @State private var hoveredID: String?
 
     var body: some View {
+        let t = app.telemetry
         let selectedID = app.effectiveSelectedModelID
-        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
-        let loadedSum = app.telemetry.loadedModels.reduce(Int64(0)) { $0 + $1.estimatedRamBytes }
-        let footerMemory = max(app.telemetry.modelMemory, loadedSum)
+        let guardBytes = t.guardBytes > 0 ? t.guardBytes : SystemSampler.metalCap
+        let loadedSum = t.loadedModels.reduce(Int64(0)) { $0 + $1.estimatedRamBytes }
+        let footerMemory = max(t.modelMemory, loadedSum)
 
         VStack(spacing: 0) {
             // 1. Top 3 Canonical Destinations (⌘1–⌘3) — starts immediately like native macOS / Linear / OrbStack
@@ -100,8 +101,8 @@ private struct Sidebar: View {
             // 2. Model Library Header with pinned + Discover action (⇧⌘A)
             HStack(spacing: 6) {
                 Text("Library").sectionLabelStyle()
-                if !app.telemetry.models.isEmpty {
-                    Text("\(app.telemetry.loadedModels.count)/\(app.telemetry.models.count)")
+                if !t.models.isEmpty {
+                    Text("\(t.loadedModels.count) of \(t.models.count) loaded")
                         .font(Typo.monoCaption.monospacedDigit())
                         .foregroundStyle(Palette.text3)
                 }
@@ -121,9 +122,9 @@ private struct Sidebar: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier(AccessibilityID.sidebarAddModel)
                 .accessibilityLabel("Discover models")
-                .help("Discover models on Hugging Face (⇧⌘A)")
                 .onHover { hoveredID = $0 ? "__add__" : (hoveredID == "__add__" ? nil : hoveredID) }
                 .disabled(!app.phase.isRunning)
+                .help(app.phase.isRunning ? "Discover models on Hugging Face (⇧⌘A)" : "Start the server to discover models")
             }
             .padding(.leading, Space.s + 10)
             .padding(.trailing, Space.s + 4)
@@ -132,7 +133,7 @@ private struct Sidebar: View {
 
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(app.telemetry.models) { m in
+                    ForEach(t.models) { m in
                         sidebarModelRow(m, isSelected: selectedID == m.id)
                     }
                 }
@@ -145,7 +146,7 @@ private struct Sidebar: View {
             // 3. Slim single-line memory bar footer (no competing circular ring)
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text("Memory")
+                    Text("oMLX RAM")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Palette.text2)
                     Spacer()
@@ -154,6 +155,7 @@ private struct Sidebar: View {
                         .foregroundStyle(Palette.text)
                         .contentTransition(.numericText())
                 }
+                .help("oMLX model memory vs \(Fmt.gibString(guardBytes, decimals: 0)) GiB server cap (excludes macOS & other apps)")
                 GeometryReader { geo in
                     let frac = min(1.0, max(0.0, Double(footerMemory) / max(Double(guardBytes), 1)))
                     ZStack(alignment: .leading) {

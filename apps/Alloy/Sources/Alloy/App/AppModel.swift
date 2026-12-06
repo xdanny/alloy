@@ -45,6 +45,7 @@ final class AppModel {
     var showModelSettings = false
     var showTemplateInspector = false
     var showDiagnostics = false
+    var diagnosticsInitialTab = "speed"
     var paletteScope: PaletteScope = .all
     var confirmation: PendingConfirmation?
     var windowVisible = true { didSet { updatePollMode() } }
@@ -70,6 +71,11 @@ final class AppModel {
         showModelSettings = true
     }
 
+    func openDiagnostics(tab: String = "speed") {
+        diagnosticsInitialTab = tab
+        showDiagnostics = true
+    }
+
     // Bridge data
     private(set) var bridgeInfo: BridgeInfo?
     private(set) var bridgeError: String?
@@ -77,7 +83,11 @@ final class AppModel {
     private(set) var draftScanTick: Int = 0
     private(set) var spawnedGuard: Double?
     private(set) var spawnedAt: Date?
+    private(set) var endpointGeneration: Int = 0
+    private var startAttemptID: Int = 0
+    private var supervisedStartAttemptID: Int?
     private var startTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
     private var startWatchdog: Task<Void, Never>?
     private var autoSyncTask: Task<Void, Never>?
     private var started = false
@@ -99,7 +109,7 @@ final class AppModel {
         supervisor = ServerSupervisor(
             onOutput: { text, isErr in Task { @MainActor in log.append(chunk: text, stderr: isErr) } },
             onExit: { [weak self] exit in Task { @MainActor in self?.handleSupervisorExit(exit) } },
-            onSpawn: { [weak self] pid in Task { @MainActor in self?.telemetry.childPID = pid } })
+            onSpawn: { [weak self] pid in Task { @MainActor in await self?.handleSupervisorSpawn(pid) } })
     }
 
     // MARK: Startup
@@ -115,12 +125,19 @@ final class AppModel {
     }
 
     func applyConnectionSettings() {
+        endpointGeneration &+= 1
+        let generation = endpointGeneration
         settings.port = StudioSettings.clampPort(settings.port)
         let url = settings.rootURL
         let key = settings.apiKey
+        startWatchdog?.cancel()
+        speedCheck.cancel()
+        playground.handleEndpointChange()
         telemetry.resetConnection()
         Task {
+            guard generation == endpointGeneration else { return }
             await client.configure(baseURL: url, apiKey: key)
+            guard generation == endpointGeneration else { return }
             await telemetry.refreshNow()
         }
     }
@@ -183,25 +200,28 @@ final class AppModel {
             toasts.show("oMLX is already running on :\(String(settings.port)) — attached.", kind: .info)
             return
         }
+        startAttemptID &+= 1
+        let attemptID = startAttemptID
         let guardValue = guardGB ?? settings.effectiveGuardGB
         telemetry.failure = nil
         telemetry.startingSince = Date()
         let caches = settings.ramScaledCacheSizes
         log.appendSystem("starting omlx serve (guard \(Int(guardValue)) GB · hot \(caches.hot) / ssd \(caches.ssd))")
         startTask?.cancel()
+        let pendingStop = stopTask
         startTask = Task {
-            guard await client.isLocalHost else {
-                telemetry.startingSince = nil
+            await pendingStop?.value
+            guard attemptID == startAttemptID, !Task.isCancelled else { return }
+            if await !client.isLocalHost {
                 let ep = await client.endpointHostPort
+                guard attemptID == startAttemptID, !Task.isCancelled else { return }
+                telemetry.startingSince = nil
                 toasts.show("Cannot spawn a local server while connected to remote host \(ep).", kind: .warning)
                 return
             }
             let targetPort = await client.endpointPort
             let env = await ShellEnvironment.shared.environment()
-            guard !Task.isCancelled else {
-                telemetry.startingSince = nil
-                return
-            }
+            guard attemptID == startAttemptID, !Task.isCancelled else { return }
             guard let omlxBin = ServerSupervisor.resolveOMLXBinary(preferred: bridgeInfo?.omlxBin, environment: env) else {
                 telemetry.startingSince = nil
                 let msg = "oMLX binary not found. Run `alloy setup --no-download` to install it."
@@ -225,16 +245,14 @@ final class AppModel {
                 environment: env
             )
             do {
+                supervisedStartAttemptID = attemptID
                 try await supervisor.start(config)
-                guard !Task.isCancelled else {
-                    await supervisor.stop()
-                    telemetry.startingSince = nil
-                    return
-                }
+                guard attemptID == startAttemptID, !Task.isCancelled else { return }
                 spawnedGuard = guardValue
                 spawnedAt = Date()
                 armStartWatchdog()
             } catch {
+                guard attemptID == startAttemptID, !Task.isCancelled else { return }
                 telemetry.startingSince = nil
                 telemetry.failure = (error.localizedDescription, nil)
                 toasts.show(error.localizedDescription, kind: .error)
@@ -244,15 +262,18 @@ final class AppModel {
 
     private func armStartWatchdog() {
         startWatchdog?.cancel()
+        let attemptID = startAttemptID
+        let launchEndpointGen = endpointGeneration
         startWatchdog = Task { [weak self] in
             let deadline = Date().addingTimeInterval(120)
             while Date() < deadline {
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, !Task.isCancelled else { return }
+                guard let self, attemptID == self.startAttemptID, launchEndpointGen == self.endpointGeneration, !Task.isCancelled else { return }
                 if self.telemetry.health?.isHealthy == true {
                     self.telemetry.startingSince = nil
                     // Prevent oMLX from silently routing an unknown model ID to another checkpoint
                     _ = try? await self.client.putGlobalSettings(["model_fallback": .bool(false)])
+                    guard attemptID == self.startAttemptID, launchEndpointGen == self.endpointGeneration, !Task.isCancelled else { return }
                     self.toasts.show("oMLX ready · \(self.currentProfileLabel)", kind: .success, duration: .seconds(2.5))
                     await self.telemetry.refreshModels()
                     return
@@ -263,32 +284,46 @@ final class AppModel {
                 }
                 if self.telemetry.startingSince == nil { return }
             }
-            guard let self else { return }
+            guard let self, attemptID == self.startAttemptID, launchEndpointGen == self.endpointGeneration, !Task.isCancelled else { return }
             if self.telemetry.health?.status.lowercased() == "loading" { return }
             self.telemetry.startingSince = nil
             self.telemetry.failure = ("No /health response after 120 s.\n" + self.log.tail(8), nil)
-            if self.settings.showLogOnFailure { self.showDiagnostics = true }
+            if self.settings.showLogOnFailure { self.openDiagnostics(tab: "logs") }
         }
     }
 
     func stopServer() {
+        startAttemptID &+= 1
+        let attemptID = startAttemptID
         startTask?.cancel()
         startWatchdog?.cancel()
-        if telemetry.startingSince != nil {
-            telemetry.startingSince = nil
-        }
-        Task { [weak self] in
+        telemetry.startingSince = nil
+        // Let any in-flight spawn finish, then stop it before the next start can spawn.
+        let pendingStart = startTask
+        let pendingStop = stopTask
+        stopTask = Task { [weak self] in
+            await pendingStop?.value
+            await pendingStart?.value
             guard let self else { return }
-            if await supervisor.childPID != nil {
+            let stoppingChild = await supervisor.childPID != nil
+            if stoppingChild {
                 log.appendSystem("stopping (SIGTERM)")
                 await supervisor.stop()
+            }
+            telemetry.childPID = nil
+            spawnedAt = nil
+            guard attemptID == startAttemptID else { return }
+            if stoppingChild {
+                telemetry.failure = nil
             } else if let pid = telemetry.health?.pid {
                 guard await client.isLocalHost else {
                     let ep = await client.endpointHostPort
+                    guard attemptID == startAttemptID else { return }
                     toasts.show("Cannot signal remote host \(ep) — stop it on that machine.", kind: .warning)
                     return
                 }
                 let ep = await client.endpointHostPort
+                guard attemptID == startAttemptID else { return }
                 confirmation = PendingConfirmation(
                     title: "Stop external local oMLX server?",
                     message: "pid \(pid) on \(ep) was not started by Alloy. It will receive SIGTERM (then SIGKILL after 10 s). Connected clients will disconnect.",
@@ -329,20 +364,26 @@ final class AppModel {
     }
 
     func restartServer(guardGB: Double? = nil) {
+        let attemptID = startAttemptID
         Task {
-            if await supervisor.childPID != nil {
+            let hasChild = await supervisor.childPID != nil
+            guard attemptID == startAttemptID else { return }
+            if hasChild {
                 var newConfig: LaunchConfig?
                 if let guardGB, var cfg = await supervisor.config {
                     cfg.guardGB = guardGB
                     newConfig = cfg
-                    spawnedGuard = guardGB
                 }
+                guard attemptID == startAttemptID else { return }
+                if let newConfig { spawnedGuard = newConfig.guardGB }
                 log.appendSystem("restarting omlx serve")
                 telemetry.startingSince = Date()
                 do {
                     try await supervisor.restart(with: newConfig)
+                    guard attemptID == startAttemptID else { return }
                     armStartWatchdog()
                 } catch {
+                    guard attemptID == startAttemptID else { return }
                     telemetry.startingSince = nil
                     toasts.show(error.localizedDescription, kind: .error)
                 }
@@ -367,18 +408,24 @@ final class AppModel {
         if phase.isRunning || phase.isStarting { stopServer() } else { startServer() }
     }
 
+    private func handleSupervisorSpawn(_ pid: Int32) async {
+        let attemptID = startAttemptID
+        guard supervisedStartAttemptID == attemptID,
+              await supervisor.childPID == pid,
+              startAttemptID == attemptID else { return }
+        telemetry.childPID = pid
+    }
+
     private func handleSupervisorExit(_ exit: SupervisorExit) {
         switch exit {
         case .stopped:
-            telemetry.childPID = nil
-            telemetry.startingSince = nil
-            telemetry.failure = nil
-            spawnedAt = nil
             log.appendSystem("oMLX stopped")
         case .restarting:
+            guard supervisedStartAttemptID == startAttemptID else { return }
             telemetry.childPID = nil
             log.appendSystem("oMLX exited for restart — respawning")
         case .unexpected(let code):
+            guard supervisedStartAttemptID == startAttemptID else { return }
             telemetry.childPID = nil
             telemetry.startingSince = nil
             startWatchdog?.cancel()
@@ -386,9 +433,9 @@ final class AppModel {
             let tail = log.tail(6)
             telemetry.failure = ("oMLX exited with status \(code).\n\(tail)", code)
             toasts.show("oMLX exited (status \(code))", kind: .error, actionTitle: "Open Diagnostics", duration: .seconds(8)) { [weak self] in
-                self?.showDiagnostics = true
+                self?.openDiagnostics(tab: "logs")
             }
-            if settings.showLogOnFailure { showDiagnostics = true }
+            if settings.showLogOnFailure { openDiagnostics(tab: "logs") }
         }
     }
 
@@ -396,6 +443,7 @@ final class AppModel {
     func shutdown() {
         startTask?.cancel()
         startWatchdog?.cancel()
+        playground.stop()
         let pid = telemetry.childPID
         if let pid { ServerSupervisor.terminateSync(pid: pid) }
         Task {
@@ -407,38 +455,60 @@ final class AppModel {
     // MARK: Model actions
 
     func load(_ id: String) {
+        loadModel(id)
+    }
+
+    private func loadModel(_ id: String, onLoaded: (@MainActor () -> Void)? = nil) {
         guard !telemetry.busyModels.contains(id) else { return }
+        let generation = endpointGeneration
         telemetry.busyModels.insert(id)
         telemetry.loadErrors[id] = nil
         Task {
-            defer { telemetry.busyModels.remove(id) }
+            defer {
+                if generation == endpointGeneration { telemetry.busyModels.remove(id) }
+            }
+            guard generation == endpointGeneration else { return }
+            let loaded: Bool
             do {
                 try await client.load(id)
+                guard generation == endpointGeneration else { return }
+                loaded = true
                 toasts.show("Loaded \(ModelAliases.alias(for: id))", kind: .success, duration: .seconds(2.5))
-            } catch let error as OMLXError {
+            } catch {
+                guard generation == endpointGeneration else { return }
+                loaded = false
                 var message = error.localizedDescription
-                if error.status == 507 {
+                if (error as? OMLXError)?.status == 507 {
                     message = "Refused: \(message). Enable PLE SSD Offload in Model Settings or raise the Memory Limit."
                 }
                 telemetry.loadErrors[id] = message
-            } catch {
-                telemetry.loadErrors[id] = error.localizedDescription
             }
-            await telemetry.refreshNow()
+            if let onLoaded {
+                await telemetry.refreshModels()
+                if loaded, generation == endpointGeneration { onLoaded() }
+            } else {
+                await telemetry.refreshNow()
+            }
         }
     }
 
     func unload(_ id: String) {
         guard !telemetry.busyModels.contains(id) else { return }
+        let generation = endpointGeneration
         telemetry.busyModels.insert(id)
         Task {
-            defer { telemetry.busyModels.remove(id) }
+            defer {
+                if generation == endpointGeneration { telemetry.busyModels.remove(id) }
+            }
+            guard generation == endpointGeneration else { return }
             do {
                 let resp = try await client.unload(id)
+                guard generation == endpointGeneration else { return }
                 if resp["status"]?.string == "unloading" {
                     toasts.show(resp["message"]?.string ?? "Unloading after active requests abort", kind: .info)
                 }
             } catch {
+                guard generation == endpointGeneration else { return }
                 toasts.show(error.localizedDescription, kind: .error)
             }
             await telemetry.refreshNow()
@@ -566,6 +636,19 @@ final class AppModel {
 
     // MARK: Speed Check + experiments
 
+    func loadAndRunSpeedCheck(model: String? = nil) {
+        guard let id = model ?? effectiveSelectedModelID else {
+            toasts.show("No model selected", kind: .warning)
+            return
+        }
+        guard !speedCheck.isRunning, !telemetry.busyModels.contains(id) else { return }
+        if telemetry.model(id)?.loaded == true {
+            runSpeedCheck(model: id)
+        } else {
+            loadModel(id) { self.runSpeedCheck(model: id) }
+        }
+    }
+
     func runSpeedCheck(model: String? = nil, preset: String? = nil, diff: [String: [JSONValue]] = [:], summary: String? = nil) {
         guard let id = model ?? effectiveSelectedModelID else {
             toasts.show("No model selected", kind: .warning)
@@ -575,9 +658,12 @@ final class AppModel {
             toasts.show("Load \(ModelAliases.alias(for: id)) first before running a Speed Check.", kind: .warning)
             return
         }
-        showDiagnostics = true
+        openDiagnostics()
+        let generation = endpointGeneration
         Task {
-            guard let result = await speedCheck.run(client: client, telemetry: telemetry, model: id) else { return }
+            guard generation == endpointGeneration,
+                  let result = await speedCheck.run(client: client, telemetry: telemetry, model: id),
+                  generation == endpointGeneration else { return }
             if settings.autoSaveSpeedChecks {
                 saveExperiment(result, preset: preset, diff: diff, summary: summary)
             }

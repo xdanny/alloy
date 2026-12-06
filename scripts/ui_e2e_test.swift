@@ -185,7 +185,7 @@ step("2. Models screen (⌘1) renders hero cockpit, memory ring, and sidebar wit
     }
 }
 
-step("3. Chat screen (⌘2) syncs window title to 'Chat', renders starter cards & floating composer") {
+step("3. Chat screen (⌘2) syncs window title to 'Chat', renders starter cards, executor menu & floating composer") {
     sendKey("2")
     Thread.sleep(forTimeInterval: 0.7)
     let win = try mainWindow()
@@ -194,23 +194,32 @@ step("3. Chat screen (⌘2) syncs window title to 'Chat', renders starter cards 
     let nodes = walkAX(win)
     let ids = Set(nodes.map(\.id))
     try assertTrue(ids.contains("alloy.chat.composer.input") || nodes.contains(where: { $0.role == kAXTextFieldRole as String }), "Chat composer input not found")
+    try assertTrue(ids.contains("alloy.chat.composer.options"), "Chat executor / options selector not found")
 }
 
-step("4. Connect screen (⌘3) syncs window title to 'Connect', exposes all 5 harnesses & MCP card without overflow") {
+step("4. Connect screen (⌘3) syncs window title to 'Connect', exposes all 5 harnesses & expandable MCP card without overflow") {
     sendKey("3")
     Thread.sleep(forTimeInterval: 1.5)
     let win = try mainWindow()
     let winFrame = axFrame(win) ?? .zero
     let title = axString(win, kAXTitleAttribute) ?? ""
     try assertTrue(title == "Connect" || title.hasPrefix("Connect – "), "Expected window title starting with 'Connect', got '\(title)'")
-    let nodes = walkAX(win)
-    let ids = Set(nodes.map(\.id))
+    var nodes = walkAX(win)
+    var ids = Set(nodes.map(\.id))
     for tab in ["t3", "pi", "codex", "opencode", "claude"] {
         try assertTrue(ids.contains("alloy.connect.client.\(tab)"), "Missing Connect client tile for \(tab)")
     }
-    try assertTrue(ids.contains("alloy.connect.mcp.verify"), "Missing Verify MCP button")
+    try assertTrue(ids.contains("alloy.connect.mcp.card") || ids.contains("alloy.connect.mcp.inspectToggle"), "Missing Alloy MCP card")
+    if !ids.contains("alloy.connect.mcp.verify"),
+       let toggle = nodes.first(where: { $0.id == "alloy.connect.mcp.inspectToggle" }) {
+        AXUIElementPerformAction(toggle.el, kAXPressAction as CFString)
+        Thread.sleep(forTimeInterval: 0.5)
+        nodes = walkAX(win)
+        ids = Set(nodes.map(\.id))
+    }
+    try assertTrue(ids.contains("alloy.connect.mcp.verify"), "Missing Verify MCP button after expanding MCP card")
 
-    // Ensure Thinking segmented control never overflows card/window!
+    // Ensure controls never overflow card/window!
     for n in nodes where n.role == kAXButtonRole as String || n.role == kAXRadioButtonRole as String {
         if let f = n.frame, f.width > 0, f.height > 0 {
             try assertTrue(f.maxX <= winFrame.maxX + 4, "Connect control '\(n.title)' overflowed window: \(f.maxX) > \(winFrame.maxX)")

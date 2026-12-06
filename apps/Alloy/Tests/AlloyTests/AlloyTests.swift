@@ -5,6 +5,36 @@ import Testing
 @MainActor
 @Suite("Alloy Core & UI Logic Tests")
 struct AlloyTests {
+    @Test("OMLXClient encodes model IDs once and preserves the encoded base path")
+    func modelRequestPathEncoding() async throws {
+        let baseURL = try #require(URL(string: "http://127.0.0.1:8000/proxy%2Fapi/"))
+        let client = OMLXClient(baseURL: baseURL)
+        for (model, encodedID) in [("org/model", "org%2Fmodel"), ("50%", "50%25"), ("mødel", "m%C3%B8del")] {
+            let request = await client.makeRequest("POST", OMLXPaths.model(model, "load"))
+            let url = try #require(request.url)
+            let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            #expect(components.percentEncodedPath == "/proxy%2Fapi/admin/api/models/\(encodedID)/load")
+        }
+    }
+
+    @Test("Applying connection settings increments the endpoint generation")
+    func endpointGenerationIncrements() {
+        let app = AppModel()
+        #expect(app.endpointGeneration == 0)
+        app.applyConnectionSettings()
+        #expect(app.endpointGeneration == 1)
+        app.applyConnectionSettings()
+        #expect(app.endpointGeneration == 2)
+    }
+
+    @Test("Opening Diagnostics for a startup failure selects Cache & Logs")
+    func openDiagnosticsOnLogs() {
+        let app = AppModel()
+        app.openDiagnostics(tab: "logs")
+        #expect(app.diagnosticsInitialTab == "logs")
+        #expect(app.showDiagnostics)
+    }
+
     @Test("RateCalculator computes delta decode and prefill rates cleanly")
     func rateCalculatorDeltas() {
         let t0 = Date(timeIntervalSince1970: 1000)

@@ -32,12 +32,14 @@ struct StatusDot: View {
     }
 }
 
-/// Unified toolbar server status & lifecycle control (merges Ready pill + power + profile menu).
+/// Unified toolbar server status and lifecycle control.
 struct StatusPillButton: View {
     @Environment(AppModel.self) private var app
     @State private var showPopover = false
     @State private var showCustomGuard = false
     @State private var customGuard = ""
+
+    private static let readyLabel = "Server ready"
 
     var body: some View {
         let phase = app.phase
@@ -51,13 +53,14 @@ struct StatusPillButton: View {
             HStack(spacing: 6) {
                 StatusDot(phase: phase)
                 ZStack(alignment: .leading) {
-                    Text("Starting")
-                        .font(.callout.weight(.medium))
+                    Text(Self.readyLabel)
                         .hidden()
+                        .accessibilityHidden(true)
                     Text(compactLabel(phase))
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
                 }
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .fixedSize()
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Palette.text2)
@@ -163,12 +166,11 @@ struct StatusPillButton: View {
         }
     }
 
-    /// Fixed-length single-word labels so the toolbar pill never shifts width across state changes.
     private func compactLabel(_ phase: ServerPhase) -> String {
         switch phase {
         case .stopped: "Offline"
         case .starting: "Starting"
-        case .ready(idle: true), .external: "Ready"
+        case .ready(idle: true), .external: Self.readyLabel
         case .ready(idle: false): "Active"
         case .loadingModel: "Loading"
         case .benchmarking: "Bench"

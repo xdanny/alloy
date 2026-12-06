@@ -67,10 +67,28 @@ final class TweaksModel {
         }
     }
 
-    func apply(app: AppModel, runSpeedCheckAfter: Bool = false) {
+    func applyTitle(for model: ModelEntry?) -> String {
+        needsReload && model?.loaded == true ? "Apply & Reload" : "Apply"
+    }
+
+    func blockingError(app: AppModel, model: ModelEntry) -> String? {
+        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
+        return SpeculativeAdvisor.diagnostics(
+            for: model,
+            effective: { self.effective($0, model: model) },
+            drafts: app.drafts,
+            guardGB: Double(guardBytes) / Fmt.gib
+        ).first(where: { $0.severity == .error })?.message
+    }
+
+    func apply(app: AppModel, runSpeedCheckAfter: Bool = false, closeAfter: Bool = false) {
+        let t = app.telemetry
         guard let targetID = boundModelID,
-              let model = app.telemetry.model(targetID),
-              isDirty, !isApplying else { return }
+              let model = t.model(targetID),
+              isDirty, !isApplying, !model.isLoading,
+              !t.busyModels.contains(targetID),
+              blockingError(app: app, model: model) == nil else { return }
+        let startGen = app.endpointGeneration
         let patchDict = staged
         let diffSummary = TweakSchema.summarize(diffEntries(model: model))
         let wasLoaded = model.loaded
@@ -80,44 +98,55 @@ final class TweaksModel {
             $0 == "max_context_window" || $0 == "max_tokens" || $0 == "preserve_thinking"
         }
 
+        t.busyModels.insert(targetID)
         isApplying = true
         applyStatus = "Saving \(patchDict.count) setting(s)…"
         Task {
-            defer { isApplying = false; applyStatus = nil }
+            defer {
+                if app.endpointGeneration == startGen { t.busyModels.remove(targetID) }
+                isApplying = false
+                applyStatus = nil
+            }
+            guard app.endpointGeneration == startGen else { return }
+            let response: JSONValue
             do {
-                _ = try await app.client.putSettings(targetID, patch: ModelSettingsPatch(patchDict))
+                response = try await app.client.putSettings(targetID, patch: ModelSettingsPatch(patchDict))
+                guard app.endpointGeneration == startGen else { return }
                 // Clear ONLY the submitted keys that were not edited again while saving!
-                for (k, submittedVal) in patchDict where staged[k] == submittedVal {
-                    staged.removeValue(forKey: k)
+                if boundModelID == targetID {
+                    for (k, submittedVal) in patchDict where staged[k] == submittedVal {
+                        staged.removeValue(forKey: k)
+                    }
                 }
             } catch {
+                guard app.endpointGeneration == startGen else { return }
                 app.toasts.show("Failed to save settings for \(model.alias): \(error.localizedDescription)", kind: .error, duration: .seconds(6))
                 return
             }
 
-            if shouldReload {
-                applyStatus = "Reloading \(model.alias)…"
+            if (shouldReload || shouldColdLoad) && response["auto_reloaded"]?.bool != true {
+                applyStatus = shouldReload ? "Reloading \(model.alias)…" : "Loading \(model.alias)…"
                 do {
-                    _ = try await app.client.unload(targetID)
-                    try? await Task.sleep(for: .milliseconds(600))
+                    if shouldReload && response["auto_unloaded"]?.bool != true {
+                        _ = try await app.client.unload(targetID)
+                        guard app.endpointGeneration == startGen else { return }
+                        try await Task.sleep(for: .milliseconds(600))
+                        guard app.endpointGeneration == startGen else { return }
+                    }
                     _ = try await app.client.load(targetID)
                 } catch {
-                    await app.telemetry.refreshModels()
-                    app.toasts.show("Saved settings, but reload failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
-                    return
-                }
-            } else if shouldColdLoad {
-                applyStatus = "Loading \(model.alias)…"
-                do {
-                    _ = try await app.client.load(targetID)
-                } catch {
-                    await app.telemetry.refreshModels()
-                    app.toasts.show("Saved settings, but load failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
+                    guard app.endpointGeneration == startGen else { return }
+                    await t.refreshModels()
+                    guard app.endpointGeneration == startGen else { return }
+                    let operation = shouldReload ? "reload" : "load"
+                    app.toasts.show("Saved settings, but \(operation) failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
                     return
                 }
             }
 
-            await app.telemetry.refreshModels()
+            guard app.endpointGeneration == startGen else { return }
+            await t.refreshModels()
+            guard app.endpointGeneration == startGen else { return }
             app.toasts.show("Applied to \(model.alias): \(diffSummary)", kind: .success)
             if affectsHarnessCatalog {
                 app.scheduleHarnessSyncIfNeeded(reason: "updated \(model.alias) metadata")
@@ -125,6 +154,8 @@ final class TweaksModel {
             if runSpeedCheckAfter {
                 app.showModelSettings = false
                 app.runSpeedCheck(model: targetID, summary: diffSummary)
+            } else if closeAfter && boundModelID == targetID && !isDirty {
+                app.showModelSettings = false
             }
         }
     }
@@ -175,7 +206,7 @@ struct TweaksView: View {
         let tm = app.tweaks
         let model = tm.activeModel(app: app)
 
-        ZStack(alignment: .bottom) {
+        Group {
             if let model {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.l) {
@@ -184,7 +215,6 @@ struct TweaksView: View {
                         ThinkingSamplingSection(model: model)
                     }
                     .padding(Space.l)
-                    .padding(.bottom, tm.isDirty ? 78 : Space.m)
                     .disabled(tm.isApplying)
                 }
                 .softBottomScrollEdge()
@@ -193,8 +223,9 @@ struct TweaksView: View {
                 EmptyState(symbol: "slider.horizontal.3", title: "No model selected")
                     .background(Palette.surface)
             }
-
-            if tm.isDirty, let model {
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if (tm.isDirty || tm.isApplying), let model {
                 ChangeBar(model: model)
                     .padding(.horizontal, Space.l)
                     .padding(.bottom, Space.m)
@@ -316,11 +347,11 @@ private struct SpeculativeSection: View {
                         .foregroundStyle(Palette.text2)
                 }
                 if !matchesRec {
-                    Button("Use \(rec.summary)") {
+                    Button("Use Recommended Decoding") {
                         tm.stageSpeculative(rec, model: model, draftsDir: app.draftsDir)
                     }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    .help("Stage the recommended speculative settings for \(model.alias)")
+                    .help(rec.summary)
                 } else {
                     Badge(text: "Recommended", tint: Palette.live)
                 }
@@ -729,25 +760,8 @@ private struct ThinkingSamplingSection: View {
 
     var body: some View {
         let tm = app.tweaks
-        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
-        let guardGB = Double(guardBytes) / Fmt.gib
-        let suggestion = SuggestedSpec.forModel(model, guardGB: guardGB, draftsDir: app.draftsDir)
-        let matchesSuggested = suggestion?.matches(model: model, draftsDir: app.draftsDir) ?? false
 
         TweakCard("Thinking & Sampling") {
-            if let suggestion {
-                TweakRow("Recommended for This Mac", hint: suggestion.summary) {
-                    if matchesSuggested && !tm.isDirty {
-                        Badge(text: "Matches", tint: Palette.live)
-                    } else {
-                        Button("Stage Recommended") {
-                            tm.stageRecommended(suggestion, model: model, draftsDir: app.draftsDir)
-                        }
-                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    }
-                }
-                Hairline()
-            }
             let budgetOn = tm.effective("thinking_budget_enabled", model: model)?.bool ?? false
             TweakRow(
                 "Thinking Budget",
@@ -868,51 +882,43 @@ private struct ChangeBar: View {
 
     var body: some View {
         let tm = app.tweaks
-        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
-        let guardGB = Double(guardBytes) / Fmt.gib
-        let blocker = SpeculativeAdvisor.diagnostics(
-            for: model,
-            effective: { tm.effective($0, model: model) },
-            drafts: app.drafts,
-            guardGB: guardGB
-        ).first(where: { $0.severity == .error })
+        let blocker = tm.blockingError(app: app, model: model)
+        let applyDisabled = tm.isApplying || blocker != nil || model.isLoading || app.telemetry.busyModels.contains(model.id)
         let keys = tm.staged.keys.sorted().map(TweakSchema.label).joined(separator: ", ")
 
-        HStack(spacing: Space.m) {
-            if tm.isApplying {
-                ProgressView().controlSize(.small)
-                Text(tm.applyStatus ?? "Applying…").font(.callout)
-            } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    if let blocker {
-                        Text(blocker.message)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(Palette.Status.bad)
-                            .lineLimit(1)
-                    } else {
+        VStack(alignment: .leading, spacing: Space.s) {
+            if let blocker, !tm.isApplying {
+                StatusLine(kind: .bad, text: blocker)
+            }
+            HStack(spacing: Space.m) {
+                if tm.isApplying {
+                    ProgressView().controlSize(.small)
+                    Text(tm.applyStatus ?? "Applying…").font(.callout)
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("\(tm.staged.count) change(s)" + (tm.needsReload && model.loaded ? " · reloads model" : (tm.needsReload ? " · applies on next load" : " · applies live")))
                             .font(.callout.weight(.semibold))
-                    }
-                    if !keys.isEmpty {
-                        Text(keys).font(Typo.monoCaption).foregroundStyle(Palette.text2).lineLimit(1)
+                        if !keys.isEmpty {
+                            Text(keys).font(Typo.monoCaption).foregroundStyle(Palette.text2).lineLimit(1)
+                        }
                     }
                 }
-            }
-            Spacer()
-            Button("Discard") { tm.discard() }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                .disabled(tm.isApplying)
-            if tm.affectsPerformance {
-                Button("Apply & Test") { tm.apply(app: app, runSpeedCheckAfter: true) }
+                Spacer()
+                Button("Discard") { tm.discard() }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    .disabled(tm.isApplying || blocker != nil)
-                    .help(model.loaded
-                          ? "Save, reload, and run a Speed Check to measure decode speed"
-                          : "Save, load model, and run a Speed Check to measure decode speed")
+                    .disabled(tm.isApplying)
+                if tm.affectsPerformance {
+                    Button("Apply & Test") { tm.apply(app: app, runSpeedCheckAfter: true) }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                        .disabled(applyDisabled)
+                        .help(model.loaded
+                              ? "Save settings and run a Speed Check"
+                              : "Save settings, load the model, and run a Speed Check")
+                }
+                Button(tm.applyTitle(for: model)) { tm.apply(app: app) }
+                    .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    .disabled(applyDisabled)
             }
-            Button(tm.needsReload && model.loaded ? "Apply & Reload" : "Apply") { tm.apply(app: app) }
-                .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
-                .disabled(tm.isApplying || blocker != nil)
         }
         .padding(.horizontal, Space.l)
         .padding(.vertical, Space.m)

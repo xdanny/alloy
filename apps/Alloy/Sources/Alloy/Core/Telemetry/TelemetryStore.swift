@@ -32,6 +32,7 @@ final class TelemetryStore {
     private(set) var reachable = false
     private(set) var preloading = false
     private(set) var hasLoadedModels = false
+    private(set) var modelsError: String?
     private(set) var lastError: String?
     private(set) var lastHealthyAt: Date?
 
@@ -98,6 +99,9 @@ final class TelemetryStore {
         reachable = false
         preloading = false
         hasLoadedModels = false
+        modelsError = nil
+        loadErrors.removeAll()
+        busyModels.removeAll()
         lastError = nil
         prevSample = nil
         markIdle()
@@ -220,6 +224,7 @@ final class TelemetryStore {
                 checkLocalDisk: checkLocalDisk,
                 trashedPaths: &trashedModelPaths
             )
+            modelsError = nil
             hasLoadedModels = true
         } catch is CancellationError {
             return
@@ -227,7 +232,9 @@ final class TelemetryStore {
             return
         } catch {
             guard gen == connectionGeneration, !Task.isCancelled else { return }
-            if reachable { lastError = error.localizedDescription }
+            let message = error.localizedDescription
+            modelsError = message
+            if reachable { lastError = message }
         }
     }
 

@@ -55,12 +55,18 @@ final class SpeedCheckRunner {
     @discardableResult
     func run(client: OMLXClient, telemetry: TelemetryStore, model: String) async -> SpeedCheckResult? {
         guard !isRunning else { return nil }
+        let lockedSampling = sampling
+        let lockedRuns = max(1, min(runs, 5))
+        let lockedDecodeTokens = decodeTokens
         self.model = model
         isRunning = true
         errorMessage = nil
         result = nil
         steps = Self.freshSteps()
-        let t = Task { await self.execute(client: client, telemetry: telemetry, model: model) }
+        let t = Task {
+            await execute(client: client, telemetry: telemetry, model: model,
+                          lockedSampling: lockedSampling, lockedRuns: lockedRuns, decodeTokens: lockedDecodeTokens)
+        }
         task = t
         let r = await t.value
         isRunning = false
@@ -71,13 +77,14 @@ final class SpeedCheckRunner {
 
     private func set(_ i: Int, _ s: SpeedCheckStep.State) { steps[i].state = s }
 
-    private func overrides(maxTokens: Int) -> SamplingOverrides {
-        var o = sampling == .greedy ? SamplingOverrides.greedy : SamplingOverrides()
-        o.maxTokens = maxTokens
-        return o
-    }
+    private func execute(client: OMLXClient, telemetry: TelemetryStore, model: String,
+                         lockedSampling: SamplingMode, lockedRuns: Int, decodeTokens: Int) async -> SpeedCheckResult? {
+        func overrides(maxTokens: Int) -> SamplingOverrides {
+            var o = lockedSampling == .greedy ? SamplingOverrides.greedy : SamplingOverrides()
+            o.maxTokens = maxTokens
+            return o
+        }
 
-    private func execute(client: OMLXClient, telemetry: TelemetryStore, model: String) async -> SpeedCheckResult? {
         let started = Date()
         let swapStart = telemetry.system.swapUsedBytes
         var peakMemory = telemetry.modelMemory
@@ -86,11 +93,13 @@ final class SpeedCheckRunner {
         var current = 0
         do {
             // 1. Warm-up
+            try Task.checkCancellation()
             current = 0
             set(0, .running)
             let warm = try await ChatRunner.run(client: client, spec: ChatSpec(
                 endpoint: .chat, model: model, turns: [ChatTurn(role: "user", content: "Reply with the single word: ready")],
                 thinking: .off, sampling: overrides(maxTokens: 8)))
+            try Task.checkCancellation()
             set(0, .done("TTFT \(Fmt.duration(warm.ttft))"))
             sampleMemory()
 
@@ -98,17 +107,17 @@ final class SpeedCheckRunner {
             current = 1
             set(1, .running)
             var rates: [Double] = []
-            for i in 0..<runs {
-                try Task.checkCancellation()
-                steps[1] = SpeedCheckStep(id: 1, title: "Decode · run \(i + 1)/\(runs)", state: .running)
+            for i in 0..<lockedRuns {
+                steps[1] = SpeedCheckStep(id: 1, title: "Decode · run \(i + 1)/\(lockedRuns)", state: .running)
                 let r = try await ChatRunner.run(client: client, spec: ChatSpec(
                     endpoint: .chat, model: model,
                     turns: [ChatTurn(role: "user", content: "Write a complete Python module implementing a thread-safe token-bucket rate limiter with docstrings and tests. Variant \(i + 1)-\(UUID().uuidString.prefix(6)).")],
                     thinking: .off, sampling: overrides(maxTokens: decodeTokens)))
+                try Task.checkCancellation()
                 if let tps = r.decodeTPS { rates.append(tps) }
                 sampleMemory()
             }
-            steps[1] = SpeedCheckStep(id: 1, title: "Decode · \(runs) × \(decodeTokens) tok", state: .running)
+            steps[1] = SpeedCheckStep(id: 1, title: "Decode · \(lockedRuns) × \(decodeTokens) tok", state: .running)
             guard !rates.isEmpty else { throw OMLXError.invalidResponse("Decode runs produced no tokens") }
             let sorted = rates.sorted()
             let median = sorted[sorted.count / 2]
@@ -123,6 +132,7 @@ final class SpeedCheckRunner {
             let corpusTurns = SpeedCorpus.turns(salt: salt)
             let cold = try await ChatRunner.run(client: client, spec: ChatSpec(
                 endpoint: .chat, model: model, turns: corpusTurns, thinking: .off, sampling: overrides(maxTokens: 16)))
+            try Task.checkCancellation()
             metrics.ttftColdS = cold.ttft
             if let u = cold.outcome.usage, let ttft = cold.ttft, ttft > 0 {
                 let processed = Double(u.promptTokens - u.cachedTokens)
@@ -138,6 +148,7 @@ final class SpeedCheckRunner {
             set(3, .running)
             let warmRun = try await ChatRunner.run(client: client, spec: ChatSpec(
                 endpoint: .chat, model: model, turns: corpusTurns, thinking: .off, sampling: overrides(maxTokens: 16)))
+            try Task.checkCancellation()
             metrics.ttftWarmS = warmRun.ttft
             if let u = warmRun.outcome.usage, u.promptTokens > 0 {
                 metrics.cachedRatio = Double(u.cachedTokens) / Double(u.promptTokens)
@@ -151,6 +162,7 @@ final class SpeedCheckRunner {
             let toolRun = try await ChatRunner.run(client: client, spec: ChatSpec(
                 endpoint: .chat, model: model, turns: preset.initialTurns(), tools: preset.tools,
                 thinking: .serverDefault, sampling: overrides(maxTokens: 2048)))
+            try Task.checkCancellation()
             let v = preset.validate([toolRun])
             metrics.toolCallOK = v.passed
             set(4, v.passed ? .done(v.detail) : .failed(v.detail))
@@ -160,12 +172,13 @@ final class SpeedCheckRunner {
             current = 5
             set(5, .running)
             await telemetry.refreshNow()
+            try Task.checkCancellation()
             sampleMemory()
             metrics.ramGiBPeak = Double(peakMemory) / Fmt.gib
             metrics.swapDeltaBytes = max(0, telemetry.system.swapUsedBytes - swapStart)
             set(5, .done("peak \(Fmt.gibString(peakMemory)) GiB · swap Δ \(Fmt.bytes(metrics.swapDeltaBytes ?? 0))"))
 
-            let r = SpeedCheckResult(model: model, metrics: metrics, sampling: sampling, startedAt: started,
+            let r = SpeedCheckResult(model: model, metrics: metrics, sampling: lockedSampling, startedAt: started,
                                      duration: Date().timeIntervalSince(started))
             telemetry.lastRequest = RequestMetrics(ttft: metrics.ttftWarmS, decodeTPS: metrics.decodeTPSMedian, model: model,
                                                    endpoint: .chat, date: Date())
