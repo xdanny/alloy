@@ -13,7 +13,7 @@ import tempfile
 import threading
 import unittest
 
-from codex_mlx import mcp_server, studio
+from alloy import mcp_server, studio
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -132,7 +132,7 @@ class AlloyMCPStdioTests(unittest.TestCase):
         env["PYTHONPATH"] = str(ROOT)
         lines = [m if isinstance(m, str) else json.dumps(m) for m in messages]
         proc = subprocess.run(
-            [sys.executable, "-m", "codex_mlx.mcp_server"],
+            [sys.executable, "-m", "alloy.mcp_server"],
             input="\n".join(lines) + "\n",
             capture_output=True,
             text=True,
@@ -254,7 +254,7 @@ class AlloyMCPStdioTests(unittest.TestCase):
         self.assertIsNotNone(bad_res["error"])
 
         proc = subprocess.run(
-            [sys.executable, "-m", "codex_mlx.studio", "verify-mcp", "--base-url", "http://127.0.0.1:1"],
+            [sys.executable, "-m", "alloy.studio", "verify-mcp", "--base-url", "http://127.0.0.1:1"],
             capture_output=True,
             text=True,
             env={**os.environ, "PYTHONPATH": str(ROOT)},

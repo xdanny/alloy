@@ -76,7 +76,7 @@ func walkAX(_ root: AXUIElement, maxDepth: Int = 32) -> [(el: AXUIElement, role:
 func sendKey(_ key: String, modifiers: String = "command down") {
     let script = """
     tell application "System Events"
-        set frontmost of process "CodexMLXStudio" to true
+        set frontmost of process "Alloy" to true
         delay 0.15
         keystroke "\(key)" using \(modifiers)
     end tell
@@ -87,7 +87,7 @@ func sendKey(_ key: String, modifiers: String = "command down") {
 func sendKeyCode(_ code: Int) {
     let script = """
     tell application "System Events"
-        set frontmost of process "CodexMLXStudio" to true
+        set frontmost of process "Alloy" to true
         delay 0.15
         key code \(code)
     end tell
@@ -119,7 +119,7 @@ print("Running Alloy.app Live macOS Accessibility E2E UI Test Suite…")
 let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
 let repoRoot = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
 let installedApp = "/Applications/Alloy.app"
-let builtApp = repoRoot.appendingPathComponent("apps/CodexMLXStudio/.build/Alloy.app").path
+let builtApp = repoRoot.appendingPathComponent("apps/Alloy/.build/Alloy.app").path
 let appBundle = FileManager.default.fileExists(atPath: installedApp) ? installedApp : builtApp
 guard FileManager.default.fileExists(atPath: appBundle) else {
     print("✘ Missing Alloy.app at \(appBundle)")
@@ -134,12 +134,12 @@ guard AXIsProcessTrusted() else {
 let initialDefault = fetchServerDefault()
 
 // Launch fresh Alloy.app
-_ = runShell("killall CodexMLXStudio 2>/dev/null || true")
+_ = runShell("killall Alloy 2>/dev/null || true")
 Thread.sleep(forTimeInterval: 0.4)
 _ = runShell("open -a '\(appBundle)'")
 Thread.sleep(forTimeInterval: 2.8)
 
-guard let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "Alloy" || $0.executableURL?.lastPathComponent == "CodexMLXStudio" }) else {
+guard let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "Alloy" || $0.executableURL?.lastPathComponent == "Alloy" }) else {
     print("✘ Alloy.app failed to launch")
     exit(1)
 }
