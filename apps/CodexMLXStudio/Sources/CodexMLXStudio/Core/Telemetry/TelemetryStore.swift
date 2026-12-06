@@ -52,6 +52,7 @@ final class TelemetryStore {
     // Per-model UI state
     var loadErrors: [String: String] = [:]
     var busyModels: Set<String> = []
+    private var trashedModelPaths: [String: String] = [:]
 
     var mode: PollMode = .other {
         didSet { if oldValue != mode { restartLoops() } }
@@ -160,12 +161,44 @@ final class TelemetryStore {
         return true
     }
 
+    func markTrashed(id: String, path: String) {
+        trashedModelPaths[id] = path
+        models.removeAll { $0.id == id }
+    }
+
     func refreshModels() async {
         do {
             let list = try await client.models()
-            models = list.filter { !$0.isHidden }
+            let checkLocalDisk = await client.isLocalHost
+            models = TelemetryStore.filterVisibleModels(
+                list,
+                checkLocalDisk: checkLocalDisk,
+                trashedPaths: &trashedModelPaths
+            )
         } catch {
             if reachable { lastError = error.localizedDescription }
+        }
+    }
+
+    static func filterVisibleModels(
+        _ list: [ModelEntry],
+        checkLocalDisk: Bool,
+        trashedPaths: inout [String: String],
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> [ModelEntry] {
+        // If a trashed folder reappears on disk (e.g. user clicked "Put Back" in macOS Trash), un-hide it.
+        for (id, path) in trashedPaths where fileExists(path) {
+            trashedPaths.removeValue(forKey: id)
+        }
+        return list.filter { m in
+            guard !m.isHidden else { return false }
+            if let trashedPath = trashedPaths[m.id], !fileExists(trashedPath) {
+                return false
+            }
+            if checkLocalDisk, !m.modelPath.isEmpty, !fileExists(m.modelPath) {
+                return false
+            }
+            return true
         }
     }
 

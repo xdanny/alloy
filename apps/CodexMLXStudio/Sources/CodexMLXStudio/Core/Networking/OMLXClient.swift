@@ -162,8 +162,19 @@ actor OMLXClient {
         try await send("PUT", OMLXPaths.model(id, "settings"), body: .object(patch.values), timeout: 30).0
     }
 
+    var isLocalHost: Bool {
+        let host = (baseURL.host() ?? "").lowercased()
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
     // MARK: Cache & server
 
+    @discardableResult
+    func reloadModels() async throws -> JSONValue { try await send("POST", "/admin/api/reload", timeout: 60).0 }
+    @discardableResult
+    func deleteHFModel(_ id: String) async throws -> JSONValue {
+        try await send("DELETE", "/admin/api/hf/models/\(OMLXPaths.modelComponent(id))", timeout: 60).0
+    }
     @discardableResult
     func clearHotCache() async throws -> JSONValue { try await send("POST", "/admin/api/hot-cache/clear", timeout: 60).0 }
     @discardableResult

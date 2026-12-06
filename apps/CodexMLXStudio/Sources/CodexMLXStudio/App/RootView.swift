@@ -14,7 +14,7 @@ struct RootView: View {
         } detail: {
             DetailView()
                 .navigationTitle(navigationTitle)
-                .navigationSubtitle("\(app.settings.hostPort) · \(app.currentProfileLabel)")
+                .navigationSubtitle(app.settings.hostPort)
                 .toolbar { MainToolbar() }
         }
         .frame(minWidth: 940, minHeight: 640)
@@ -64,7 +64,7 @@ struct RootView: View {
 
     private var navigationTitle: String {
         switch app.destination {
-        case .serve: app.selectedModel?.alias ?? "Models"
+        case .serve: "Models"
         case .playground: "Chat"
         case .connect: "Connect"
         }
@@ -81,89 +81,60 @@ private struct Sidebar: View {
     var body: some View {
         let selectedID = app.effectiveSelectedModelID
         let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
-        let physicalGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / Fmt.gib).rounded())
+        let loadedSum = app.telemetry.loadedModels.reduce(Int64(0)) { $0 + $1.estimatedRamBytes }
+        let footerMemory = max(app.telemetry.modelMemory, loadedSum)
 
         VStack(spacing: 0) {
-            // 1. Alloy Brand Header
-            HStack(spacing: 9) {
-                EmblemBadge(symbol: "gauge.with.dots.needle.67percent", tint: Palette.accent, size: 24)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Alloy")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(Palette.text)
-                    Text("Apple Silicon · \(physicalGB) GB")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Palette.text2)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, Space.m + 4)
-            .padding(.top, Space.m)
-            .padding(.bottom, Space.m)
-
-            // 2. Top 3 Canonical Destinations (⌘1–⌘3) — Single Alloy Copper active focus
+            // 1. Top 3 Canonical Destinations (⌘1–⌘3) — starts immediately like native macOS / Linear / OrbStack
             VStack(spacing: 2) {
                 navRow(.serve, title: "Models", symbol: "cube", shortcut: "⌘1")
                 navRow(.playground, title: "Chat", symbol: "text.bubble", shortcut: "⌘2")
                 navRow(.connect, title: "Connect", symbol: "point.3.connected.trianglepath.dotted", shortcut: "⌘3")
             }
             .padding(.horizontal, Space.s)
+            .padding(.top, Space.s)
             .padding(.bottom, Space.m)
 
             Hairline().padding(.horizontal, Space.m)
 
-            // 3. Model Library Header
-            HStack {
+            // 2. Model Library Header with pinned + Discover action (⇧⌘A)
+            HStack(spacing: 6) {
                 Text("Library").sectionLabelStyle()
-                Spacer()
-                HStack(spacing: 4) {
-                    if !app.telemetry.loadedModels.isEmpty {
-                        Circle().fill(Palette.live).frame(width: 5.5, height: 5.5)
-                    }
+                if !app.telemetry.models.isEmpty {
                     Text("\(app.telemetry.loadedModels.count)/\(app.telemetry.models.count)")
                         .font(Typo.monoCaption.monospacedDigit())
-                        .foregroundStyle(Palette.text2)
+                        .foregroundStyle(Palette.text3)
                 }
+                Spacer()
+                Button {
+                    app.showModelBrowser = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hoveredID == "__add__" ? Palette.text : Palette.text2)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            hoveredID == "__add__" ? Palette.hoverFill : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(AccessibilityID.sidebarAddModel)
+                .accessibilityLabel("Discover models")
+                .help("Discover models on Hugging Face (⇧⌘A)")
+                .onHover { hoveredID = $0 ? "__add__" : (hoveredID == "__add__" ? nil : hoveredID) }
+                .disabled(!app.phase.isRunning)
             }
-            .padding(.horizontal, Space.s + 10)
+            .padding(.leading, Space.s + 10)
+            .padding(.trailing, Space.s + 4)
             .padding(.top, Space.m)
             .padding(.bottom, Space.xs)
 
             ScrollView {
-                LazyVStack(spacing: 3) {
+                LazyVStack(spacing: 2) {
                     ForEach(app.telemetry.models) { m in
                         sidebarModelRow(m, isSelected: selectedID == m.id)
                     }
-
-                    // ONE canonical Add Model action (⌘⇧A)
-                    Button {
-                        app.showModelBrowser = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "plus.circle")
-                                .font(.callout)
-                                .foregroundStyle(Palette.accent)
-                                .frame(width: 16, alignment: .center)
-                            Text("Discover models…")
-                                .font(.callout.weight(.medium))
-                                .foregroundStyle(Palette.text2)
-                            Spacer()
-                            Text("⇧⌘A")
-                                .font(Typo.kbdCap)
-                                .foregroundStyle(Palette.text3)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            hoveredID == "__add__" ? Palette.hoverFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier(AccessibilityID.sidebarAddModel)
-                    .onHover { hoveredID = $0 ? "__add__" : (hoveredID == "__add__" ? nil : hoveredID) }
-                    .disabled(!app.phase.isRunning)
                 }
                 .padding(.horizontal, Space.s)
             }
@@ -171,28 +142,30 @@ private struct Sidebar: View {
             Spacer(minLength: Space.s)
             Hairline()
 
-            // 4. OrbStack-inspired Pinned Unified Memory Footer Gauge
-            HStack(spacing: Space.m) {
-                MemoryRingGauge(
-                    primaryBytes: app.telemetry.modelMemory,
-                    limitBytes: guardBytes,
-                    size: 28,
-                    lineWidth: 3.5,
-                    primaryTint: app.telemetry.modelMemory > 0 ? Palette.compute : Palette.text3,
-                    showCenterText: false
-                )
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("\(Fmt.gibString(app.telemetry.modelMemory, decimals: 1)) / \(Fmt.gibString(guardBytes, decimals: 0)) GiB")
-                        .font(Typo.monoCaption.weight(.semibold).monospacedDigit())
+            // 3. Slim single-line memory bar footer (no competing circular ring)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Memory")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.text2)
+                    Spacer()
+                    Text("\(Fmt.gibString(footerMemory, decimals: 1)) / \(Fmt.gibString(guardBytes, decimals: 0)) GiB")
+                        .font(Typo.monoCaption.monospacedDigit())
                         .foregroundStyle(Palette.text)
                         .contentTransition(.numericText())
-                    Text("Model memory budget")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.text2)
                 }
-                Spacer()
+                GeometryReader { geo in
+                    let frac = min(1.0, max(0.0, Double(footerMemory) / max(Double(guardBytes), 1)))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Palette.fill)
+                        Capsule()
+                            .fill(frac > 0.90 ? Palette.offload : Palette.compute)
+                            .frame(width: footerMemory > 0 ? max(4, geo.size.width * frac) : 0)
+                    }
+                }
+                .frame(height: 4)
             }
-            .padding(.horizontal, Space.m + 2)
+            .padding(.horizontal, Space.m + 4)
             .padding(.vertical, 10)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(AccessibilityID.sidebarMemoryFooter)
@@ -216,12 +189,7 @@ private struct Sidebar: View {
                 app.selectModel(m.id, navigateToModels: app.destination == .serve)
             }
         } label: {
-            HStack(spacing: 8) {
-                // Linear-style left active rail when selected
-                Capsule()
-                    .fill(isSelected ? Palette.accent : Color.clear)
-                    .frame(width: 2.5, height: 22)
-
+            HStack(spacing: 9) {
                 ZStack {
                     if busy {
                         ProgressView().controlSize(.mini).scaleEffect(0.72)
@@ -235,7 +203,7 @@ private struct Sidebar: View {
                             .frame(width: 7, height: 7)
                     }
                 }
-                .frame(width: 14, height: 14, alignment: .center)
+                .frame(width: 16, height: 16, alignment: .center)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
@@ -251,31 +219,28 @@ private struct Sidebar: View {
                             .fixedSize()
                     }
                     HStack(spacing: 5) {
-                        if let family {
+                        if let family, !m.alias.localizedCaseInsensitiveContains(family) {
                             Text(family)
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(Palette.text2)
                         }
                         Text(quant)
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Palette.text2)
+                            .foregroundStyle(Palette.text3)
                         if m.isDefault {
-                            HStack(spacing: 2) {
-                                Image(systemName: "star.fill").font(.system(size: 7.5))
-                                Text("Default").font(.system(size: 9.5, weight: .medium))
-                            }
-                            .foregroundStyle(Palette.text2)
+                            Text("· Default")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(Palette.text3)
                         }
                         Spacer(minLength: 0)
                     }
                 }
             }
-            .padding(.leading, 5)
-            .padding(.trailing, 10)
+            .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(
                 isSelected
-                    ? Color.primary.opacity(0.085)
+                    ? Palette.fill
                     : (hovered ? Palette.hoverFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             )
@@ -345,12 +310,6 @@ private struct Sidebar: View {
                 active ? Palette.fill : (hovered ? Palette.hoverFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             )
-            .overlay {
-                if active {
-                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
-                }
-            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -432,6 +391,12 @@ private struct MainToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                app.openPalette()
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .help("Command Palette (⌘K)")
             StatusPillButton()
                 .accessibilityIdentifier(AccessibilityID.toolbarStatusPill)
             ServerControlButton()

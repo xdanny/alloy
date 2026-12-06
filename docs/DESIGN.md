@@ -24,7 +24,7 @@ Alloy is a precision local MLX workbench for Apple Silicon developers. It follow
 2. **One workspace model selection:** Selecting a model in the sidebar targets that model across Models, Chat, and Connect without silently changing the server default.
 3. **Truthful Apple Silicon memory telemetry:** Separate live unified RAM budget from PLE SSD offload bytes everywhere, and keep hero and sidebar budget numbers mathematically synchronized.
 4. **Liquid Glass strictly on chrome:** Reserve macOS 26/27 `.glassEffect` / `GlassEffectContainer` for floating chrome (toolbar status & server controls, floating Chat composer, `⌘K` palette, toasts). Content panels use flat elevated surfaces with crisp `1 / displayScale` hairline borders.
-5. **100% consistency across every sheet and submenu:** Every secondary sheet (`Model Settings`, `HF Discover`, `Diagnostics`, `Template Inspector`, `Settings ⌘,`) uses the exact same `elevatedCard`, neutral `TactileSegmentedControl`, button styles, and pinned footers — no stock blue AppKit segmented controls or mismatched grouped forms.
+5. **100% consistency across every sheet and submenu:** Every secondary sheet (`Model Settings`, `HF Discover`, `Diagnostics`, `Template Inspector`, `Settings ⌘,`) uses the exact same `elevatedCard`, neutral `TactileSegmentedControl`, harmonized button styles, and hairline dividers — no stock blue AppKit segmented controls, redundant disclaimer footers, or mismatched grouped forms.
 6. **Testable by design:** Every interactive control, navigation item, metric tile, and sheet carries a deterministic `AccessibilityID`.
 
 ---
@@ -50,17 +50,17 @@ Alloy is a precision local MLX workbench for Apple Silicon developers. It follow
 
 ## 4. Screen & Submenu Specifications
 
-- **Sidebar & Toolbar (`RootView.swift`):** Clean neutral rail (`Models`, `Chat`, `Connect`), structured 44 pt model rows with crisp left selection indicator and muted green loaded dot (no glow), pinned 28 pt live memory budget footer, and native macOS 27.2 Liquid Glass toolbar controls.
-- **Models (`ServeViews.swift`):** Clean cockpit card (monochrome quant badge, title, copyable slug, state-driven monochrome primary CTA, synchronized 108 pt unified memory ring with flat solid arcs, monochrome + slate checkpoint footprint split bar, monochrome 5-harness quick-jump dock) + telemetry panel (clean monochrome capability pills, 4 dot-free typographic metric tiles, understated 60s decode sparkline).
-- **Chat (`PlaygroundViews.swift`):** Clean top ribbon, halo-free 2×2 starter deck with monochrome icons, neutral trailing user bubbles, open editorial assistant prose, collapsible reasoning disclosure, muted editorial syntax highlighting (`SyntaxCodeBlock`), and floating Liquid Glass composer.
-- **Connect (`ConnectViews.swift`):** 5 monochrome 48 pt harness tiles (`T3 Code`, `Pi`, `Codex`, `OpenCode`, `Claude Code`) with tiny semantic status dots, neutral `TactileSegmentedControl` thinking picker, diff-previewed setup sheet with line numbers, and interactive 9-tool Alloy MCP explorer.
-- **HF Discover (`HFModelBrowserSheet.swift`):** Instant-focus search header, high-contrast inverted filter chips, monochrome quant badges, clean RAM-fit bars, `Show in Models` + reversible Trash delete, and pinned `~/.omlx/models` shared library footer.
-- **Model Settings, Diagnostics, Template Inspector & Settings (`TweaksViews.swift`, `TemplatesViews.swift`, `ChromeViews.swift`):** Uniform card sections, neutral sliding `TactileSegmentedControl`s, muted steel-blue switches/sliders, explicit `Unlimited` Thinking Budget indicator, and clean pinned footers.
+- **Sidebar & Toolbar (`RootView.swift`):** Starts directly at `Models`, `Chat`, `Connect` (zero decorative brand banner); `LIBRARY` header pins `+` (`⇧⌘A`); quiet model rows omit echoed family names and align status dots cleanly; pinned footer shows a slim synchronized `Memory X / Y GiB` progress bar; toolbar pairs subtle `⌘K` search with compact `Ready` pill and quiet power menu (`⏻ ⌄`).
+- **Models (`ServeViews.swift`):** Clean cockpit card (monochrome quant badge, title, copyable slug, state-driven primary CTA, compact `Settings` + `Connect` buttons, synchronized 108 pt unified memory ring, and one quiet disk/PLE footnote) + telemetry panel (header-aligned `Re-run` & `Diagnostics >` actions, 4 dot-free typographic metric tiles, and on-demand 60s decode sparkline shown only when active).
+- **Chat (`PlaygroundViews.swift`):** Minimal top ribbon (status dot, alias, speculative tag, `New Chat`, unified `•••` menu), calm centered empty state with 3 single-line coding prompt pills that stage cleanly into the composer, open editorial assistant prose with Copy + Retry actions, collapsible reasoning disclosure, muted editorial syntax highlighting (`SyntaxCodeBlock`), and floating Liquid Glass composer (`Return` sends, `Shift+Return` inserts newline, options pill surfaces active overrides).
+- **Connect (`ConnectViews.swift`):** 5 monochrome 48 pt harness tiles (`T3 Code`, `Pi`, `Codex`, `OpenCode`, `Claude Code`) with tiny semantic status dots, Card 1 with inline copyable endpoint URL, neutral `TactileSegmentedControl` thinking picker, direct `Copy Command`, diff-previewed setup sheet, and Card 2 interactive 9-tool Alloy MCP explorer with compact typed parameter summaries and honest static-vs-live schema indicator.
+- **HF Discover (`HFModelBrowserSheet.swift`):** Instant-focus search header, high-contrast inverted filter chips, monochrome quant badges, clean RAM-fit bars, quiet monochrome `Show in Models` + hover-red reversible Trash delete, and pinned `~/.omlx/models` shared library footer.
+- **Model Settings, Diagnostics, Template Inspector & Settings (`TweaksViews.swift`, `TemplatesViews.swift`, `ChromeViews.swift`):** Compact `elevatedCard` sections with hairline dividers, neutral sliding `TactileSegmentedControl`s, muted steel-blue switches/sliders, explicit `Unlimited` Thinking Budget indicator, contextual `ChangeBar` (zero redundant static disclaimer footers), Diagnostics Speed Check showing last recorded telemetry, and unclipped 4-card Settings window.
 
 ---
 
 ## 5. Automated Testing Matrix
 
-- **Swift Testing (`swift test`):** 12 core & UI-logic suites.
+- **Swift Testing (`swift test`):** 14 core & UI-logic suites (including `MemoryRingMath` and reversible Move-to-Trash local library filtering).
 - **Live macOS Accessibility E2E (`swift scripts/ui_e2e_test.swift`):** 9 live UI steps against `/Applications/Alloy.app` (SDK 27.2).
 - **Python, Integrations & MCP Stdio (`uv run python -m unittest discover -s tests -v`):** 12 suites covering all 4 coding harnesses, live oMLX endpoints, and all 9 JSON-RPC 2.0 stdio MCP tools.

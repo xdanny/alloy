@@ -609,11 +609,18 @@ final class AppModel {
                 if FileManager.default.fileExists(atPath: targetURL.path) {
                     try FileManager.default.trashItem(at: targetURL, resultingItemURL: nil)
                 }
+                // Remove immediately from Alloy's catalog (oMLX caches models in memory until reloaded).
+                telemetry.markTrashed(id: model.id, path: targetURL.path)
                 if selectedModelID == model.id {
-                    selectedModelID = nil
+                    selectedModelID = telemetry.loadedModels.first?.id ?? telemetry.defaultModelID ?? telemetry.models.first?.id
+                }
+                // If no other model is loaded in RAM, ask oMLX to rescan immediately so /v1/models updates too.
+                let otherLoaded = telemetry.loadedModels.contains { $0.id != model.id }
+                if !otherLoaded {
+                    _ = try? await client.reloadModels()
                 }
                 await telemetry.refreshModels()
-                if selectedModelID == nil {
+                if selectedModelID == nil || telemetry.model(selectedModelID) == nil {
                     selectedModelID = telemetry.loadedModels.first?.id ?? telemetry.defaultModelID ?? telemetry.models.first?.id
                 }
                 toasts.show("Moved \(model.alias) to Trash", kind: .success)

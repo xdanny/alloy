@@ -153,8 +153,13 @@ struct ServerControlButton: View {
             Button("Diagnostics & logs…") { app.showDiagnostics = true }
             Button("Open oMLX Admin in browser") { app.openAdminInBrowser() }
         } label: {
-            Label(title(phase), systemImage: symbol(phase))
-                .labelStyle(.titleAndIcon)
+            if phase.isRunning {
+                Image(systemName: "power")
+                    .accessibilityLabel("Server power and profile")
+            } else {
+                Label(title(phase), systemImage: symbol(phase))
+                    .labelStyle(.titleAndIcon)
+            }
         } primaryAction: {
             switch phase {
             case .stopped, .failed: app.startServer()
@@ -183,7 +188,7 @@ struct ServerControlButton: View {
     private func title(_ phase: ServerPhase) -> String {
         switch phase {
         case .stopped, .failed: "Start"
-        case .starting: "Stop"
+        case .starting: "Cancel"
         default: "Stop"
         }
     }
@@ -191,15 +196,15 @@ struct ServerControlButton: View {
     private func symbol(_ phase: ServerPhase) -> String {
         switch phase {
         case .stopped, .failed: "play.fill"
-        case .starting: "arrow.clockwise"
-        default: "stop.fill"
+        case .starting: "xmark"
+        default: "power"
         }
     }
 
     private func helpText(_ phase: ServerPhase) -> String {
         switch phase {
         case .stopped, .failed: "Start oMLX with scripts/serve.sh \(app.settings.serverProfile.rawValue) (⌥⌘S)"
-        case .starting: "Restart the starting server"
+        case .starting: "Cancel starting oMLX server (⌥⌘S)"
         default: "Stop oMLX (⌥⌘S) · menu for profiles and restart (⇧⌘R)"
         }
     }

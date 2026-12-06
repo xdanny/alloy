@@ -32,7 +32,7 @@ enum ServerPhase: Equatable {
         case .benchmarking: "Benchmark"
         case .degraded(let reason): "Ready · \(reason)"
         case .failed: "Failed"
-        case .external: "Ready (external)"
+        case .external: "Ready"
         }
     }
 

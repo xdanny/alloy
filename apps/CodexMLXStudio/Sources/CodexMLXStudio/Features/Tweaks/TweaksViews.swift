@@ -193,7 +193,7 @@ private struct TweakCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.m) {
+        VStack(alignment: .leading, spacing: Space.s) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).sectionLabelStyle()
                 if let subtitle {
@@ -202,7 +202,7 @@ private struct TweakCard<Content: View>: View {
             }
             content()
         }
-        .padding(Space.l)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .elevatedCard(radius: Radius.card)
     }
@@ -243,10 +243,7 @@ private struct SpeculativeSection: View {
         let mtpOn = tm.effective("mtp_enabled", model: model)?.bool ?? false
         let mode: SpeculativeModeChoice = dflashOn ? .dflash : (mtpOn ? .mtp : .off)
 
-        TweakCard(
-            "Speculative Decoding",
-            subtitle: "DFlash2 Q4 adaptive beats MTP (+18% to +92%) and stays lossless at temperature=1.0, min_p=0."
-        ) {
+        TweakCard("Speculative Decoding") {
             TweakRow("Mode") {
                 TactileSegmentedControl(
                     options: SpeculativeModeChoice.allCases,
@@ -297,7 +294,7 @@ private struct SpeculativeSection: View {
 
                 Hairline()
                 let block = tm.effective("dflash_block_size", model: model)?.int ?? 4
-                TweakRow("Block Size", hint: "Recommended: 6 for Qwen4-35B") {
+                TweakRow("Block Size", hint: model.id.lowercased().contains("qwen4") ? "Recommended: 6" : nil) {
                     Stepper("\(block)", value: Binding(
                         get: { block },
                         set: { tm.stage("dflash_block_size", value: .number(Double($0)), model: model, draftsDir: app.draftsDir) }
@@ -449,10 +446,7 @@ private struct ThinkingSamplingSection: View {
 
     var body: some View {
         let tm = app.tweaks
-        TweakCard(
-            "Thinking & Sampling",
-            subtitle: "Official Qwen4 coding defaults preserve reasoning quality without slowing DFlash2."
-        ) {
+        TweakCard("Thinking & Sampling") {
             TweakRow("Official Quality Preset", hint: "temp 1.0 · top_p 0.95 · top_k 20 · min_p 0.0") {
                 Button("Apply Qwen4 Quality") {
                     tm.stageQwen4QualityDefaults(model: model, draftsDir: app.draftsDir)
@@ -464,7 +458,7 @@ private struct ThinkingSamplingSection: View {
             let budgetOn = tm.effective("thinking_budget_enabled", model: model)?.bool ?? false
             TweakRow(
                 "Thinking Budget",
-                hint: budgetOn ? "Caps reasoning tokens per turn." : "Unlimited by default — toggle on to cap reasoning tokens per turn."
+                hint: budgetOn ? "Caps reasoning tokens per turn." : nil
             ) {
                 HStack(spacing: Space.s) {
                     if !budgetOn {

@@ -222,7 +222,6 @@ final class ConnectModel {
 struct ConnectView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showDetails = false
 
     var body: some View {
         @Bindable var cm = app.connect
@@ -301,37 +300,9 @@ struct ConnectView: View {
                     .disabled(cm.isLoading)
                 }
 
-                // 2. Target Model Context Strip + Two-Part Readiness Bar
-                HStack(spacing: Space.m) {
-                    HStack(spacing: Space.s) {
-                        Text("Target").sectionLabelStyle()
-                        if let m = model {
-                            Text(m.alias).font(.callout.weight(.semibold))
-                            Text(m.id).font(Typo.monoCaption).foregroundStyle(Palette.text2)
-                            Badge(text: m.loaded ? "Loaded" : "Not loaded", tint: m.loaded ? Palette.live : Palette.text2)
-                            if !m.loaded && app.phase.isRunning {
-                                Button("Load now") { app.load(m.id) }
-                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.accent))
-                            }
-                        } else {
-                            Text("No model selected").font(Typo.monoSmall).foregroundStyle(Palette.text2)
-                        }
-                    }
-                    Spacer()
-                    HStack(spacing: 5) {
-                        Text(tab == .claude ? app.settings.anthropicBase : app.settings.openAIBase)
-                            .font(Typo.monoCaption)
-                            .foregroundStyle(Palette.text2)
-                        CopyButton(value: tab == .claude ? app.settings.anthropicBase : app.settings.openAIBase)
-                    }
-                }
-                .padding(.horizontal, Space.m)
-                .padding(.vertical, 9)
-                .insetCodeWell(fallbackRadius: Radius.field)
-
-                // 3. Job 1 (Client Model Setup) + Job 2 (Interactive 9-Tool Alloy MCP Studio)
+                // 2. Job 1 (Client Model Setup) + Job 2 (Alloy MCP Server)
                 VStack(alignment: .leading, spacing: Space.l) {
-                    UseModelSection(tab: tab, client: client, model: model, showDetails: $showDetails)
+                    UseModelSection(tab: tab, client: client, model: model)
                     MCPSetupSection(tab: tab, client: client)
                 }
                 .id(tab)
@@ -362,30 +333,36 @@ private struct UseModelSection: View {
     let tab: ConnectClientTab
     let client: ClientStatus?
     let model: ModelEntry?
-    @Binding var showDetails: Bool
 
     var body: some View {
         @Bindable var cm = app.connect
         let modelID = model?.id ?? ""
         let probeKey = "\(tab.rawValue):\(modelID)"
         let probe = cm.probes[probeKey]
-        let meta = HarnessIdentity.info(for: tab)
+        let endpointURL = tab == .claude ? app.settings.anthropicBase : app.settings.openAIBase
 
         VStack(alignment: .leading, spacing: Space.m) {
             HStack(alignment: .top, spacing: Space.m) {
-                EmblemBadge(symbol: meta.symbol, tint: meta.tint, size: 34)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(tab == .t3 ? "Use \(model?.alias ?? "this model") in T3 Code (via Pi)" : "Use \(model?.alias ?? "this model") in \(tab.label)")
+                    Text(tab == .t3 ? "T3 Code (via Pi)" : tab.label)
                         .font(.headline)
                     Text(statusSummary)
                         .font(.callout)
                         .foregroundStyle(Palette.text2)
                 }
                 Spacer(minLength: Space.m)
-                if client != nil {
-                    Badge(text: readinessBadge.label, tint: readinessBadge.tint)
-                } else if cm.isLoading {
-                    Badge(text: "Checking…", tint: Palette.text2)
+                HStack(spacing: Space.s) {
+                    HStack(spacing: 4) {
+                        Text(endpointURL)
+                            .font(Typo.monoCaption)
+                            .foregroundStyle(Palette.text3)
+                        CopyButton(value: endpointURL)
+                    }
+                    if client != nil {
+                        Badge(text: readinessBadge.label, tint: readinessBadge.tint)
+                    } else if cm.isLoading {
+                        Badge(text: "Checking…", tint: Palette.text2)
+                    }
                 }
             }
 
@@ -421,7 +398,9 @@ private struct UseModelSection: View {
                         .accessibilityIdentifier(AccessibilityID.connectThinkingPicker)
                     }
                     Toggle(isOn: $cm.piMakeDefault) {
-                        Text("Also set \(model?.alias ?? "this model") as Pi default (currently \(client?.currentDefault ?? "unset"))")
+                        let current = client?.currentDefault ?? "unset"
+                        let suffix = current == "omlx/\(modelID)" ? "already default" : "currently \(current)"
+                        Text("Set as Pi default (\(suffix))")
                             .font(.callout)
                             .foregroundStyle(Palette.text2)
                     }
@@ -430,7 +409,7 @@ private struct UseModelSection: View {
                 }
             } else if tab == .opencode {
                 Toggle(isOn: $cm.openCodeMakeDefault) {
-                    Text("Set as OpenCode default model (currently \(client?.currentDefault ?? "unset"))")
+                    Text("Set as OpenCode default (currently \(client?.currentDefault ?? "unset"))")
                         .font(.callout)
                         .foregroundStyle(Palette.text2)
                 }
@@ -491,7 +470,16 @@ private struct UseModelSection: View {
                         .disabled(!isInstalled || model == nil)
                 }
 
+                Button("Copy Command") { cm.copyCommand(tab: tab, raw: false, app: app) }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .disabled(model == nil)
+
                 Spacer()
+
+                if let m = model, !m.loaded && app.phase.isRunning {
+                    Button("Load \(m.alias)") { app.load(m.id) }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                }
 
                 Button {
                     cm.testModelAPI(tab: tab, app: app)
@@ -513,28 +501,8 @@ private struct UseModelSection: View {
                 StatusLine(kind: probe.ok ? .ok : .bad,
                            text: "Endpoint tested · \(probe.ttft.map { Fmt.duration($0) + " first output · " } ?? "")\(probe.detail)")
             }
-
-            DisclosureGroup("Command, endpoint & install steps", isExpanded: $showDetails) {
-                VStack(alignment: .leading, spacing: Space.s) {
-                    HStack(spacing: Space.s) {
-                        Button("Copy launch command") { cm.copyCommand(tab: tab, raw: false, app: app) }
-                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                        if tab == .claude {
-                            Button("Copy raw env command") { cm.copyCommand(tab: .claude, raw: true, app: app) }
-                                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                        }
-                    }
-                    if tab == .t3 {
-                        Text("T3 Code setup: 1) Install T3 Code + Pi (`npm install -g @earendil-works/pi-coding-agent`). 2) Click Configure above. 3) Reload T3 Code and pick `Pi → omlx/\(modelID)`.")
-                            .font(.caption).foregroundStyle(Palette.text2)
-                    }
-                }
-                .padding(.top, Space.xs)
-            }
-            .font(.caption)
-            .foregroundStyle(Palette.text2)
         }
-        .padding(Space.xl)
+        .padding(Space.l)
         .elevatedCard(radius: Radius.panel)
     }
 
@@ -638,15 +606,16 @@ private struct MCPSetupSection: View {
         let tools = (cm.mcpVerify?.toolSpecs.isEmpty == false) ? (cm.mcpVerify?.toolSpecs ?? Self.fallbackTools) : Self.fallbackTools
         let activeTool = tools.first { $0.name == selectedToolName } ?? tools.first
 
+        let isLiveVerified = cm.mcpVerify?.ok == true
+
         VStack(alignment: .leading, spacing: Space.m) {
-            HStack(alignment: .top, spacing: Space.m) {
-                EmblemBadge(symbol: "wrench.and.screwdriver.fill", tint: Palette.thinking, size: 34)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Alloy MCP Server in \(tab.label)")
+            HStack(alignment: .center, spacing: Space.m) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Alloy MCP Server")
                         .font(.headline)
-                    Text("Expose \(tools.count) stdio tools so \(tab.label) can inspect memory, load models, apply specs, and search Hugging Face.")
-                        .font(.callout)
-                        .foregroundStyle(Palette.text2)
+                    Text("\(tools.count) stdio tools · \(snippet.targetPath)")
+                        .font(Typo.monoCaption)
+                        .foregroundStyle(Palette.text3)
                 }
                 Spacer(minLength: Space.m)
                 if cm.isLoading && client == nil {
@@ -668,20 +637,30 @@ private struct MCPSetupSection: View {
 
             HStack(spacing: Space.s) {
                 if supportsAuto {
-                    Button((client?.mcpRegistered == true) ? "Update Alloy MCP in \(tab.label)…" : "Add Alloy MCP to \(tab.label)…") {
+                    Button((client?.mcpRegistered == true) ? "Update Alloy MCP…" : "Add Alloy MCP to \(tab.label)…") {
                         cm.previewConfigureMCP(tab: tab, app: app)
+                    }
+                    .buttonStyle(AlloyPrimaryButtonStyle())
+                } else {
+                    Button {
+                        Clipboard.copy(snippet.text)
+                        app.toasts.show("Copied MCP JSON", kind: .success)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption.weight(.semibold))
+                            Text(snippet.buttonLabel)
+                        }
                     }
                     .buttonStyle(AlloyPrimaryButtonStyle())
                 }
 
-                CopyButton(value: snippet.text, label: snippet.buttonLabel, bordered: true)
-
                 Button {
                     showInspector.toggle()
                 } label: {
-                    Label("Inspect tools (\(tools.count))", systemImage: showInspector ? "chevron.down" : "chevron.right")
+                    Label("Tools (\(tools.count))", systemImage: showInspector ? "chevron.down" : "chevron.right")
                 }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: showInspector ? Palette.thinking : nil))
+                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 .accessibilityIdentifier(AccessibilityID.connectMcpInspectToggle)
 
                 Spacer()
@@ -694,7 +673,7 @@ private struct MCPSetupSection: View {
                         Text("Verify MCP")
                     }
                 }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: cm.mcpVerify?.ok == true ? Palette.live : nil))
+                .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: isLiveVerified ? Palette.live : nil))
                 .accessibilityIdentifier(AccessibilityID.connectMcpVerifyBtn)
                 .disabled(cm.verifyingMCP)
             }
@@ -704,21 +683,28 @@ private struct MCPSetupSection: View {
                 StatusLine(
                     kind: v.ok ? .ok : .bad,
                     text: v.ok
-                        ? "Alloy stdio handshake passed\(timing) · \(v.toolCount) tools verified against \(v.baseURL)"
+                        ? "Stdio handshake passed\(timing) · \(v.toolCount) tools verified"
                         : (v.error ?? "MCP verification failed")
                 )
             }
 
-            // Interactive 9-Tool Explorer Drawer (docs/DESIGN.md §4.4)
+            // Lean 9-Tool Explorer Drawer (compact typed param summary + live vs static tag)
             if showInspector {
-                VStack(alignment: .leading, spacing: Space.m) {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    HStack {
+                        Text(isLiveVerified ? "Live stdio schema" : "Static spec · click Verify MCP for live check")
+                            .font(.caption)
+                            .foregroundStyle(Palette.text3)
+                        Spacer()
+                    }
                     FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
                         ForEach(tools) { tool in
                             let selected = activeTool?.name == tool.name
+                            let shortName = tool.name.hasPrefix("alloy_") ? String(tool.name.dropFirst(6)) : tool.name
                             Button {
                                 selectedToolName = tool.name
                             } label: {
-                                Text(tool.name)
+                                Text(shortName)
                                     .font(Typo.monoCaption.weight(selected ? .semibold : .regular))
                                     .foregroundStyle(selected ? Palette.text : Palette.text2)
                                     .padding(.horizontal, 9)
@@ -732,27 +718,35 @@ private struct MCPSetupSection: View {
                     }
 
                     if let activeTool {
-                        VStack(alignment: .leading, spacing: Space.s) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(activeTool.name).font(Typo.monoSmall.weight(.semibold))
-                                    Text(activeTool.description).font(.caption).foregroundStyle(Palette.text2)
-                                }
-                                Spacer()
-                                if activeTool.name == "alloy_status" {
-                                    Button {
-                                        cm.runVerifyMCP(app: app)
-                                    } label: {
-                                        Label("Run alloy_status", systemImage: "play.fill")
+                        Hairline()
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: Space.s) {
+                                Text(activeTool.name).font(Typo.monoSmall.weight(.semibold))
+                                Text("— \(activeTool.description)")
+                                    .font(.caption)
+                                    .foregroundStyle(Palette.text2)
+                                    .lineLimit(2)
+                            }
+                            let params = compactParams(from: activeTool.schemaJSON)
+                            if params.isEmpty {
+                                Text("Parameters: none")
+                                    .font(Typo.monoCaption)
+                                    .foregroundStyle(Palette.text3)
+                            } else {
+                                FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
+                                    ForEach(params, id: \.self) { p in
+                                        Text(p)
+                                            .font(Typo.monoCaption)
+                                            .foregroundStyle(Palette.text2)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Palette.fill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
-                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                                    .accessibilityIdentifier(AccessibilityID.connectMcpRunStatusBtn)
-                                    .disabled(cm.verifyingMCP)
                                 }
                             }
-                            SyntaxCodeBlock(code: activeTool.schemaJSON, language: "json")
                             if activeTool.name == "alloy_status", let out = cm.mcpVerify?.statusOutput, !out.isEmpty {
-                                SyntaxCodeBlock(code: String(out.prefix(1200)), language: "json")
+                                SyntaxCodeBlock(code: String(out.prefix(900)), language: "json")
+                                    .padding(.top, Space.xs)
                             }
                         }
                     }
@@ -761,17 +755,28 @@ private struct MCPSetupSection: View {
                 .insetCodeWell(fallbackRadius: Radius.field)
             }
 
-            DisclosureGroup("Show manual configuration (\(snippet.targetPath))", isExpanded: $showManual) {
+            DisclosureGroup(supportsAuto ? "Manual snippet (\(snippet.targetPath))" : "Preview JSON", isExpanded: $showManual) {
                 SyntaxCodeBlock(code: snippet.text, language: snippet.language)
                     .padding(.top, Space.xs)
             }
             .font(.caption)
             .foregroundStyle(Palette.text2)
         }
-        .padding(Space.xl)
+        .padding(Space.l)
         .elevatedCard(radius: Radius.panel)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.connectMcpCard)
+    }
+
+    private func compactParams(from schemaJSON: String) -> [String] {
+        guard let parsed = try? JSONValue.parse(schemaJSON),
+              let props = parsed["properties"]?.object,
+              !props.isEmpty else { return [] }
+        let req = Set(parsed["required"]?.stringArray ?? [])
+        return props.keys.sorted().map { key in
+            let typeName = props[key]?["type"]?.string ?? "any"
+            return req.contains(key) ? "\(key): \(typeName)*" : "\(key)?: \(typeName)"
+        }
     }
 
     private func mcpSnippet(tab: ConnectClientTab, repo: String, baseURL: String) -> (buttonLabel: String, targetPath: String, language: String, text: String) {
