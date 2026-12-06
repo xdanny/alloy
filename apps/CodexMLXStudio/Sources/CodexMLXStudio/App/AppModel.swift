@@ -74,11 +74,11 @@ final class AppModel {
     private(set) var bridgeInfo: BridgeInfo?
     private(set) var bridgeError: String?
     private(set) var presets: [StudioPreset] = []
-    private(set) var spawnedProfile: ServerProfile?
     private(set) var spawnedGuard: Double?
     private(set) var spawnedAt: Date?
     private var startTask: Task<Void, Never>?
     private var startWatchdog: Task<Void, Never>?
+    private var autoSyncTask: Task<Void, Never>?
     private var started = false
 
     init() {
@@ -155,27 +155,25 @@ final class AppModel {
     var phase: ServerPhase { telemetry.phase }
 
     var currentProfileLabel: String {
-        if let profile = spawnedProfile { return profile.rawValue }
+        if let g = spawnedGuard {
+            let formatted = g.rounded() == g ? "\(Int(g))" : String(format: "%.1f", g)
+            return "limit \(formatted) GB"
+        }
         if telemetry.guardBytes > 0 { return "limit \(Fmt.gibString(telemetry.guardBytes, decimals: 0)) GiB" }
-        return settings.serverProfile.rawValue
+        return settings.memoryLimitDisplayLabel
     }
 
-    func startServer(profile: ServerProfile? = nil, guardGB: Double? = nil) {
-        let profile = profile ?? settings.serverProfile
+    func startServer(guardGB: Double? = nil) {
         guard !phase.isStarting else { return }
         if telemetry.reachable {
-            toasts.show("oMLX is already running on :\(settings.port) — attached.", kind: .info)
+            toasts.show("oMLX is already running on :\(String(settings.port)) — attached.", kind: .info)
             return
         }
-        guard settings.repoIsValid else {
-            toasts.show("Repo not found at \(settings.repoPath). Set it in Settings (⌘,).", kind: .error)
-            return
-        }
-        settings.serverProfile = profile
-        let guardValue = guardGB ?? settings.customGuardGB ?? profile.defaultGuardGB
+        let guardValue = guardGB ?? settings.effectiveGuardGB
         telemetry.failure = nil
         telemetry.startingSince = Date()
-        log.appendSystem("starting serve.sh \(profile.rawValue)")
+        let caches = settings.ramScaledCacheSizes
+        log.appendSystem("starting omlx serve (guard \(Int(guardValue)) GB · hot \(caches.hot) / ssd \(caches.ssd))")
         startTask?.cancel()
         startTask = Task {
             guard await client.isLocalHost else {
@@ -190,7 +188,28 @@ final class AppModel {
                 telemetry.startingSince = nil
                 return
             }
-            let config = LaunchConfig(repoPath: settings.repoPath, profile: profile, port: targetPort, guardGB: guardValue, environment: env)
+            guard let omlxBin = ServerSupervisor.resolveOMLXBinary(preferred: bridgeInfo?.omlxBin, environment: env) else {
+                telemetry.startingSince = nil
+                let msg = "oMLX binary not found. Run `alloy setup --no-download` to install it."
+                telemetry.failure = (msg, nil)
+                toasts.show(msg, kind: .error)
+                return
+            }
+            let home = NSHomeDirectory()
+            let basePath = (env["OMLX_BASE_PATH"] ?? "\(home)/.omlx")
+            let cacheDir = (env["OMLX_CACHE_DIR"] ?? "\(basePath)/cache")
+            let config = LaunchConfig(
+                omlxBin: omlxBin,
+                basePath: basePath,
+                modelDir: modelsLibraryDir,
+                cacheDir: cacheDir,
+                host: "127.0.0.1",
+                port: targetPort,
+                guardGB: guardValue,
+                hotCacheMaxSize: caches.hot,
+                ssdCacheMaxSize: caches.ssd,
+                environment: env
+            )
             do {
                 try await supervisor.start(config)
                 guard !Task.isCancelled else {
@@ -198,7 +217,6 @@ final class AppModel {
                     telemetry.startingSince = nil
                     return
                 }
-                spawnedProfile = profile
                 spawnedGuard = guardValue
                 spawnedAt = Date()
                 armStartWatchdog()
@@ -219,6 +237,8 @@ final class AppModel {
                 guard let self, !Task.isCancelled else { return }
                 if self.telemetry.health?.isHealthy == true {
                     self.telemetry.startingSince = nil
+                    // Prevent oMLX from silently routing an unknown model ID to another checkpoint
+                    _ = try? await self.client.putGlobalSettings(["model_fallback": .bool(false)])
                     self.toasts.show("oMLX ready · \(self.currentProfileLabel)", kind: .success, duration: .seconds(2.5))
                     await self.telemetry.refreshModels()
                     return
@@ -277,33 +297,33 @@ final class AppModel {
         }
     }
 
-    func requestRestart(profile: ServerProfile? = nil, guardGB: Double? = nil) {
+    func requestRestart(guardGB: Double? = nil) {
         let active = telemetry.activeRequestCount + telemetry.waitingRequestCount
-        let switching = profile != nil && profile != (spawnedProfile ?? settings.serverProfile)
-        if active > 0 || switching {
-            let title = switching ? "Restart with \(profile!.title) profile?" : "Restart oMLX?"
+        let changingGuard = guardGB != nil && guardGB != (spawnedGuard ?? settings.effectiveGuardGB)
+        if active > 0 || (changingGuard && settings.confirmBeforeRestart) {
+            let title = changingGuard
+                ? "Restart with \(Int(guardGB ?? settings.effectiveGuardGB)) GB memory limit?"
+                : "Restart oMLX?"
             var message = active > 0 ? "\(active) request(s) are in flight and will be aborted. " : ""
-            message += "Loaded models are unloaded; serve.sh re-applies the offline model settings on start."
+            message += "Loaded models will be unloaded; your per-model settings are preserved."
             confirmation = PendingConfirmation(title: title, message: message, actionTitle: "Restart", destructive: true) { [weak self] in
-                self?.restartServer(profile: profile, guardGB: guardGB)
+                self?.restartServer(guardGB: guardGB)
             }
         } else {
-            restartServer(profile: profile, guardGB: guardGB)
+            restartServer(guardGB: guardGB)
         }
     }
 
-    func restartServer(profile: ServerProfile? = nil, guardGB: Double? = nil) {
+    func restartServer(guardGB: Double? = nil) {
         Task {
             if await supervisor.childPID != nil {
                 var newConfig: LaunchConfig?
-                if profile != nil || guardGB != nil, var cfg = await supervisor.config {
-                    if let profile { cfg.profile = profile; settings.serverProfile = profile }
-                    cfg.guardGB = guardGB ?? profile?.defaultGuardGB ?? cfg.guardGB
+                if let guardGB, var cfg = await supervisor.config {
+                    cfg.guardGB = guardGB
                     newConfig = cfg
-                    spawnedProfile = cfg.profile
-                    spawnedGuard = cfg.guardGB
+                    spawnedGuard = guardGB
                 }
-                log.appendSystem("restarting")
+                log.appendSystem("restarting omlx serve")
                 telemetry.startingSince = Date()
                 do {
                     try await supervisor.restart(with: newConfig)
@@ -313,8 +333,8 @@ final class AppModel {
                     toasts.show(error.localizedDescription, kind: .error)
                 }
             } else if telemetry.reachable {
-                if profile != nil {
-                    toasts.show("This server was not started by Studio, so its profile can't be changed. Stop it, then Start \(profile!.title).", kind: .warning, duration: .seconds(6))
+                if guardGB != nil {
+                    toasts.show("This server was not started by Alloy, so its memory limit can't be changed live. Stop it, then Start Server.", kind: .warning, duration: .seconds(6))
                     return
                 }
                 do {
@@ -324,7 +344,7 @@ final class AppModel {
                     toasts.show(error.localizedDescription, kind: .error, duration: .seconds(8))
                 }
             } else {
-                startServer(profile: profile, guardGB: guardGB)
+                startServer(guardGB: guardGB)
             }
         }
     }
@@ -384,7 +404,7 @@ final class AppModel {
             } catch let error as OMLXError {
                 var message = error.localizedDescription
                 if error.status == 507 {
-                    message = "Refused: \(message). Use PLE·SSD or the 36 GB preset."
+                    message = "Refused: \(message). Enable PLE SSD Offload in Model Settings or raise the Memory Limit."
                 }
                 telemetry.loadErrors[id] = message
             } catch {
@@ -657,8 +677,39 @@ final class AppModel {
                     selectedModelID = telemetry.loadedModels.first?.id ?? telemetry.defaultModelID ?? telemetry.models.first?.id
                 }
                 toasts.show("Moved \(model.alias) to Trash", kind: .success)
+                scheduleHarnessSyncIfNeeded(reason: "removed \(model.alias)")
             } catch {
                 toasts.show("Could not delete \(model.alias): \(error.localizedDescription)", kind: .error)
+            }
+        }
+    }
+
+    /// Debounced, local-only catalog sync across already-connected harnesses (never alters defaults or cloud providers).
+    func scheduleHarnessSyncIfNeeded(reason: String) {
+        guard settings.autoSyncHarnesses, settings.repoIsValid else { return }
+        autoSyncTask?.cancel()
+        let capturedRepo = settings.repoPath
+        let capturedBaseURL = settings.rootURL.absoluteString
+        autoSyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard let self, !Task.isCancelled else { return }
+            guard await self.client.isLocalHost else { return }
+            do {
+                let res = try await BridgeRunner.syncClients(
+                    repo: capturedRepo,
+                    clients: nil,
+                    baseURL: capturedBaseURL,
+                    dryRun: false
+                )
+                if res.changedCount > 0 {
+                    let targets = res.syncedClients.joined(separator: ", ")
+                    self.log.appendSystem("auto-synced local catalog (\(reason)) -> \(targets)")
+                }
+                if !self.connect.clients.isEmpty {
+                    self.connect.refresh(app: self)
+                }
+            } catch {
+                self.log.appendSystem("auto-sync skipped (\(reason)): \(error.localizedDescription)")
             }
         }
     }

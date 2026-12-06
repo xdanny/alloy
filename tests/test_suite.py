@@ -105,9 +105,18 @@ class CoreSuiteTests(unittest.TestCase):
     def test_uv_cli_pi_config_and_bench_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            models_dir = root / "models"
+            (models_dir / "qwen4-35b-oq6e-mtp").mkdir(parents=True)
+            (models_dir / "qwen4-35b-oq6e-mtp" / "config.json").write_text(json.dumps({
+                "model_type": "qwen4_moe",
+                "max_position_embeddings": 1_048_576,
+            }))
             env = {
+                "OMLX_MODEL_DIR": str(models_dir),
+                "OMLX_BASE_URL": "http://127.0.0.1:1",
                 "PI_CODING_AGENT_DIR": str(root / "pi-agent"),
                 "T3_SETTINGS_PATH": str(root / "t3-settings.json"),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
             with patch.dict(cli.os.environ, env, clear=False):
                 cli.main(["pi", "--model", "qwen4-5bit", "--thinking", "high", "--configure-t3"])
@@ -116,9 +125,26 @@ class CoreSuiteTests(unittest.TestCase):
             t3_cfg = json.loads((root / "t3-settings.json").read_text())
             self.assertEqual(settings_cfg["defaultModel"], "qwen4-35b-oq5e-mtp")
             self.assertEqual(settings_cfg["defaultThinkingLevel"], "high")
-            self.assertEqual(models_cfg["providers"]["omlx"]["models"][0]["contextWindow"], 262144)
+            by_id = {m["id"]: m for m in models_cfg["providers"]["omlx"]["models"]}
+            self.assertEqual(by_id["qwen4-35b-oq6e-mtp"]["contextWindow"], 1_048_576)
+            self.assertIn("qwen4-35b-oq5e-mtp", by_id)
             self.assertTrue(t3_cfg["providerInstances"]["pi"]["enabled"])
-            self.assertIn("qwen4-35b-oq6e-mtp", [m["id"] for m in models_cfg["providers"]["omlx"]["models"]])
+
+        # Direct `alloy serve` launches `omlx serve` directly without touching serve.sh unless --profile is passed
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_omlx = Path(tmp) / "omlx"
+            fake_omlx.write_text("#!/bin/sh\n")
+            fake_omlx.chmod(0o755)
+            with patch.dict(cli.os.environ, {"OMLX_BIN": str(fake_omlx)}, clear=False), \
+                 patch.object(cli.os, "execvpe") as exec_mock, \
+                 patch.object(cli.socket, "create_connection", side_effect=ConnectionRefusedError):
+                cli.main(["serve", "--port", "8123", "--memory-guard-gb", "40"])
+            exec_cmd = exec_mock.call_args.args[1]
+            self.assertEqual(exec_cmd[0], str(fake_omlx))
+            self.assertEqual(exec_cmd[1], "serve")
+            self.assertIn("--memory-guard-gb", exec_cmd)
+            self.assertEqual(exec_cmd[exec_cmd.index("--memory-guard-gb") + 1], "40")
+            self.assertIn("--hot-cache-write-through", exec_cmd)
 
         with patch.object(cli, "_exec_script") as run_bench:
             cli.main(["bench", "--full", "--thinking", "on", "--max-tokens", "16384"])

@@ -196,6 +196,11 @@ actor OMLXClient {
         try await send("PUT", OMLXPaths.model(id, "settings"), body: .object(patch.values), timeout: 30).0
     }
 
+    @discardableResult
+    func putGlobalSettings(_ patch: [String: JSONValue]) async throws -> JSONValue {
+        try await send("PUT", "/admin/api/global-settings", body: .object(patch), timeout: 15).0
+    }
+
     var isLocalHost: Bool {
         let host = (baseURL.host() ?? "").lowercased()
         return host == "127.0.0.1" || host == "localhost" || host == "::1"

@@ -68,7 +68,7 @@ class _MockOMLXHandler(http.server.BaseHTTPRequestHandler):
                 "id": "chatcmpl-test",
                 "model": body.get("model"),
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14},
+                "usage": {"prompt_tokens": 1024 if body.get("stream") else 12, "completion_tokens": 64 if body.get("stream") else 2, "total_tokens": 1088 if body.get("stream") else 14},
             })
         else:
             self._send_json(404, {"error": f"unhandled POST {self.path}"})
@@ -148,39 +148,91 @@ class AlloyMCPStdioTests(unittest.TestCase):
                     out[obj["id"]] = obj
         return proc.returncode, out
 
-    def test_mcp_initialize_tools_and_all_nine_tools_roundtrip(self) -> None:
-        code, res = self._rpc_session([
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "alloy_status", "arguments": {}}},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "alloy_list_models", "arguments": {}}},
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "alloy_load_model", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
-            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "alloy_quick_test", "arguments": {"model_id": "qwen4-35b-oq6e-mtp", "prompt": "Say OK"}}},
-            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "alloy_set_default_model", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
-            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "alloy_apply_suggested_specs", "arguments": {"model_id": "qwen4-35b-oq6e-mtp", "load": False}}},
-            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "alloy_apply_suggested_specs", "arguments": {"model_id": "custom-org/mystery-7b-4bit"}}},
-            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "alloy_search_hf_models", "arguments": {"query": "Qwen4", "fit_my_mac": True}}},
-            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "alloy_download_hf_model", "arguments": {"repo_id": "mlx-community/Qwen4-35B-A3B-oQ6e-mtp"}}},
-            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "alloy_unload_model", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
-        ])
-        self.assertEqual(code, 0)
-        self.assertIn("serverInfo", res[1]["result"])
-        tool_names = {t["name"] for t in res[2]["result"]["tools"]}
-        self.assertEqual(tool_names, studio.EXPECTED_MCP_TOOLS)
+    def test_mcp_initialize_tools_and_all_thirteen_tools_roundtrip(self) -> None:
+        import tempfile
 
-        for req_id in range(3, 13):
-            self.assertFalse(res[req_id]["result"].get("isError", False), f"Request {req_id} failed: {res[req_id]}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pi_dir = root / "pi-agent"
+            pi_dir.mkdir()
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {"omlx": {"baseUrl": self.base_url + "/v1", "models": [{"id": "user-custom"}]}}
+            }))
+            env_patch = {
+                "OMLX_MODEL_DIR": str(root / "empty-models"),
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
+                "CODEX_HOME": str(root / "codex"),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            old_env = {k: os.environ.get(k) for k in env_patch}
+            os.environ.update(env_patch)
+            try:
+                code, res = self._rpc_session([
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "alloy_status", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "alloy_list_models", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "alloy_load_model", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "alloy_quick_test", "arguments": {"model_id": "qwen4-35b-oq6e-mtp", "prompt": "Say OK"}}},
+                    {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "alloy_set_default_model", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "alloy_apply_suggested_specs", "arguments": {"model_id": "qwen4-35b-oq6e-mtp", "reload": False}}},
+                    {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "alloy_apply_suggested_specs", "arguments": {"model_id": "custom-org/mystery-7b-4bit"}}},
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "alloy_search_hf_models", "arguments": {"query": "Qwen4", "fit_my_mac": True}}},
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "alloy_download_hf_model", "arguments": {"repo_id": "mlx-community/Qwen4-35B-A3B-oQ6e-mtp"}}},
+                    {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "alloy_get_model_settings", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
+                    {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "alloy_update_model_settings", "arguments": {"model_id": "qwen4-35b-oq6e-mtp", "settings": {"temperature": 0.85, "dflash_block_size": 6}, "reload": True}}},
+                    {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "alloy_speed_check", "arguments": {"model_id": "qwen4-35b-oq6e-mtp", "prompt_tokens": 1024, "max_tokens": 64}}},
+                    {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "alloy_sync_clients", "arguments": {"dry_run": False}}},
+                    {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "alloy_unload_model", "arguments": {"model_id": "qwen4-35b-oq6e-mtp"}}},
+                ])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
-        # Unrecognized model MUST return supported=False rather than guessing Qwen4 settings
-        mystery = json.loads(res[9]["result"]["content"][0]["text"])
-        self.assertFalse(mystery["supported"])
+            self.assertEqual(code, 0)
+            self.assertIn("serverInfo", res[1]["result"])
+            tool_names = {t["name"] for t in res[2]["result"]["tools"]}
+            self.assertEqual(tool_names, studio.EXPECTED_MCP_TOOLS)
+            self.assertEqual(len(tool_names), 13)
 
-        # Hardware-fit search filters out 420 GB monster model
-        search_res = json.loads(res[10]["result"]["content"][0]["text"])
-        repo_ids = [m["repo_id"] for m in search_res["models"]]
-        self.assertIn("mlx-community/Qwen4-35B-A3B-oQ6e-mtp", repo_ids)
-        self.assertNotIn("mlx-community/Huge-405B-8bit", repo_ids)
+            for req_id in range(3, 17):
+                self.assertFalse(res[req_id]["result"].get("isError", False), f"Request {req_id} failed: {res[req_id]}")
+
+            # Unrecognized model MUST return supported=False rather than guessing Qwen4 settings
+            mystery = json.loads(res[9]["result"]["content"][0]["text"])
+            self.assertFalse(mystery["supported"])
+
+            # Hardware-fit search filters out 420 GB monster model
+            search_res = json.loads(res[10]["result"]["content"][0]["text"])
+            repo_ids = [m["repo_id"] for m in search_res["models"]]
+            self.assertIn("mlx-community/Qwen4-35B-A3B-oQ6e-mtp", repo_ids)
+            self.assertNotIn("mlx-community/Huge-405B-8bit", repo_ids)
+
+            # Inspect + tune + speed-check + sync assertions
+            got_settings = json.loads(res[12]["result"]["content"][0]["text"])
+            self.assertTrue(got_settings["capabilities"]["dflash_compatible"])
+            self.assertNotIn("trust_remote_code", got_settings["suggested_specs"])
+
+            tuned = json.loads(res[13]["result"]["content"][0]["text"])
+            self.assertEqual(tuned["updated"]["temperature"], 0.85)
+            self.assertTrue(tuned["reloaded"])
+
+            speed = json.loads(res[14]["result"]["content"][0]["text"])
+            self.assertEqual(speed["prompt_tokens"], 1024)
+            self.assertGreater(speed["decode_tps"], 0)
+
+            synced = json.loads(res[15]["result"]["content"][0]["text"])
+            self.assertEqual(synced["synced_clients"], ["pi"])
+            pi_after = json.loads((pi_dir / "models.json").read_text())
+            pi_ids = {m["id"] for m in pi_after["providers"]["omlx"]["models"]}
+            self.assertIn("user-custom", pi_ids)
+            self.assertIn("qwen4-35b-oq6e-mtp", pi_ids)
+            self.assertIn("custom-org/mystery-7b-4bit", pi_ids)
 
     def test_mcp_error_handling_and_studio_verify_exit_codes(self) -> None:
         code, res = self._rpc_session([
@@ -193,7 +245,7 @@ class AlloyMCPStdioTests(unittest.TestCase):
         # Healthy backend passes verify_mcp
         ok_res = studio.verify_mcp(base_url=self.base_url)
         self.assertTrue(ok_res["ok"])
-        self.assertEqual(ok_res["tool_count"], 9)
+        self.assertEqual(ok_res["tool_count"], 13)
 
         # Refused backend MUST fail verify_mcp AND return non-zero CLI exit code
         bad_res = studio.verify_mcp(base_url="http://127.0.0.1:1")

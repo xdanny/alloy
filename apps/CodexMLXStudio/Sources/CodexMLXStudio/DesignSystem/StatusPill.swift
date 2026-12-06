@@ -72,24 +72,23 @@ struct StatusPillButton: View {
 
                 Hairline()
 
-                // Startup Profile selector
+                // Hardware-proportional Memory Limit row (no profile clobbering!)
                 HStack(spacing: Space.s) {
-                    Text("Profile")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Palette.text2)
-                    Spacer()
-                    Picker("Profile", selection: Binding(
-                        get: { app.settings.serverProfile },
-                        set: { p in
-                            showPopover = false
-                            if phase.isRunning { app.requestRestart(profile: p) } else { app.startServer(profile: p) }
-                        }
-                    )) {
-                        ForEach(ServerProfile.allCases) { p in Text(p.menuTitle).tag(p) }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Memory Limit")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Palette.text2)
+                        Text(app.settings.memoryLimitDisplayLabel)
+                            .font(Typo.monoCaption.monospacedDigit())
+                            .foregroundStyle(Palette.text)
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(maxWidth: 190, alignment: .trailing)
+                    Spacer()
+                    Button("Change…") {
+                        showPopover = false
+                        customGuard = app.settings.customGuardGB.map { String(format: "%g", $0) } ?? ""
+                        showCustomGuard = true
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 }
 
                 // Explicit named lifecycle controls
@@ -119,12 +118,6 @@ struct StatusPillButton: View {
                         .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
                     }
                     Spacer()
-                    Button("Custom Guard…") {
-                        showPopover = false
-                        customGuard = app.settings.customGuardGB.map { String(format: "%g", $0) } ?? ""
-                        showCustomGuard = true
-                    }
-                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 }
 
                 Hairline()
@@ -151,19 +144,22 @@ struct StatusPillButton: View {
             .padding(Space.l)
             .background(Palette.cardFill)
         }
-        .alert("Custom memory guard", isPresented: $showCustomGuard) {
-            TextField("GB, e.g. 40", text: $customGuard)
+        .alert("Memory Limit", isPresented: $showCustomGuard) {
+            TextField("GB, e.g. \(Int(app.settings.autoMemoryGuardGB))", text: $customGuard)
             Button("Apply") {
-                let value = Double(customGuard.trimmingCharacters(in: .whitespaces))
-                app.settings.customGuardGB = value
-                if phase.isRunning { app.requestRestart(guardGB: value) } else { app.startServer(guardGB: value) }
+                if let value = Double(customGuard.trimmingCharacters(in: .whitespaces)), value >= 8 {
+                    app.settings.customGuardGB = value
+                    if phase.isRunning { app.requestRestart(guardGB: value) } else { app.startServer(guardGB: value) }
+                }
             }
-            Button("Use profile default") {
+            Button("Use Auto (\(Int(app.settings.autoMemoryGuardGB)) GB)") {
                 app.settings.customGuardGB = nil
+                let autoVal = app.settings.autoMemoryGuardGB
+                if phase.isRunning { app.requestRestart(guardGB: autoVal) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Passed to serve.sh as OMLX_MEMORY_GUARD_GB. Applies on the next start or restart.")
+            Text("Passed directly to omlx serve as --memory-guard-gb. Your per-model settings are preserved.")
         }
     }
 
@@ -185,14 +181,14 @@ struct StatusPillButton: View {
         switch phase {
         case .failed(let m, _): "Failed — click to open Diagnostics.\n\(m)"
         case .external(let pid): "Healthy server not started by Alloy (pid \(pid)) — click for controls"
-        case .stopped: "oMLX offline — click to start or pick profile"
+        case .stopped: "oMLX offline — click to start or set memory limit"
         case .starting: "Starting oMLX — click to inspect or cancel"
         default: "Server status: \(phase.label) — click for live telemetry and controls"
         }
     }
 }
 
-/// One contextual server button (Start / Stop / Restart while starting) with the profile menu.
+/// One contextual server button (Start / Stop / Restart while starting) with memory limit menu.
 struct ServerControlButton: View {
     @Environment(AppModel.self) private var app
     @Environment(\.openWindow) private var openWindow
@@ -202,15 +198,19 @@ struct ServerControlButton: View {
     var body: some View {
         let phase = app.phase
         Menu {
-            Section("Profile") {
-                ForEach(ServerProfile.allCases) { p in
-                    Button {
-                        if phase.isRunning { app.requestRestart(profile: p) } else { app.startServer(profile: p) }
-                    } label: {
-                        if p == app.settings.serverProfile { Label(p.menuTitle, systemImage: "checkmark") } else { Text(p.menuTitle) }
+            Section("Memory Limit") {
+                Button {
+                    app.settings.customGuardGB = nil
+                    let autoVal = app.settings.autoMemoryGuardGB
+                    if phase.isRunning { app.requestRestart(guardGB: autoVal) } else { app.startServer(guardGB: autoVal) }
+                } label: {
+                    if app.settings.customGuardGB == nil {
+                        Label("Auto (\(Int(app.settings.autoMemoryGuardGB)) GB)", systemImage: "checkmark")
+                    } else {
+                        Text("Auto (\(Int(app.settings.autoMemoryGuardGB)) GB)")
                     }
                 }
-                Button("Custom guard…") {
+                Button("Custom limit…") {
                     customGuard = app.settings.customGuardGB.map { String(format: "%g", $0) } ?? ""
                     showCustomGuard = true
                 }
@@ -225,7 +225,7 @@ struct ServerControlButton: View {
         } label: {
             if phase.isRunning {
                 Image(systemName: "power")
-                    .accessibilityLabel("Server power and profile")
+                    .accessibilityLabel("Server power and memory limit")
             } else {
                 Label(title(phase), systemImage: symbol(phase))
                     .labelStyle(.titleAndIcon)
@@ -239,19 +239,20 @@ struct ServerControlButton: View {
         .menuIndicator(.visible)
         .fixedSize()
         .help(helpText(phase))
-        .alert("Custom memory guard", isPresented: $showCustomGuard) {
-            TextField("GB, e.g. 40", text: $customGuard)
+        .alert("Memory Limit", isPresented: $showCustomGuard) {
+            TextField("GB, e.g. \(Int(app.settings.autoMemoryGuardGB))", text: $customGuard)
             Button("Apply") {
-                let value = Double(customGuard.trimmingCharacters(in: .whitespaces))
-                app.settings.customGuardGB = value
-                if phase.isRunning { app.requestRestart(guardGB: value) } else { app.startServer(guardGB: value) }
+                if let value = Double(customGuard.trimmingCharacters(in: .whitespaces)), value >= 8 {
+                    app.settings.customGuardGB = value
+                    if phase.isRunning { app.requestRestart(guardGB: value) } else { app.startServer(guardGB: value) }
+                }
             }
-            Button("Use profile default") {
+            Button("Use Auto (\(Int(app.settings.autoMemoryGuardGB)) GB)") {
                 app.settings.customGuardGB = nil
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Passed to serve.sh as OMLX_MEMORY_GUARD_GB. Applies on the next start or restart.")
+            Text("Passed directly to omlx serve as --memory-guard-gb. Your per-model settings are preserved.")
         }
     }
 
@@ -273,9 +274,9 @@ struct ServerControlButton: View {
 
     private func helpText(_ phase: ServerPhase) -> String {
         switch phase {
-        case .stopped, .failed: "Start oMLX with scripts/serve.sh \(app.settings.serverProfile.rawValue) (⌥⌘S)"
+        case .stopped, .failed: "Start oMLX directly (\(app.settings.memoryLimitDisplayLabel)) (⌥⌘S)"
         case .starting: "Cancel starting oMLX server (⌥⌘S)"
-        default: "Stop oMLX (⌥⌘S) · menu for profiles and restart (⇧⌘R)"
+        default: "Stop oMLX (⌥⌘S) · menu for memory limit and restart (⇧⌘R)"
         }
     }
 }

@@ -19,7 +19,7 @@ enum ConnectClientTab: String, CaseIterable, Identifiable {
         }
     }
 
-    var bridgeID: String { self == .t3 ? "pi" : rawValue }
+    var bridgeID: String { rawValue }
 }
 
 struct ProbeOutcome: Equatable {
@@ -56,10 +56,15 @@ final class ConnectModel {
         if mcpVerify?.baseURL != app.settings.rootURL.absoluteString {
             mcpVerify = nil
         }
+        let baseURL = app.settings.rootURL.absoluteString
         Task {
             defer { isLoading = false }
             do {
-                clients = try await BridgeRunner.clients(repo: app.settings.repoPath, defaultModel: app.telemetry.defaultModelID)
+                clients = try await BridgeRunner.clients(
+                    repo: app.settings.repoPath,
+                    defaultModel: app.telemetry.defaultModelID,
+                    baseURL: baseURL
+                )
             } catch {
                 app.toasts.show("Failed to inspect clients: \(error.localizedDescription)", kind: .error)
             }
@@ -70,14 +75,100 @@ final class ConnectModel {
         clients.first { $0.id == tab.bridgeID }
     }
 
+    /// Connected catalog harnesses whose saved oMLX model list differs from live local models.
+    var driftedClients: [ClientStatus] {
+        clients.filter { $0.id != "t3" && $0.catalogDrift?.hasDrift == true }
+    }
+
+    func previewSyncAll(app: AppModel, targets: [String]? = nil) {
+        let capturedRepo = app.settings.repoPath
+        let capturedBaseURL = app.settings.rootURL.absoluteString
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let plan = try await BridgeRunner.syncClients(
+                    repo: capturedRepo,
+                    clients: targets,
+                    baseURL: capturedBaseURL,
+                    dryRun: true
+                )
+                pendingProposal = ConfigureProposal(plan: plan) { [weak self] in
+                    let applied = try await BridgeRunner.syncClients(
+                        repo: capturedRepo,
+                        clients: targets,
+                        baseURL: capturedBaseURL,
+                        dryRun: false
+                    )
+                    let names = applied.syncedClients.joined(separator: ", ")
+                    app.toasts.show("Synced local models to \(names.isEmpty ? "harnesses" : names)", kind: .success)
+                    self?.refresh(app: app)
+                }
+            } catch {
+                app.toasts.show(error.localizedDescription, kind: .error)
+            }
+        }
+    }
+
+    func previewConfigureT3Bridge(enablePi: Bool, alsoSyncPi: Bool, app: AppModel) {
+        let capturedRepo = app.settings.repoPath
+        let capturedBaseURL = app.settings.rootURL.absoluteString
+        let targets: [String] = alsoSyncPi ? ["pi", "t3"] : ["t3"]
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let plan: ConfigurePlan
+                if enablePi && alsoSyncPi {
+                    plan = try await BridgeRunner.syncClients(
+                        repo: capturedRepo,
+                        clients: targets,
+                        baseURL: capturedBaseURL,
+                        dryRun: true
+                    )
+                } else {
+                    plan = try await BridgeRunner.configureT3(
+                        repo: capturedRepo,
+                        driver: "pi",
+                        enabled: enablePi,
+                        dryRun: true
+                    )
+                }
+                pendingProposal = ConfigureProposal(plan: plan) { [weak self] in
+                    if enablePi && alsoSyncPi {
+                        _ = try await BridgeRunner.syncClients(
+                            repo: capturedRepo,
+                            clients: targets,
+                            baseURL: capturedBaseURL,
+                            dryRun: false
+                        )
+                    } else {
+                        _ = try await BridgeRunner.configureT3(
+                            repo: capturedRepo,
+                            driver: "pi",
+                            enabled: enablePi,
+                            dryRun: false
+                        )
+                    }
+                    app.toasts.show(enablePi ? "Enabled Pi local bridge in T3 Code" : "Disabled Pi provider in T3 Code", kind: .success)
+                    self?.refresh(app: app)
+                }
+            } catch {
+                app.toasts.show(error.localizedDescription, kind: .error)
+            }
+        }
+    }
+
     func previewConfigure(tab: ConnectClientTab, app: AppModel) {
+        if tab == .t3 {
+            previewConfigureT3Bridge(enablePi: true, alsoSyncPi: true, app: app)
+            return
+        }
         guard let model = app.effectiveSelectedModelID else { return }
         let ctx = app.selectedModel?.contextWindow
         let bridgeClient = tab == .codex ? "codex-profile" : tab.bridgeID
         guard ["pi", "opencode", "codex-profile"].contains(bridgeClient) else { return }
-        let includeT3 = tab == .t3
-        let makeDef = tab == .opencode ? openCodeMakeDefault : ((tab == .pi || tab == .t3) ? piMakeDefault : false)
-        let capturedThinking = (tab == .pi || tab == .t3 || tab == .codex) ? piThinking : nil
+        let makeDef = tab == .opencode ? openCodeMakeDefault : (tab == .pi ? piMakeDefault : false)
+        // Only send Pi's thinking picker to Pi (never leak Pi thinking level into Codex profile!)
+        let capturedThinking: String? = tab == .pi ? piThinking : nil
         let capturedRepo = app.settings.repoPath
         let capturedBaseURL = app.settings.rootURL.absoluteString
         Task { [weak self] in
@@ -88,7 +179,7 @@ final class ConnectModel {
                     thinking: capturedThinking,
                     context: ctx, baseURL: capturedBaseURL,
                     makeDefault: makeDef,
-                    t3: includeT3, dryRun: true
+                    t3: false, dryRun: true
                 )
                 pendingProposal = ConfigureProposal(plan: plan) { [weak self] in
                     _ = try await BridgeRunner.configure(
@@ -96,9 +187,9 @@ final class ConnectModel {
                         thinking: capturedThinking, context: ctx,
                         baseURL: capturedBaseURL,
                         makeDefault: makeDef,
-                        t3: includeT3, dryRun: false
+                        t3: false, dryRun: false
                     )
-                    app.toasts.show("Updated configuration cleanly", kind: .success)
+                    app.toasts.show("Updated \(tab.label) configuration cleanly", kind: .success)
                     self?.refresh(app: app)
                 }
             } catch {
@@ -153,11 +244,12 @@ final class ConnectModel {
 
     func launch(tab: ConnectClientTab, app: AppModel) {
         guard let model = app.effectiveSelectedModelID else { return }
+        let cliClient = tab == .t3 ? "pi" : tab.bridgeID
         let ctx = app.selectedModel?.contextWindow ?? 1_048_576
         Task {
             do {
                 let built = try await BridgeRunner.command(
-                    repo: app.settings.repoPath, client: tab.bridgeID, model: model,
+                    repo: app.settings.repoPath, client: cliClient, model: model,
                     thinking: piThinking, context: ctx,
                     baseURL: app.settings.rootURL.absoluteString,
                     tiers: (nil, nil, nil), crossSession: claudeCrossSession,
@@ -172,11 +264,12 @@ final class ConnectModel {
 
     func copyCommand(tab: ConnectClientTab, raw: Bool = false, app: AppModel) {
         guard let model = app.effectiveSelectedModelID else { return }
+        let cliClient = tab == .t3 ? "pi" : tab.bridgeID
         let ctx = app.selectedModel?.contextWindow ?? 1_048_576
         Task {
             do {
                 let built = try await BridgeRunner.command(
-                    repo: app.settings.repoPath, client: tab.bridgeID, model: model,
+                    repo: app.settings.repoPath, client: cliClient, model: model,
                     thinking: piThinking, context: ctx,
                     baseURL: app.settings.rootURL.absoluteString,
                     tiers: (nil, nil, nil), crossSession: claudeCrossSession, cwd: nil
@@ -232,14 +325,21 @@ struct ConnectView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: Space.l) {
-                // 1. Single-Line Segmented Harness Strip + Compact Refresh
+                // 1. Segmented Harness Strip: [ T3 Code ] | [ Pi  Codex  OpenCode  Claude Code ] + Refresh
                 HStack(spacing: Space.s) {
                     HStack(spacing: 3) {
                         ForEach(ConnectClientTab.allCases) { item in
+                            if item == .pi {
+                                Hairline(vertical: true)
+                                    .frame(height: 18)
+                                    .padding(.horizontal, 4)
+                            }
                             let active = cm.selectedTab == item
                             let st = cm.status(for: item)
+                            let hasDrift = st?.catalogDrift?.hasDrift == true
                             let dotColor: Color = {
                                 guard let st else { return Palette.text3 }
+                                if hasDrift { return Palette.offload }
                                 if item == .t3 {
                                     return (st.t3Installed && st.t3PiEnabled && !st.t3PiModels.isEmpty) ? Palette.live : (st.t3Installed ? Palette.offload : Palette.text3)
                                 }
@@ -292,6 +392,32 @@ struct ConnectView: View {
                     .accessibilityIdentifier(AccessibilityID.connectRefreshButton)
                     .help("Re-scan local harness configs")
                     .disabled(cm.isLoading)
+                }
+
+                // Compact Catalog Drift Banner whenever connected harnesses are out of sync with live local models
+                if !cm.driftedClients.isEmpty {
+                    let summary = cm.driftedClients
+                        .compactMap { c -> String? in
+                            guard let d = c.catalogDrift, d.hasDrift else { return nil }
+                            return "\(c.displayName): \(d.shortSummary)"
+                        }
+                        .joined(separator: " · ")
+                    Banner(tint: Palette.offload, symbol: "arrow.triangle.2.circlepath") {
+                        HStack(spacing: Space.m) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Local model catalog changed")
+                                    .font(.callout.weight(.semibold))
+                                Text(summary)
+                                    .font(Typo.monoCaption)
+                                    .foregroundStyle(Palette.text2)
+                            }
+                            Spacer()
+                            Button("Review & Sync All…") {
+                                cm.previewSyncAll(app: app)
+                            }
+                            .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                        }
+                    }
                 }
 
                 // 2. Job 1 (Client Model Setup) + Job 2 (Alloy MCP Server)
@@ -372,8 +498,53 @@ private struct UseModelSection: View {
                 }
             }
 
-            // Client-specific minimal option with Tactile Sliding Violet Thinking Track (zero overflow!)
-            if tab == .pi || tab == .t3 {
+            // Client-specific minimal controls (T3 Code shows compositional driver bridges; Pi owns Pi thinking & defaults)
+            if tab == .t3 {
+                if let instances = client?.providerInstances, !instances.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Provider Bridges in ~/.t3/userdata/settings.json")
+                            .sectionLabelStyle()
+                        ForEach(instances) { inst in
+                            HStack(spacing: Space.m) {
+                                Circle()
+                                    .fill(inst.localBridge ? (inst.enabled && inst.modelCount > 0 ? Palette.live : Palette.offload) : (inst.enabled ? Palette.text2 : Palette.text3))
+                                    .frame(width: 6, height: 6)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 6) {
+                                        Text(inst.displayName)
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(inst.localBridge ? Palette.text : Palette.text2)
+                                        if inst.localBridge {
+                                            Badge(
+                                                text: inst.enabled ? "\(inst.modelCount) local models" : "Disabled",
+                                                tint: inst.enabled && inst.modelCount > 0 ? Palette.live : Palette.offload
+                                            )
+                                        } else {
+                                            Text(inst.enabled ? "Enabled" : "Disabled")
+                                                .font(Typo.monoCaption)
+                                                .foregroundStyle(Palette.text3)
+                                        }
+                                    }
+                                    Text(inst.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(Palette.text3)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: Space.s)
+                                if inst.localBridge {
+                                    Button("Pi Settings →") {
+                                        cm.selectedTab = .pi
+                                    }
+                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                                }
+                            }
+                            .padding(.horizontal, Space.m)
+                            .padding(.vertical, 8)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                        }
+                    }
+                }
+            } else if tab == .pi {
                 VStack(alignment: .leading, spacing: Space.m) {
                     HStack(spacing: Space.m) {
                         Text("Thinking level").font(.callout).foregroundStyle(Palette.text2)
@@ -422,18 +593,19 @@ private struct UseModelSection: View {
                 .controlSize(.mini)
             }
 
-            // ONE clear Alloy Copper primary action appropriate to this client
+            // ONE clear primary action appropriate to this client
             HStack(spacing: Space.s) {
                 switch tab {
                 case .t3:
-                    Button(isModelRegistered ? "Review T3 Code + Pi Config…" : "Configure T3 Code + Pi…") {
-                        cm.previewConfigure(tab: .t3, app: app)
+                    let piEnabled = client?.t3PiEnabled == true
+                    let needsSync = client?.catalogDrift?.hasDrift == true || (client?.t3PiModels.isEmpty ?? true)
+                    Button(!piEnabled ? "Enable Pi Bridge & Sync…" : (needsSync ? "Sync Local Catalog…" : "Review T3 Bridge Config…")) {
+                        cm.previewConfigureT3Bridge(enablePi: true, alsoSyncPi: true, app: app)
                     }
                     .buttonStyle(AlloyPrimaryButtonStyle())
                     .accessibilityIdentifier(AccessibilityID.connectConfigureButton)
-                    .disabled(model == nil)
                 case .pi:
-                    Button(isModelRegistered ? "Review Pi Config…" : "Configure Pi…") {
+                    Button(isModelRegistered ? "Sync & Review Pi Config…" : "Configure Pi…") {
                         cm.previewConfigure(tab: .pi, app: app)
                     }
                     .buttonStyle(AlloyPrimaryButtonStyle())
@@ -451,7 +623,7 @@ private struct UseModelSection: View {
                         .buttonStyle(AlloySecondaryButtonStyle())
                         .disabled(model == nil)
                 case .opencode:
-                    Button(isModelRegistered ? "Review OpenCode Config…" : "Configure OpenCode…") {
+                    Button(isModelRegistered ? "Sync & Review OpenCode Config…" : "Configure OpenCode…") {
                         cm.previewConfigure(tab: .opencode, app: app)
                     }
                     .buttonStyle(AlloyPrimaryButtonStyle())
@@ -467,9 +639,11 @@ private struct UseModelSection: View {
                         .disabled(!isInstalled || model == nil)
                 }
 
-                Button("Copy Command") { cm.copyCommand(tab: tab, raw: false, app: app) }
-                    .buttonStyle(AlloySecondaryButtonStyle())
-                    .disabled(model == nil)
+                if tab != .t3 {
+                    Button("Copy Command") { cm.copyCommand(tab: tab, raw: false, app: app) }
+                        .buttonStyle(AlloySecondaryButtonStyle())
+                        .disabled(model == nil)
+                }
 
                 Spacer()
 
@@ -506,7 +680,7 @@ private struct UseModelSection: View {
 
     private var isInstalled: Bool {
         guard let client else { return false }
-        return tab == .t3 ? (client.t3Installed && client.installed) : client.installed
+        return tab == .t3 ? client.t3Installed : client.installed
     }
 
     private var isModelRegistered: Bool {
@@ -525,8 +699,15 @@ private struct UseModelSection: View {
 
     private var readinessBadge: (label: String, tint: Color) {
         if !isInstalled { return ("Not installed", Palette.text2) }
+        if client?.catalogDrift?.hasDrift == true { return ("Needs sync", Palette.offload) }
+        if tab == .t3 {
+            if client?.t3PiEnabled == true && !(client?.t3PiModels.isEmpty ?? true) {
+                return ("Pi bridge active", Palette.live)
+            }
+            return ("Needs bridge", Palette.offload)
+        }
         if tab == .codex || tab == .claude { return ("CLI installed", Palette.live) }
-        if isModelRegistered { return ("Config found", Palette.live) }
+        if isModelRegistered { return ("Synced", Palette.live) }
         return ("Needs setup", Palette.offload)
     }
 
@@ -537,17 +718,17 @@ private struct UseModelSection: View {
         case .t3:
             if client.t3PiEnabled && !client.t3PiModels.isEmpty {
                 let pick = mid.isEmpty ? "Pi → omlx/…" : "Pick Pi → omlx/\(mid) in T3 Code"
-                return "\(client.t3PiModels.count) oMLX models available via Pi · \(pick)."
+                return "Metaharness with Pi local bridge (\(client.t3PiModels.count) models) · \(pick)."
             }
             if client.t3PiEnabled {
-                return "T3 Code Pi provider enabled, but no oMLX models are registered in ~/.pi/agent yet."
+                return "T3 Code Pi provider is enabled, but ~/.pi/agent has no local oMLX models synced yet."
             }
-            return "Registers local oMLX models in ~/.pi/agent and enables T3 Code's Pi provider (preserving existing settings)."
+            return "T3 Code orchestrates Pi, Codex, and Claude Code. Enable its Pi provider bridge to expose local MLX models."
         case .pi:
-            if client.configured { return "\(client.omlxModels.count) oMLX models registered · default: \(client.currentDefault ?? "unset")." }
-            return "Upserts local oMLX models into ~/.pi/agent/models.json."
+            if client.configured { return "\(client.omlxModels.count) local oMLX models synced · default: \(client.currentDefault ?? "unset")." }
+            return "Syncs live local oMLX models into ~/.pi/agent/models.json (never overwrites custom entries)."
         case .codex:
-            return "Launch-scoped via oMLX (never touches your ~/.codex/config.toml default). Optional profile writes only omlx.config.toml."
+            return "Launch-scoped via oMLX (never touches your cloud ~/.codex/config.toml default). Optional profile writes only omlx.config.toml."
         case .opencode:
             if client.configured { return "provider.omlx has \(client.omlxModels.count) models · OpenCode default: \(client.currentDefault ?? "unset")." }
             return "Adds provider.omlx to ~/.config/opencode/opencode.json without overwriting your default."
@@ -560,10 +741,10 @@ private struct UseModelSection: View {
         guard let client else { return nil }
         if tab == .t3 {
             if !client.t3Installed {
-                return ("Step 1: Install T3 Code desktop app (or CLI `t3`) on macOS.", nil)
+                return ("Install T3 Code desktop app (or CLI `t3`) on macOS.", nil)
             }
-            if !client.installed {
-                return ("Step 2: Install Pi for T3 Code: `npm install -g @earendil-works/pi-coding-agent`", client.installHint)
+            if let piClient = app.connect.status(for: .pi), !piClient.installed {
+                return ("Install Pi for T3 Code's local bridge: `\(piClient.installHint)`", piClient.installHint)
             }
             return nil
         }
@@ -574,7 +755,7 @@ private struct UseModelSection: View {
     }
 }
 
-// MARK: - Job 2: Interactive 9-Tool Alloy MCP Studio
+// MARK: - Job 2: Interactive 13-Tool Alloy MCP Studio
 
 private struct MCPSetupSection: View {
     @Environment(AppModel.self) private var app
@@ -594,6 +775,10 @@ private struct MCPSetupSection: View {
         MCPToolSpec(json: .object(["name": .string("alloy_unload_model"), "description": .string("Unload a loaded model to free unified memory."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_set_default_model"), "description": .string("Explicitly update the server default model."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_apply_suggested_specs"), "description": .string("Apply suggested DFlash2, PLE SSD, and sampling specs for this Mac."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
+        MCPToolSpec(json: .object(["name": .string("alloy_get_model_settings"), "description": .string("Inspect a model's full current oMLX settings, hardware capabilities, and recommended specs."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
+        MCPToolSpec(json: .object(["name": .string("alloy_update_model_settings"), "description": .string("Patch any per-model oMLX settings (sampling, context, DFlash2/MTP, PLE SSD) and optionally reload."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")]), "settings": .object(["type": .string("object")]), "reload": .object(["type": .string("boolean")])])])])),
+        MCPToolSpec(json: .object(["name": .string("alloy_speed_check"), "description": .string("Run a deterministic prefill + decode speed check and return TTFT and tok/s."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")]), "prompt_tokens": .object(["type": .string("integer")]), "max_tokens": .object(["type": .string("integer")])])])])),
+        MCPToolSpec(json: .object(["name": .string("alloy_sync_clients"), "description": .string("Sync live local oMLX models across connected coding harnesses without altering defaults."), "input_schema": .object(["type": .string("object"), "properties": .object(["clients": .object(["type": .string("array")]), "dry_run": .object(["type": .string("boolean")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_search_hf_models"), "description": .string("Search Hugging Face MLX models filtered by your Mac's memory limit."), "input_schema": .object(["type": .string("object"), "properties": .object(["query": .object(["type": .string("string")]), "fit_my_mac": .object(["type": .string("boolean")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_download_hf_model"), "description": .string("Download and mount a Hugging Face MLX repo into ~/.omlx/models."), "input_schema": .object(["type": .string("object"), "properties": .object(["repo_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_quick_test"), "description": .string("Run a quick chat completion sanity check against a loaded model."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")]), "prompt": .object(["type": .string("string")])])])])),
@@ -841,7 +1026,7 @@ private struct ConfigureDiffSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Review Configuration Changes (\(plan.client))").font(.title3.weight(.semibold))
-                    Text("Existing files are backed up with a timestamped .bak before atomic replacement.")
+                    Text("Existing files are backed up (.pre-alloy.bak + rolling .alloy.bak) before atomic replacement.")
                         .font(.callout).foregroundStyle(Palette.text2)
                 }
                 Spacer()

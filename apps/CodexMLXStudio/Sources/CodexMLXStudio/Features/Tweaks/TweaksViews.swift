@@ -54,13 +54,10 @@ final class TweaksModel {
     var isDirty: Bool { !staged.isEmpty }
     var needsReload: Bool { staged.keys.contains { TweakSchema.requiresReload($0) } }
 
-    func stageQwen4QualityDefaults(model: ModelEntry?, draftsDir: String) {
-        stage("temperature", value: .number(1.0), model: model, draftsDir: draftsDir)
-        stage("top_p", value: .number(0.95), model: model, draftsDir: draftsDir)
-        stage("top_k", value: .number(20), model: model, draftsDir: draftsDir)
-        stage("min_p", value: .number(0.0), model: model, draftsDir: draftsDir)
-        stage("presence_penalty", value: .number(0.0), model: model, draftsDir: draftsDir)
-        stage("repetition_penalty", value: .number(1.0), model: model, draftsDir: draftsDir)
+    func stageRecommended(_ spec: SuggestedSpec, model: ModelEntry?, draftsDir: String) {
+        for (k, v) in spec.settings {
+            stage(k, value: v, model: model, draftsDir: draftsDir)
+        }
     }
 
     func apply(app: AppModel) {
@@ -70,6 +67,9 @@ final class TweaksModel {
         let patchDict = staged
         let diffSummary = TweakSchema.summarize(diffEntries(model: model))
         let shouldReload = model.loaded && needsReload
+        let affectsHarnessCatalog = patchDict.keys.contains {
+            $0 == "max_context_window" || $0 == "max_tokens" || $0 == "preserve_thinking"
+        }
 
         isApplying = true
         applyStatus = "Saving \(patchDict.count) setting(s)…"
@@ -101,6 +101,9 @@ final class TweaksModel {
 
             await app.telemetry.refreshModels()
             app.toasts.show("Applied to \(model.alias): \(diffSummary)", kind: .success)
+            if affectsHarnessCatalog {
+                app.scheduleHarnessSyncIfNeeded(reason: "updated \(model.alias) metadata")
+            }
         }
     }
 }
@@ -456,15 +459,25 @@ private struct ThinkingSamplingSection: View {
 
     var body: some View {
         let tm = app.tweaks
-        TweakCard("Thinking & Sampling") {
-            TweakRow("Official Quality Preset", hint: "temp 1.0 · top_p 0.95 · top_k 20 · min_p 0.0") {
-                Button("Apply Qwen4 Quality") {
-                    tm.stageQwen4QualityDefaults(model: model, draftsDir: app.draftsDir)
-                }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-            }
+        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
+        let guardGB = Double(guardBytes) / Fmt.gib
+        let suggestion = SuggestedSpec.forModel(model, guardGB: guardGB, draftsDir: app.draftsDir)
+        let matchesSuggested = suggestion?.matches(model: model, draftsDir: app.draftsDir) ?? false
 
-            Hairline()
+        TweakCard("Thinking & Sampling") {
+            if let suggestion {
+                TweakRow("Recommended for This Mac", hint: suggestion.summary) {
+                    if matchesSuggested && !tm.isDirty {
+                        Badge(text: "Matches", tint: Palette.live)
+                    } else {
+                        Button("Stage Recommended") {
+                            tm.stageRecommended(suggestion, model: model, draftsDir: app.draftsDir)
+                        }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    }
+                }
+                Hairline()
+            }
             let budgetOn = tm.effective("thinking_budget_enabled", model: model)?.bool ?? false
             TweakRow(
                 "Thinking Budget",

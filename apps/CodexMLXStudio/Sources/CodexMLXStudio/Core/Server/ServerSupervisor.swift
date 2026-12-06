@@ -2,11 +2,57 @@ import Darwin
 import Foundation
 
 nonisolated struct LaunchConfig: Sendable, Equatable {
-    var repoPath: String
-    var profile: ServerProfile
+    var omlxBin: String
+    var basePath: String
+    var modelDir: String
+    var cacheDir: String
+    var host: String
     var port: Int
-    var guardGB: Double?
+    var guardGB: Double
+    var hotCacheMaxSize: String
+    var ssdCacheMaxSize: String
     var environment: [String: String]
+
+    var guardString: String {
+        guardGB.rounded() == guardGB ? String(Int(guardGB)) : String(format: "%g", guardGB)
+    }
+
+    /// Declarative `omlx serve` CLI arguments — never mutates `~/.omlx/model_settings.json`
+    /// and explicitly sets cache/guard flags so prior CLI benchmark runs cannot poison settings.json.
+    func buildArguments() -> [String] {
+        [
+            "serve",
+            "--base-path", basePath,
+            "--host", host,
+            "--port", String(port),
+            "--model-dir", modelDir,
+            "--paged-ssd-cache-dir", cacheDir,
+            "--no-hf-cache",
+            "--memory-guard-gb", guardString,
+            "--hot-cache-max-size", hotCacheMaxSize,
+            "--hot-cache-write-through",
+            "--paged-ssd-cache-max-size", ssdCacheMaxSize,
+            "--max-concurrent-requests", "4",
+            "--sse-keepalive-mode", "chunk",
+        ]
+    }
+
+    func buildEnvironment() -> [String: String] {
+        var env = environment
+        env["OMLX_SUPERVISED"] = "alloy"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["OMLX_CACHE_ENABLED"] = "true"
+        env["OMLX_HOT_CACHE_ONLY"] = "false"
+        env["OMLX_HOT_CACHE_WRITE_THROUGH"] = "true"
+        env["OMLX_MARKITDOWN_ENABLED"] = "false"
+        if env["OMLX_DECODE_BURST_MAX_STEPS"] == nil {
+            env["OMLX_DECODE_BURST_MAX_STEPS"] = "64"
+        }
+        if env["OMLX_DECODE_BURST_BUDGET_SINGLE_S"] == nil {
+            env["OMLX_DECODE_BURST_BUDGET_SINGLE_S"] = "0.2"
+        }
+        return env
+    }
 }
 
 nonisolated enum SupervisorExit: Sendable, Equatable {
@@ -15,8 +61,8 @@ nonisolated enum SupervisorExit: Sendable, Equatable {
     case unexpected(code: Int32)
 }
 
-/// Studio is the oMLX supervisor (F8/F17): spawns `/bin/bash scripts/serve.sh <profile>` directly so the child
-/// PID becomes the oMLX PID after `exec`, sets `OMLX_SUPERVISED`, pipes logs, respawns on restart only.
+/// Alloy is the oMLX supervisor: spawns `omlx serve` directly with hardware-proportional global flags,
+/// never touching `~/.omlx/model_settings.json`. Pipes logs and respawns on explicit restart only.
 actor ServerSupervisor {
     private var process: Process?
     private var launchGeneration: UInt64 = 0
@@ -38,6 +84,30 @@ actor ServerSupervisor {
     var childPID: Int32? { process?.isRunning == true ? process?.processIdentifier : nil }
     var config: LaunchConfig? { lastConfig }
 
+    nonisolated static func resolveOMLXBinary(preferred: String?, environment: [String: String]) -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        var candidates: [String] = []
+        if let envBin = environment["OMLX_BIN"], !envBin.isEmpty {
+            candidates.append((envBin as NSString).expandingTildeInPath)
+        }
+        if let preferred, !preferred.isEmpty {
+            candidates.append((preferred as NSString).expandingTildeInPath)
+        }
+        candidates.append("\(home)/.local/share/omlx-venv/bin/omlx")
+        candidates.append("/opt/homebrew/bin/omlx")
+        candidates.append("/usr/local/bin/omlx")
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.append("\(dir)/omlx")
+            }
+        }
+        for candidate in candidates {
+            if fm.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+
     @discardableResult
     func start(_ config: LaunchConfig) throws -> Int32 {
         if let process, process.isRunning { return process.processIdentifier }
@@ -47,26 +117,15 @@ actor ServerSupervisor {
         if Self.portInUse(config.port) {
             throw OMLXError.invalidResponse("Port \(config.port) is already in use. Attach to the running server or stop it first.")
         }
-        let script = "\(config.repoPath)/scripts/serve.sh"
-        guard FileManager.default.fileExists(atPath: script) else {
-            throw OMLXError.invalidResponse("serve.sh not found at \(script). Set the repo path in Settings.")
+        guard FileManager.default.isExecutableFile(atPath: config.omlxBin) else {
+            throw OMLXError.invalidResponse("oMLX binary not found at \(config.omlxBin). Run `alloy setup --no-download` first.")
         }
         launchGeneration &+= 1
         let gen = launchGeneration
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [script, config.profile.rawValue]
-        p.currentDirectoryURL = URL(fileURLWithPath: config.repoPath)
-        var env = config.environment
-        env["OMLX_PORT"] = String(config.port)
-        env["OMLX_SUPERVISED"] = "codex-mlx-studio"
-        env["PYTHONUNBUFFERED"] = "1"
-        if let guardGB = config.guardGB {
-            env["OMLX_MEMORY_GUARD_GB"] = guardGB.rounded() == guardGB ? String(Int(guardGB)) : String(guardGB)
-        } else {
-            env.removeValue(forKey: "OMLX_MEMORY_GUARD_GB")
-        }
-        p.environment = env
+        p.executableURL = URL(fileURLWithPath: config.omlxBin)
+        p.arguments = config.buildArguments()
+        p.environment = config.buildEnvironment()
         p.qualityOfService = .userInitiated
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
@@ -93,8 +152,7 @@ actor ServerSupervisor {
         stopping = false
         restarting = false
         onSpawn(p.processIdentifier)
-        onOutput("[studio] spawned serve.sh \(config.profile.rawValue) · pid \(p.processIdentifier)" +
-                 (config.guardGB.map { " · guard \($0) GB" } ?? "") + "\n", false)
+        onOutput("[alloy] spawned omlx serve (pid \(p.processIdentifier)) · :\(config.port) · guard \(config.guardString) GB · hot \(config.hotCacheMaxSize) / ssd \(config.ssdCacheMaxSize)\n", false)
         return p.processIdentifier
     }
 
