@@ -14,6 +14,9 @@ import subprocess
 import sys
 from urllib.request import urlopen
 
+from codex_mlx.mcp_server import run_mcp_stdio
+from codex_mlx.studio import add_studio_subparser, configure_pi
+
 ROOT = Path(__file__).resolve().parents[1]
 STARTER = "qwen4-35b-oq6e-mtp"
 ALIASES = {
@@ -187,63 +190,48 @@ def _codex(args: argparse.Namespace) -> None:
 
 def _pi(args: argparse.Namespace) -> None:
     """Configure local Pi (~/.pi/agent) and optionally enable T3 Code's Pi provider."""
-    agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
-    agent_dir.mkdir(parents=True, exist_ok=True)
-    base_url = args.base_url.rstrip("/")
-    if not base_url.endswith("/v1"):
-        base_url += "/v1"
-
-    models = [
-        {
-            "id": entry["slug"],
-            "name": f"{entry['slug']} ({entry.get('context_window', 262144) // 1024}K)",
-            "reasoning": True,
-            "input": ["text", "image"],
-            "contextWindow": entry.get("context_window", 262144),
-            "maxTokens": 65536,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        }
-        for entry in args.manifest["models"]
-    ]
-    models_path = agent_dir / "models.json"
-    existing = _read_json(models_path) if models_path.is_file() else {}
-    existing.setdefault("providers", {})["omlx"] = {
-        "baseUrl": base_url,
-        "api": "openai-completions",
-        "apiKey": os.getenv("OMLX_API_KEY", "omlx-local"),
-        "authHeader": True,
-        "models": models,
-    }
-    models_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-
-    settings_path = agent_dir / "settings.json"
-    settings = _read_json(settings_path) if settings_path.is_file() else {}
-    settings.update({
-        "defaultProvider": "omlx",
-        "defaultModel": args.model,
-        "defaultThinkingLevel": args.thinking,
-    })
-    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    print(f"Configured Pi at {agent_dir} (default: omlx/{args.model}, thinking: {args.thinking})")
-
+    res = configure_pi(
+        args.manifest,
+        model=args.model,
+        thinking=args.thinking,
+        base_url=args.base_url,
+        configure_t3=args.configure_t3,
+        dry_run=False,
+    )
+    print(f"Configured Pi at {res['agent_dir']} (default: omlx/{args.model}, thinking: {args.thinking})")
     if args.configure_t3:
-        t3_settings = Path(os.getenv("T3_SETTINGS_PATH", "~/.t3/userdata/settings.json")).expanduser()
-        if t3_settings.is_file():
-            shutil.copy2(t3_settings, t3_settings.with_suffix(".json.bak"))
-            t3_cfg = _read_json(t3_settings)
-        else:
-            t3_settings.parent.mkdir(parents=True, exist_ok=True)
-            t3_cfg = {}
-        t3_cfg.setdefault("providerInstances", {})["pi"] = {
-            "driver": "pi",
-            "enabled": True,
-            "customModels": [f"omlx/{entry['slug']}" for entry in args.manifest["models"]],
-        }
-        t3_settings.write_text(json.dumps(t3_cfg, indent=2) + "\n", encoding="utf-8")
-        print(f"Enabled T3 Code Pi provider in {t3_settings}")
-
+        print(f"Enabled T3 Code Pi provider in {res['writes'][-1]['path']}")
     if args.launch:
         os.execvpe("pi", ["pi", "--model", f"omlx/{args.model}", "--thinking", args.thinking, *args.pi_args], os.environ)
+
+
+def _gui(args: argparse.Namespace) -> None:
+    """Build (if needed), optionally install to /Applications, and open Alloy.app."""
+    if platform.system() != "Darwin":
+        raise RuntimeError("Studio GUI requires macOS.")
+    studio_dir = ROOT / "apps" / "CodexMLXStudio"
+    build_script = studio_dir / "scripts" / "build-app.sh"
+    if not build_script.is_file():
+        raise RuntimeError(f"GUI build script not found at {build_script}")
+    cmd = ["/bin/bash", str(build_script)]
+    if args.rebuild:
+        cmd.append("--rebuild")
+    if args.install:
+        cmd.append("--install")
+    if args.dmg:
+        cmd.append("--dmg")
+    subprocess.run(cmd, cwd=str(studio_dir), check=True)
+    app_candidates = [
+        Path("/Applications/Alloy.app") if args.install else studio_dir / ".build" / "Alloy.app",
+        Path.home() / "Applications" / "Alloy.app",
+        studio_dir / ".build" / "Alloy.app",
+        studio_dir / ".build" / "CodexMLXStudio.app",
+    ]
+    app_bundle = next((p for p in app_candidates if p.is_dir()), None)
+    if app_bundle is None:
+        raise RuntimeError("Built .app bundle not found in /Applications or apps/CodexMLXStudio/.build/")
+    if not args.build_only:
+        subprocess.run(["open", "-a", str(app_bundle)], check=True)
 
 
 def _bench(args: argparse.Namespace) -> None:
@@ -344,6 +332,18 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     bench.add_argument("--codex-timeout", type=float, default=180)
     bench.add_argument("--codex-max-turns", type=int, default=12)
     bench.set_defaults(run=_bench)
+
+    gui = commands.add_parser("gui", help="Build, install, and launch Alloy.app")
+    gui.add_argument("--rebuild", action="store_true", help="Force release rebuild of Alloy.app")
+    gui.add_argument("--install", action="store_true", help="Install Alloy.app into /Applications (or ~/Applications)")
+    gui.add_argument("--dmg", action="store_true", help="Also package a drag-to-Applications Alloy.dmg")
+    gui.add_argument("--build-only", action="store_true", help="Build (and install if requested) without launching")
+    gui.set_defaults(run=_gui)
+
+    mcp = commands.add_parser("mcp", help="Run the Alloy stdio MCP server so AI harnesses can control local MLX models")
+    mcp.set_defaults(run=lambda _a: run_mcp_stdio())
+
+    add_studio_subparser(commands, manifest)
     return parser
 
 

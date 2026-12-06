@@ -1,0 +1,831 @@
+# python/queue/archive_primary.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class ArchivePrimaryLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "ArchivePrimaryLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return ArchivePrimaryLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_archive_primary(pending: list[ArchivePrimaryLease], owner: str) -> ArchivePrimaryLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/archive_primary.ts
+export interface ArchivePrimaryJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class ArchivePrimaryRetryQueue {
+  private readonly pending = new Map<string, ArchivePrimaryJob>();
+
+  enqueue(job: ArchivePrimaryJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): ArchivePrimaryJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/archive_primary.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct ArchivePrimaryScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl ArchivePrimaryScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/archive_retry.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class ArchiveRetryLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "ArchiveRetryLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return ArchiveRetryLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_archive_retry(pending: list[ArchiveRetryLease], owner: str) -> ArchiveRetryLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/archive_retry.ts
+export interface ArchiveRetryJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class ArchiveRetryRetryQueue {
+  private readonly pending = new Map<string, ArchiveRetryJob>();
+
+  enqueue(job: ArchiveRetryJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): ArchiveRetryJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/archive_retry.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct ArchiveRetryScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl ArchiveRetryScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/archive_scheduled.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class ArchiveScheduledLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "ArchiveScheduledLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return ArchiveScheduledLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_archive_scheduled(pending: list[ArchiveScheduledLease], owner: str) -> ArchiveScheduledLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/archive_scheduled.ts
+export interface ArchiveScheduledJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class ArchiveScheduledRetryQueue {
+  private readonly pending = new Map<string, ArchiveScheduledJob>();
+
+  enqueue(job: ArchiveScheduledJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): ArchiveScheduledJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/archive_scheduled.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct ArchiveScheduledScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl ArchiveScheduledScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/archive_recovery.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class ArchiveRecoveryLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "ArchiveRecoveryLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return ArchiveRecoveryLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_archive_recovery(pending: list[ArchiveRecoveryLease], owner: str) -> ArchiveRecoveryLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/archive_recovery.ts
+export interface ArchiveRecoveryJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class ArchiveRecoveryRetryQueue {
+  private readonly pending = new Map<string, ArchiveRecoveryJob>();
+
+  enqueue(job: ArchiveRecoveryJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): ArchiveRecoveryJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/archive_recovery.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct ArchiveRecoveryScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl ArchiveRecoveryScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/archive_interactive.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class ArchiveInteractiveLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "ArchiveInteractiveLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return ArchiveInteractiveLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_archive_interactive(pending: list[ArchiveInteractiveLease], owner: str) -> ArchiveInteractiveLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/archive_interactive.ts
+export interface ArchiveInteractiveJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class ArchiveInteractiveRetryQueue {
+  private readonly pending = new Map<string, ArchiveInteractiveJob>();
+
+  enqueue(job: ArchiveInteractiveJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): ArchiveInteractiveJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/archive_interactive.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct ArchiveInteractiveScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl ArchiveInteractiveScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/archive_batch.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class ArchiveBatchLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "ArchiveBatchLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return ArchiveBatchLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_archive_batch(pending: list[ArchiveBatchLease], owner: str) -> ArchiveBatchLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/archive_batch.ts
+export interface ArchiveBatchJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class ArchiveBatchRetryQueue {
+  private readonly pending = new Map<string, ArchiveBatchJob>();
+
+  enqueue(job: ArchiveBatchJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): ArchiveBatchJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/archive_batch.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct ArchiveBatchScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl ArchiveBatchScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/billing_primary.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class BillingPrimaryLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "BillingPrimaryLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return BillingPrimaryLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_billing_primary(pending: list[BillingPrimaryLease], owner: str) -> BillingPrimaryLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/billing_primary.ts
+export interface BillingPrimaryJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class BillingPrimaryRetryQueue {
+  private readonly pending = new Map<string, BillingPrimaryJob>();
+
+  enqueue(job: BillingPrimaryJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): BillingPrimaryJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/billing_primary.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct BillingPrimaryScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl BillingPrimaryScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/billing_retry.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class BillingRetryLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "BillingRetryLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return BillingRetryLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_billing_retry(pending: list[BillingRetryLease], owner: str) -> BillingRetryLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/billing_retry.ts
+export interface BillingRetryJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class BillingRetryRetryQueue {
+  private readonly pending = new Map<string, BillingRetryJob>();
+
+  enqueue(job: BillingRetryJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): BillingRetryJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/billing_retry.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct BillingRetryScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl BillingRetryScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/billing_scheduled.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class BillingScheduledLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "BillingScheduledLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return BillingScheduledLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_billing_scheduled(pending: list[BillingScheduledLease], owner: str) -> BillingScheduledLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/billing_scheduled.ts
+export interface BillingScheduledJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class BillingScheduledRetryQueue {
+  private readonly pending = new Map<string, BillingScheduledJob>();
+
+  enqueue(job: BillingScheduledJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): BillingScheduledJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/billing_scheduled.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct BillingScheduledScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl BillingScheduledScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/billing_recovery.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class BillingRecoveryLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "BillingRecoveryLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return BillingRecoveryLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_billing_recovery(pending: list[BillingRecoveryLease], owner: str) -> BillingRecoveryLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/billing_recovery.ts
+export interface BillingRecoveryJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class BillingRecoveryRetryQueue {
+  private readonly pending = new Map<string, BillingRecoveryJob>();
+
+  enqueue(job: BillingRecoveryJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): BillingRecoveryJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/billing_recovery.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct BillingRecoveryScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl BillingRecoveryScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/billing_interactive.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class BillingInteractiveLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "BillingInteractiveLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return BillingInteractiveLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_billing_interactive(pending: list[BillingInteractiveLease], owner: str) -> BillingInteractiveLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/billing_interactive.ts
+export interface BillingInteractiveJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class BillingInteractiveRetryQueue {
+  private readonly pending = new Map<string, BillingInteractiveJob>();
+
+  enqueue(job: BillingInteractiveJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): BillingInteractiveJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/billing_interactive.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct BillingInteractiveScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl BillingInteractiveScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));
+        self.retries.insert((Instant::now() + delay, id), body);
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<String> {
+        let key = self.retries.first_key_value().map(|(key, _)| *key)?;
+        if key.0 <= now { self.retries.remove(&key) } else { None }
+    }
+}
+
+# python/queue/billing_batch.py
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+@dataclass(frozen=True)
+class BillingBatchLease:
+    job_id: str
+    owner: str
+    expires_at: datetime
+    attempt: int = 0
+
+    def renew(self, now: datetime, seconds: int) -> "BillingBatchLease":
+        if now >= self.expires_at:
+            raise TimeoutError(f"lease expired: {self.job_id}")
+        if seconds < 1:
+            raise ValueError("renewal must leave time for another heartbeat")
+        return BillingBatchLease(self.job_id, self.owner, now + timedelta(seconds=seconds), self.attempt)
+
+def choose_billing_batch(pending: list[BillingBatchLease], owner: str) -> BillingBatchLease | None:
+    now = datetime.now(timezone.utc)
+    ready = (job for job in pending if job.expires_at <= now and job.owner != owner)
+    return min(ready, key=lambda job: (job.attempt, job.expires_at, job.job_id), default=None)
+
+// typescript/queue/billing_batch.ts
+export interface BillingBatchJob {
+  id: string;
+  nextRunMs: number;
+  attempts: number;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+export class BillingBatchRetryQueue {
+  private readonly pending = new Map<string, BillingBatchJob>();
+
+  enqueue(job: BillingBatchJob): void {
+    if (this.pending.has(job.id)) throw new Error("duplicate job: " + job.id);
+    this.pending.set(job.id, job);
+  }
+
+  takeReady(now: number, limit: number): BillingBatchJob[] {
+    const ready = [...this.pending.values()]
+      .filter(job => job.nextRunMs <= now)
+      .sort((a, b) => a.nextRunMs - b.nextRunMs || a.id.localeCompare(b.id))
+      .slice(0, limit);
+    for (const job of ready) this.pending.delete(job.id);
+    return ready;
+  }
+}
+
+// rust/queue/billing_batch.rs
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct BillingBatchScheduler {
+    retries: BTreeMap<(Instant, u64), String>,
+}
+
+impl BillingBatchScheduler {
+    pub fn schedule(&mut self, id: u64, body: String, attempts: u32) {
+        let delay = Duration::from_millis(100 * 2u64.pow(attempts.min(8)));

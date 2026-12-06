@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "id": "flagship-64",
+      "title": "64 GB Flagship",
+      "subtitle": "Best speed + coding quality (temp=1.0)",
+      "server_profile": "codex-64gb",
+      "memory_guard_gb": 48,
+      "model": "qwen4-35b-oq6e-mtp",
+      "settings": {
+        "max_context_window": 1048576,
+        "trust_remote_code": true,
+        "qwen4_ple_ssd_offload": true,
+        "mtp_enabled": false,
+        "dflash_enabled": true,
+        "dflash_draft_model": "qwen4-35b-dflash2",
+        "dflash_draft_quant_enabled": true,
+        "dflash_draft_quant_weight_bits": 4,
+        "dflash_block_size": 6,
+        "dflash_verify_mode": "adaptive",
+        "a8_prefill_enabled": true,
+        "a8_prefill_min_tokens": 4096,
+        "turboquant_kv_enabled": false,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "preserve_thinking": true
+      },
+      "client_defaults": {
+        "thinking": "high"
+      },
+      "expected": {
+        "decode_tps": 106.5,
+        "ram_gib": 29.9,
+        "source": "Wave 2 M5 Pro 64 GiB"
+      }
+    },
+    {
+      "id": "macbook-36",
+      "title": "36 GB MacBook Safe",
+      "subtitle": "Fits 36 GB Macs with headroom (temp=1.0)",
+      "server_profile": "codex-36gb",
+      "memory_guard_gb": 27,
+      "model": "qwen4-35b-oq5e-mtp",
+      "settings": {
+        "max_context_window": 1048576,
+        "trust_remote_code": true,
+        "qwen4_ple_ssd_offload": true,
+        "mtp_enabled": false,
+        "dflash_enabled": true,
+        "dflash_draft_model": "qwen4-35b-dflash2",
+        "dflash_draft_quant_enabled": true,
+        "dflash_draft_quant_weight_bits": 4,
+        "dflash_block_size": 6,
+        "dflash_verify_mode": "adaptive",
+        "a8_prefill_enabled": true,
+        "a8_prefill_min_tokens": 4096,
+        "turboquant_kv_enabled": false,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "preserve_thinking": true
+      },
+      "client_defaults": {
+        "thinking": "high"
+      },
+      "expected": {
+        "decode_tps": 101.7,
+        "ram_gib": 26.0,
+        "source": "Wave 2 M5 Pro 64 GiB"
+      }
+    },
+    {
+      "id": "max-speed-unsloth",
+      "title": "Max Speed Unsloth",
+      "subtitle": "Fastest decode, resident PLE (temp=1.0)",
+      "server_profile": "codex-64gb",
+      "memory_guard_gb": 48,
+      "model": "qwen4-35b-unsloth-4bit",
+      "settings": {
+        "max_context_window": 1048576,
+        "trust_remote_code": false,
+        "qwen4_ple_ssd_offload": false,
+        "mtp_enabled": false,
+        "dflash_enabled": true,
+        "dflash_draft_model": "qwen4-35b-dflash2",
+        "dflash_draft_quant_enabled": true,
+        "dflash_draft_quant_weight_bits": 4,
+        "dflash_block_size": 4,
+        "dflash_verify_mode": "dflash",
+        "a8_prefill_enabled": true,
+        "a8_prefill_min_tokens": 4096,
+        "turboquant_kv_enabled": false,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "preserve_thinking": true
+      },
+      "client_defaults": {
+        "thinking": "high"
+      },
+      "expected": {
+        "decode_tps": 124.6,
+        "ram_gib": 34.7,
+        "source": "Wave 2 M5 Pro 64 GiB"
+      }
+    },
+    {
+      "id": "compact-inkling",
+      "title": "Compact Inkling",
+      "subtitle": "17 GiB footprint · adaptive b8 + budget 2K",
+      "server_profile": "codex-64gb",
+      "memory_guard_gb": 48,
+      "model": "inkling-2-mini-oq4e-mtp",
+      "settings": {
+        "max_context_window": 1048576,
+        "trust_remote_code": false,
+        "qwen4_ple_ssd_offload": false,
+        "mtp_enabled": false,
+        "dflash_enabled": true,
+        "dflash_draft_model": "inkling-2-mini-dflash2",
+        "dflash_draft_quant_enabled": true,
+        "dflash_draft_quant_weight_bits": 4,
+        "dflash_block_size": 8,
+        "dflash_verify_mode": "adaptive",
+        "a8_prefill_enabled": false,
+        "turboquant_kv_enabled": false,
+        "temperature": 1.0,
+        "thinking_budget_enabled": true,
+        "thinking_budget_tokens": 2048
+      },
+      "client_defaults": {
+        "thinking": "high"
+      },
+      "expected": {
+        "decode_tps": 50.2,
+        "ram_gib": 17.7,
+        "source": "Wave 2 M5 Pro 64 GiB"
+      }
+    }
+  ]
+}
