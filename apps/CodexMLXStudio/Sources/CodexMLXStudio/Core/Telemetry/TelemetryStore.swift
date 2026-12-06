@@ -30,6 +30,8 @@ final class TelemetryStore {
     private(set) var benchActive: BenchActive?
     private(set) var system: SystemSnapshot = .empty
     private(set) var reachable = false
+    private(set) var preloading = false
+    private(set) var hasLoadedModels = false
     private(set) var lastError: String?
     private(set) var lastHealthyAt: Date?
 
@@ -94,6 +96,8 @@ final class TelemetryStore {
         models = []
         benchActive = nil
         reachable = false
+        preloading = false
+        hasLoadedModels = false
         lastError = nil
         prevSample = nil
         markIdle()
@@ -156,15 +160,17 @@ final class TelemetryStore {
             guard gen == connectionGeneration, !Task.isCancelled else { return false }
             health = h
             let st = h.status.lowercased()
-            let preloading = st == "loading" || st == "starting"
-            reachable = h.isHealthy || preloading
+            let isPreloading = st == "loading" || st == "starting"
+            preloading = isPreloading
+            reachable = h.isHealthy
             if h.isHealthy {
                 lastHealthyAt = Date()
                 startingSince = nil
                 failure = nil
-            } else if preloading {
+            } else if isPreloading {
                 failure = nil
                 if startingSince == nil { startingSince = Date() }
+                return false
             }
         } catch is CancellationError {
             return false
@@ -173,6 +179,8 @@ final class TelemetryStore {
         } catch {
             guard gen == connectionGeneration, !Task.isCancelled else { return false }
             reachable = false
+            preloading = false
+            hasLoadedModels = false
             health = nil
             stats = nil
             lastError = error.localizedDescription
@@ -212,6 +220,7 @@ final class TelemetryStore {
                 checkLocalDisk: checkLocalDisk,
                 trashedPaths: &trashedModelPaths
             )
+            hasLoadedModels = true
         } catch is CancellationError {
             return
         } catch OMLXError.cancelled {

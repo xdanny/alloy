@@ -44,21 +44,23 @@ struct StatusPillButton: View {
         Button {
             if phase.isFailed {
                 app.showDiagnostics = true
-            } else if case .stopped = phase {
-                app.startServer()
             } else {
                 showPopover.toggle()
             }
         } label: {
             HStack(spacing: 6) {
                 StatusDot(phase: phase)
-                Text(buttonLabel(phase)).font(.callout.weight(.medium)).lineLimit(1)
-                extras(phase)
-                if phase.isRunning || phase.isStarting {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Palette.text2)
+                ZStack(alignment: .leading) {
+                    Text("Starting")
+                        .font(.callout.weight(.medium))
+                        .hidden()
+                    Text(compactLabel(phase))
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
                 }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Palette.text2)
             }
             .padding(.horizontal, 6)
         }
@@ -165,53 +167,27 @@ struct StatusPillButton: View {
         }
     }
 
-    private func buttonLabel(_ phase: ServerPhase) -> String {
-        if case .stopped = phase { return "Start Server" }
-        return phase.label
-    }
-
-    @ViewBuilder
-    private func extras(_ phase: ServerPhase) -> some View {
+    /// Fixed-length single-word labels so the toolbar pill never shifts width across state changes.
+    private func compactLabel(_ phase: ServerPhase) -> String {
         switch phase {
-        case .ready(idle: false):
-            if let tps = app.telemetry.liveDecodeForPill {
-                Text("\(Fmt.tps(tps)) tok/s")
-                    .font(Typo.monoSmall.monospacedDigit())
-                    .foregroundStyle(Palette.text2)
-                    .contentTransition(.numericText())
-            }
-        case .starting(let since):
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                Text("\(Int(ctx.date.timeIntervalSince(since)))s")
-                    .font(Typo.monoSmall.monospacedDigit())
-                    .foregroundStyle(Palette.text2)
-                    .contentTransition(.numericText())
-            }
-        case .loadingModel:
-            ProgressView().controlSize(.mini)
-        case .benchmarking:
-            if let p = app.benchmark.progress {
-                Text("\(p.current)/\(p.total)")
-                    .font(Typo.monoSmall.monospacedDigit())
-                    .foregroundStyle(Palette.text2)
-                    .contentTransition(.numericText())
-            }
-        case .degraded:
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.Status.warn).font(.caption)
-        case .failed(_, let code):
-            if let code { Text("exit \(code)").font(Typo.monoSmall).foregroundStyle(Palette.Status.bad) }
-        case .external:
-            EmptyView()
-        default:
-            EmptyView()
+        case .stopped: "Offline"
+        case .starting: "Starting"
+        case .ready(idle: true), .external: "Ready"
+        case .ready(idle: false): "Active"
+        case .loadingModel: "Loading"
+        case .benchmarking: "Bench"
+        case .degraded: "Warning"
+        case .failed: "Failed"
         }
     }
 
     private func help(_ phase: ServerPhase) -> String {
         switch phase {
-        case .failed(let m, _): "Failed — click to open the log.\n\(m)"
-        case .external(let pid): "Healthy server not started by Studio (pid \(pid))"
-        default: "Server status — click for live telemetry"
+        case .failed(let m, _): "Failed — click to open Diagnostics.\n\(m)"
+        case .external(let pid): "Healthy server not started by Alloy (pid \(pid)) — click for controls"
+        case .stopped: "oMLX offline — click to start or pick profile"
+        case .starting: "Starting oMLX — click to inspect or cancel"
+        default: "Server status: \(phase.label) — click for live telemetry and controls"
         }
     }
 }
