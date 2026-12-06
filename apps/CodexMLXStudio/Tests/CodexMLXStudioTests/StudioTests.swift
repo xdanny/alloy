@@ -216,4 +216,33 @@ struct StudioTests {
         ]
         #expect(Set(ids).count == ids.count)
     }
+
+    @Test("MemoryRingMath keeps arc and free/overage totals consistent for loaded and unloaded models")
+    func memoryRingMathConsistency() {
+        let gib = Int64(1_073_741_824)
+        let limit = 48 * gib
+
+        // Loaded model (29.3 GiB) while server reports 32.3 GiB total -> 15.7 GiB free (matches sidebar)
+        let loaded = MemoryRingMath.compute(
+            primaryBytes: Int64(29.3 * Double(gib)),
+            otherBytes: 0,
+            serverUsedBytes: Int64(32.3 * Double(gib)),
+            limitBytes: limit,
+            isLoaded: true
+        )
+        #expect(!loaded.isOverLimit)
+        #expect(abs((Double(loaded.signedRemainingBytes) / Double(gib)) - 15.7) < 0.05)
+
+        // Unloaded model (34 GiB) while another model (29.3 GiB) is already loaded -> projected 63.3 GiB (over by 15.3 GiB)
+        let unloadedOver = MemoryRingMath.compute(
+            primaryBytes: 34 * gib,
+            otherBytes: Int64(29.3 * Double(gib)),
+            serverUsedBytes: Int64(29.3 * Double(gib)),
+            limitBytes: limit,
+            isLoaded: false
+        )
+        #expect(unloadedOver.isOverLimit)
+        #expect(abs((Double(-unloadedOver.signedRemainingBytes) / Double(gib)) - 15.3) < 0.05)
+        #expect(unloadedOver.primaryFraction + unloadedOver.otherFraction >= 0.999)
+    }
 }

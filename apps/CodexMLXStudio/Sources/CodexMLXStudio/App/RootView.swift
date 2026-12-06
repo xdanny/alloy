@@ -227,9 +227,6 @@ private struct Sidebar: View {
                         ProgressView().controlSize(.mini).scaleEffect(0.72)
                     } else if m.loaded {
                         Circle()
-                            .fill(Palette.live.opacity(0.24))
-                            .frame(width: 13, height: 13)
-                        Circle()
                             .fill(Palette.live)
                             .frame(width: 7, height: 7)
                     } else {
@@ -250,7 +247,7 @@ private struct Sidebar: View {
                         Spacer(minLength: 4)
                         Text(m.displaySize)
                             .font(Typo.monoCaption.monospacedDigit())
-                            .foregroundStyle(m.loaded ? Palette.compute : Palette.text2)
+                            .foregroundStyle(m.loaded ? Palette.text : Palette.text2)
                             .fixedSize()
                     }
                     HStack(spacing: 5) {
@@ -265,9 +262,9 @@ private struct Sidebar: View {
                         if m.isDefault {
                             HStack(spacing: 2) {
                                 Image(systemName: "star.fill").font(.system(size: 7.5))
-                                Text("Default").font(.system(size: 9.5, weight: .semibold))
+                                Text("Default").font(.system(size: 9.5, weight: .medium))
                             }
-                            .foregroundStyle(Palette.accent)
+                            .foregroundStyle(Palette.text2)
                         }
                         Spacer(minLength: 0)
                     }
@@ -330,7 +327,7 @@ private struct Sidebar: View {
             HStack(spacing: 9) {
                 Image(systemName: symbol)
                     .font(.callout.weight(active ? .semibold : .regular))
-                    .foregroundStyle(active ? Palette.accent : Palette.text2)
+                    .foregroundStyle(active ? Palette.text : Palette.text2)
                     .frame(width: 16, alignment: .center)
                 Text(title)
                     .font(.callout.weight(active ? .semibold : .medium))
@@ -339,19 +336,19 @@ private struct Sidebar: View {
                 if hovered || active {
                     Text(shortcut)
                         .font(Typo.kbdCap)
-                        .foregroundStyle(active ? Palette.accent.opacity(0.85) : Palette.text3)
+                        .foregroundStyle(Palette.text3)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(
-                active ? Palette.accent.opacity(0.14) : (hovered ? Palette.hoverFill : Color.clear),
+                active ? Palette.fill : (hovered ? Palette.hoverFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             )
             .overlay {
                 if active {
                     RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                        .strokeBorder(Palette.accent.opacity(0.28), lineWidth: 0.5)
+                        .strokeBorder(Palette.hairline, lineWidth: 0.75)
                 }
             }
             .contentShape(Rectangle())

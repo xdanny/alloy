@@ -361,10 +361,10 @@ private struct ContextMemorySection: View {
                         tm.stage("max_context_window", value: .number(Double(detents[clamped])), model: model, draftsDir: app.draftsDir)
                     }
                 ), in: 0...Double(detents.count - 1), step: 1)
-                .tint(Palette.accent)
+                .tint(Palette.compute)
                 Text(Fmt.context(ctx))
                     .font(Typo.monoSmall.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(Palette.accent)
+                    .foregroundStyle(Palette.text)
                     .frame(width: 48, alignment: .trailing)
             }
 
@@ -403,7 +403,7 @@ private struct ContextMemorySection: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .tint(Palette.accent)
+                    .tint(Palette.compute)
                     .controlSize(.small)
                 }
                 if a8 {
@@ -435,7 +435,7 @@ private struct ContextMemorySection: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(Palette.accent)
+                .tint(Palette.compute)
                 .controlSize(.small)
                 .disabled(isQwen4)
             }
@@ -457,7 +457,7 @@ private struct ThinkingSamplingSection: View {
                 Button("Apply Qwen4 Quality") {
                     tm.stageQwen4QualityDefaults(model: model, draftsDir: app.draftsDir)
                 }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.accent))
+                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
             }
 
             Hairline()
@@ -468,7 +468,7 @@ private struct ThinkingSamplingSection: View {
             ) {
                 HStack(spacing: Space.s) {
                     if !budgetOn {
-                        Badge(text: "Unlimited", tint: Palette.thinking)
+                        Badge(text: "Unlimited", tint: Palette.text2)
                     }
                     Toggle("Cap Thinking Budget", isOn: Binding(
                         get: { budgetOn },
@@ -476,7 +476,7 @@ private struct ThinkingSamplingSection: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .tint(Palette.accent)
+                    .tint(Palette.compute)
                     .controlSize(.small)
                 }
             }
@@ -516,7 +516,7 @@ private struct ThinkingSamplingSection: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(Palette.accent)
+                .tint(Palette.compute)
                 .controlSize(.small)
             }
 
@@ -528,7 +528,7 @@ private struct ThinkingSamplingSection: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(Palette.accent)
+                .tint(Palette.compute)
                 .controlSize(.small)
             }
         }

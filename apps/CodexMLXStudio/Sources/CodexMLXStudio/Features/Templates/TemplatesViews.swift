@@ -294,7 +294,7 @@ struct TemplatesView: View {
                         VStack(alignment: .leading, spacing: Space.s) {
                             SectionHeader("Preview Options (Read-Only)")
                             Toggle("enable_thinking", isOn: Binding(get: { tm.enableThinking }, set: { tm.enableThinking = $0; tm.render(app: app) }))
-                                .toggleStyle(.switch).tint(Palette.accent).controlSize(.small)
+                                .toggleStyle(.switch).tint(Palette.compute).controlSize(.small)
                             HStack {
                                 Text("reasoning_effort").font(Typo.monoCaption).foregroundStyle(Palette.text2)
                                 Spacer()
@@ -306,11 +306,11 @@ struct TemplatesView: View {
                                 )
                             }
                             Toggle("preserve_thinking", isOn: Binding(get: { tm.preserveThinking }, set: { tm.preserveThinking = $0; tm.render(app: app) }))
-                                .toggleStyle(.switch).tint(Palette.accent).controlSize(.small)
+                                .toggleStyle(.switch).tint(Palette.compute).controlSize(.small)
                             Toggle("cache_reasoning_output", isOn: Binding(get: { tm.cacheReasoningOutput }, set: { tm.cacheReasoningOutput = $0 }))
-                                .toggleStyle(.switch).tint(Palette.accent).controlSize(.small)
+                                .toggleStyle(.switch).tint(Palette.compute).controlSize(.small)
                             Toggle("trust_remote_code", isOn: Binding(get: { tm.trustRemoteCode }, set: { tm.trustRemoteCode = $0; tm.inspectAndRender(app: app) }))
-                                .toggleStyle(.switch).tint(Palette.accent).controlSize(.small)
+                                .toggleStyle(.switch).tint(Palette.compute).controlSize(.small)
 
                             HStack {
                                 Text("chat_template_kwargs").font(Typo.monoCaption).foregroundStyle(Palette.text2)

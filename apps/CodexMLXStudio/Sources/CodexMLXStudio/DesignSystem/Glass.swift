@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Liquid Glass rules (docs/DESIGN.md): glass strictly on floating chrome (status pill, server control,
-/// floating chat composer, ⌘K palette, toasts). Content panels use machined elevated surfaces.
+/// floating chat composer, ⌘K palette, toasts). Content panels use clean flat elevated surfaces.
 extension View {
     @ViewBuilder
     func chromeGlass<S: Shape>(_ shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
@@ -50,11 +50,11 @@ extension View {
         }
     }
 
-    /// Machined elevated macOS content card with adaptive Light/Dark surface, 1-physical-pixel specular rim,
-    /// optional subtle atmospheric radial glow, and container shape.
+    /// Clean flat elevated macOS content card with adaptive Light/Dark surface and crisp 1-physical-pixel hairline.
+    /// Zero radial glows or decorative AI textures.
     @ViewBuilder
-    func elevatedCard(radius: CGFloat = Radius.panel, glowTint: Color? = nil, glowCenter: UnitPoint = .topTrailing) -> some View {
-        self.modifier(ElevatedCardModifier(radius: radius, glowTint: glowTint, glowCenter: glowCenter))
+    func elevatedCard(radius: CGFloat = Radius.panel) -> some View {
+        self.modifier(ElevatedCardModifier(radius: radius))
     }
 
     /// Concentric recessed surface for code blocks, metric tiles, and JSON wells inside elevated cards.
@@ -76,8 +76,6 @@ extension View {
 
 private struct ElevatedCardModifier: ViewModifier {
     let radius: CGFloat
-    let glowTint: Color?
-    let glowCenter: UnitPoint
     @Environment(\.contrastAware) private var contrast
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var scale
@@ -86,45 +84,17 @@ private struct ElevatedCardModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let strokeWidth = max(0.5, 1.0 / max(1, scale))
         content
-            .background {
-                ZStack {
-                    shape.fill(Palette.cardFill)
-                    if let glowTint {
-                        RadialGradient(
-                            colors: [
-                                glowTint.opacity(scheme == .dark ? 0.13 : 0.065),
-                                glowTint.opacity(0.0)
-                            ],
-                            center: glowCenter,
-                            startRadius: 8,
-                            endRadius: 230
-                        )
-                        .clipShape(shape)
-                    }
-                }
-            }
+            .background(Palette.cardFill, in: shape)
             .overlay {
-                if scheme == .dark {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(contrast.increased ? 0.26 : 0.14),
-                                Color.white.opacity(contrast.increased ? 0.12 : 0.045)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: strokeWidth
-                    )
-                } else {
-                    shape.strokeBorder(
-                        Color.black.opacity(contrast.increased ? 0.22 : 0.085),
-                        lineWidth: strokeWidth
-                    )
-                }
+                shape.strokeBorder(
+                    scheme == .dark
+                        ? Color.white.opacity(contrast.increased ? 0.22 : 0.085)
+                        : Color.black.opacity(contrast.increased ? 0.20 : 0.08),
+                    lineWidth: strokeWidth
+                )
             }
-            .shadow(color: scheme == .dark ? Color.black.opacity(0.22) : Color.black.opacity(0.055),
-                    radius: scheme == .dark ? 12 : 10, y: scheme == .dark ? 4 : 3)
+            .shadow(color: scheme == .dark ? Color.black.opacity(0.18) : Color.black.opacity(0.045),
+                    radius: scheme == .dark ? 8 : 6, y: scheme == .dark ? 2 : 2)
             .containerShape(shape)
     }
 }

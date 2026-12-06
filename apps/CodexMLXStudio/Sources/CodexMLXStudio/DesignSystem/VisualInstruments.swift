@@ -59,39 +59,30 @@ struct AlloySecondaryButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - EmblemBadge (Raycast / OrbStack Icon & Quant Squircle)
+// MARK: - EmblemBadge (Clean Monochrome Squircle)
 
 struct EmblemBadge: View {
     var symbol: String? = nil
     var monogram: String? = nil
-    var tint: Color = Palette.accent
+    var tint: Color = Palette.text2
     var size: CGFloat = 34
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let corner = size * 0.27
+        let corner = size * 0.26
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         ZStack {
-            shape.fill(
-                LinearGradient(
-                    colors: [
-                        tint.opacity(scheme == .dark ? 0.24 : 0.16),
-                        tint.opacity(scheme == .dark ? 0.09 : 0.06)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            shape.strokeBorder(tint.opacity(scheme == .dark ? 0.36 : 0.24), lineWidth: 0.75)
+            shape.fill(Palette.fill)
+            shape.strokeBorder(Palette.hairline, lineWidth: 0.75)
 
             if let symbol {
                 Image(systemName: symbol)
-                    .font(.system(size: size * 0.44, weight: .semibold))
-                    .foregroundStyle(tint)
+                    .font(.system(size: size * 0.43, weight: .medium))
+                    .foregroundStyle(Palette.text2)
             } else if let monogram {
                 Text(monogram)
-                    .font(.system(size: size * 0.30, weight: .bold, design: .monospaced))
-                    .foregroundStyle(tint)
+                    .font(.system(size: size * 0.30, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Palette.text)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
@@ -103,10 +94,52 @@ struct EmblemBadge: View {
 
 // MARK: - Apple Silicon Unified Memory Ring Gauge (Hero 104pt + Sidebar Footer 26pt)
 
+nonisolated struct MemoryRingMath: Equatable, Sendable {
+    let totalUsedBytes: Int64
+    let otherArcBytes: Int64
+    let primaryFraction: Double
+    let otherFraction: Double
+    let signedRemainingBytes: Int64
+
+    var isOverLimit: Bool { signedRemainingBytes < 0 }
+
+    static func compute(
+        primaryBytes: Int64,
+        otherBytes: Int64,
+        serverUsedBytes: Int64?,
+        limitBytes: Int64,
+        isLoaded: Bool
+    ) -> MemoryRingMath {
+        let cap = max(Double(limitBytes), 1)
+        let primary = max(Int64(0), primaryBytes)
+        let other = max(Int64(0), otherBytes)
+        let totalUsed: Int64
+        let effectiveOther: Int64
+        if isLoaded {
+            totalUsed = max(serverUsedBytes ?? (primary + other), primary + other)
+            effectiveOther = max(other, totalUsed - primary)
+        } else {
+            // Projected total if this unloaded model is loaded alongside currently loaded models.
+            totalUsed = primary + other
+            effectiveOther = other
+        }
+        let primaryFrac = min(1.0, Double(primary) / cap)
+        let otherFrac = min(max(0.0, 1.0 - primaryFrac), Double(effectiveOther) / cap)
+        return MemoryRingMath(
+            totalUsedBytes: totalUsed,
+            otherArcBytes: effectiveOther,
+            primaryFraction: primaryFrac,
+            otherFraction: otherFrac,
+            signedRemainingBytes: limitBytes - totalUsed
+        )
+    }
+}
+
 struct MemoryRingGauge: View {
     let primaryBytes: Int64
     var otherBytes: Int64 = 0
     var totalBudgetUsedBytes: Int64? = nil
+    var isLoaded: Bool = true
     let limitBytes: Int64
     var size: CGFloat = 104
     var lineWidth: CGFloat = 9
@@ -115,34 +148,38 @@ struct MemoryRingGauge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let cap = max(Double(limitBytes), 1)
-        let primaryFrac = min(1.0, max(0.0, Double(primaryBytes) / cap))
-        let totalUsed = max(totalBudgetUsedBytes ?? (primaryBytes + otherBytes), primaryBytes)
-        let effectiveOther = max(otherBytes, totalUsed - primaryBytes)
-        let otherFrac = min(1.0 - primaryFrac, max(0.0, Double(effectiveOther) / cap))
-        let freeBytes = max(0, limitBytes - totalUsed)
-        let ringTint = (primaryFrac + otherFrac) > 0.90 ? Palette.offload : primaryTint
+        let calc = MemoryRingMath.compute(
+            primaryBytes: primaryBytes,
+            otherBytes: otherBytes,
+            serverUsedBytes: totalBudgetUsedBytes,
+            limitBytes: limitBytes,
+            isLoaded: isLoaded
+        )
+        let ringTint = (calc.isOverLimit || (calc.primaryFraction + calc.otherFraction) > 0.90) ? Palette.offload : primaryTint
+        let statusLine: String = {
+            if calc.signedRemainingBytes < 0 {
+                return "Over \(Fmt.gibString(-calc.signedRemainingBytes, decimals: 1))"
+            }
+            return isLoaded
+                ? "\(Fmt.gibString(calc.signedRemainingBytes, decimals: 1)) free"
+                : "\(Fmt.gibString(calc.signedRemainingBytes, decimals: 1)) left"
+        }()
 
         ZStack {
             Circle()
                 .stroke(Palette.fill, lineWidth: lineWidth)
 
-            if otherFrac > 0.005 {
+            if calc.otherFraction > 0.005 {
                 Circle()
-                    .trim(from: primaryFrac, to: min(1.0, primaryFrac + otherFrac))
+                    .trim(from: calc.primaryFraction, to: min(1.0, calc.primaryFraction + calc.otherFraction))
                     .stroke(Palette.text2.opacity(0.45), style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
                     .rotationEffect(.degrees(-90))
             }
 
             Circle()
-                .trim(from: 0, to: max(primaryBytes > 0 ? 0.02 : 0, primaryFrac))
+                .trim(from: 0, to: max(primaryBytes > 0 ? 0.02 : 0, calc.primaryFraction))
                 .stroke(
-                    AngularGradient(
-                        colors: [ringTint.opacity(0.75), ringTint],
-                        center: .center,
-                        startAngle: .degrees(0),
-                        endAngle: .degrees(360 * max(0.1, primaryFrac))
-                    ),
+                    ringTint,
                     style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                 )
                 .rotationEffect(.degrees(-90))
@@ -157,17 +194,17 @@ struct MemoryRingGauge: View {
                     Text("of \(Fmt.gibString(limitBytes, decimals: 0)) GiB")
                         .font(.system(size: 10, weight: .medium, design: .monospaced).monospacedDigit())
                         .foregroundStyle(Palette.text2)
-                    Text("\(Fmt.gibString(freeBytes, decimals: 1)) free")
+                    Text(statusLine)
                         .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(Palette.live)
+                        .foregroundStyle(calc.isOverLimit ? Palette.offload : Palette.text2)
                         .contentTransition(.numericText())
                 }
             }
         }
         .frame(width: size, height: size)
         .accessibilityElement()
-        .accessibilityLabel("Unified memory budget")
-        .accessibilityValue("\(Fmt.gibString(primaryBytes)) of \(Fmt.gibString(limitBytes, decimals: 0)) gibibytes used, \(Fmt.gibString(freeBytes)) free")
+        .accessibilityLabel(isLoaded ? "Unified memory budget" : "Projected unified memory budget")
+        .accessibilityValue("\(Fmt.gibString(primaryBytes)) of \(Fmt.gibString(limitBytes, decimals: 0)) gibibytes, \(statusLine)")
     }
 }
 
@@ -200,19 +237,19 @@ struct CheckpointSplitBar: View {
                         .frame(width: max(4, geo.size.width * ramFrac - (ssdBytes > 0 ? 1 : 0)))
                     if ssdBytes > 0 {
                         Capsule()
-                            .fill(Palette.thinking)
+                            .fill(Palette.text3.opacity(0.45))
                             .frame(maxWidth: .infinity)
                     }
                 }
             }
-            .frame(height: 6)
+            .frame(height: 5)
             .padding(2)
             .background(Palette.codeSurface, in: Capsule())
 
             HStack(spacing: Space.m) {
                 legendDot(color: Palette.compute, text: "\(Fmt.bytes(ramBytes)) RAM est.")
                 if ssdBytes > 0 && isPLEOffload {
-                    legendDot(color: Palette.thinking, text: "\(Fmt.bytes(ssdBytes)) SSD via PLE")
+                    legendDot(color: Palette.text3.opacity(0.65), text: "\(Fmt.bytes(ssdBytes)) SSD via PLE")
                 }
                 Spacer()
             }
@@ -235,24 +272,19 @@ struct InstrumentTile: View {
     let label: String
     let value: String
     var unit: String? = nil
-    var tint: Color = Palette.compute
+    var tint: Color = Palette.text
     var isPlaceholder: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(isPlaceholder ? Palette.text3.opacity(0.5) : tint)
-                    .frame(width: 6, height: 6)
-                Text(label)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Palette.text2)
-                    .lineLimit(1)
-            }
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Palette.text2)
+                .lineLimit(1)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
                     .font(.system(size: 16, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(isPlaceholder ? Palette.text3 : Palette.text)
+                    .foregroundStyle(isPlaceholder ? Palette.text3 : tint)
                     .contentTransition(.numericText())
                     .lineLimit(1)
                 if let unit, !isPlaceholder {
@@ -343,17 +375,18 @@ struct LiveTelemetrySparkline: View {
 struct TactileSegmentedControl<T: Hashable>: View {
     @Binding var selection: T
     let options: [(value: T, label: String)]
-    var tint: Color = Palette.thinking
+    var tint: Color = Palette.text
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @Namespace private var slideNS
 
-    init(selection: Binding<T>, options: [(value: T, label: String)], tint: Color = Palette.thinking) {
+    init(selection: Binding<T>, options: [(value: T, label: String)], tint: Color = Palette.text) {
         self._selection = selection
         self.options = options
         self.tint = tint
     }
 
-    init(options: [T], selection: Binding<T>, tint: Color = Palette.thinking, label: (T) -> String) {
+    init(options: [T], selection: Binding<T>, tint: Color = Palette.text, label: (T) -> String) {
         self._selection = selection
         self.options = options.map { (value: $0, label: label($0)) }
         self.tint = tint
@@ -365,7 +398,7 @@ struct TactileSegmentedControl<T: Hashable>: View {
                 let active = selection == opt.value
                 Button {
                     if reduceMotion { selection = opt.value }
-                    else { withAnimation(.snappy(duration: 0.2)) { selection = opt.value } }
+                    else { withAnimation(.snappy(duration: 0.18)) { selection = opt.value } }
                 } label: {
                     Text(opt.label)
                         .font(.caption.weight(active ? .semibold : .medium))
@@ -375,11 +408,12 @@ struct TactileSegmentedControl<T: Hashable>: View {
                         .background {
                             if active {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(tint.opacity(0.22))
+                                    .fill(scheme == .dark ? Palette.cardElevated : Color.white)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(tint.opacity(0.48), lineWidth: 0.75)
+                                            .strokeBorder(Palette.hairline, lineWidth: 0.75)
                                     )
+                                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.20 : 0.06), radius: 2, y: 1)
                                     .matchedGeometryEffect(id: "active-seg", in: slideNS)
                             }
                         }

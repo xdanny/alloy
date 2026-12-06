@@ -495,40 +495,25 @@ private struct ChatStarterDeck: View {
         VStack(spacing: Space.xl) {
             Spacer(minLength: Space.m)
 
-            // Model Crest with soft ambient copper/teal crown halo
-            ZStack {
-                RadialGradient(
-                    colors: [
-                        Palette.accent.opacity(scheme == .dark ? 0.16 : 0.08),
-                        Palette.compute.opacity(scheme == .dark ? 0.06 : 0.03),
-                        .clear
-                    ],
-                    center: .center,
-                    startRadius: 6,
-                    endRadius: 95
+            // Clean Model Crest (zero ambient radial halo)
+            VStack(spacing: Space.s) {
+                EmblemBadge(
+                    monogram: model.map { ModelMetadataBadge.quant(for: $0.id) } ?? "MLX",
+                    size: 46
                 )
-                .frame(width: 260, height: 200)
-
-                VStack(spacing: Space.s) {
-                    EmblemBadge(
-                        monogram: model.map { ModelMetadataBadge.quant(for: $0.id) } ?? "MLX",
-                        tint: model?.loaded == true ? Palette.live : Palette.accent,
-                        size: 46
-                    )
-                    Text(model?.alias ?? "Chat with your model")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Palette.text)
-                    HStack(spacing: Space.s) {
-                        if let spec = model?.speculativeBadge {
-                            Text(spec).font(Typo.monoCaption).foregroundStyle(Palette.thinking)
-                            Text("·").foregroundStyle(Palette.text3)
-                        }
-                        if let ctx = model?.contextWindow {
-                            Text("\(Fmt.context(ctx)) context").font(Typo.monoCaption).foregroundStyle(Palette.text2)
-                            Text("·").foregroundStyle(Palette.text3)
-                        }
-                        Text("Thinking: \(pm.thinking.label)").font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                Text(model?.alias ?? "Chat with your model")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Palette.text)
+                HStack(spacing: Space.s) {
+                    if let spec = model?.speculativeBadge {
+                        Text(spec).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                        Text("·").foregroundStyle(Palette.text3)
                     }
+                    if let ctx = model?.contextWindow {
+                        Text("\(Fmt.context(ctx)) context").font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                        Text("·").foregroundStyle(Palette.text3)
+                    }
+                    Text("Thinking: \(pm.thinking.label)").font(Typo.monoCaption).foregroundStyle(Palette.text2)
                 }
             }
 
@@ -658,8 +643,8 @@ private struct ChatMessageRow: View {
                 }
                 .padding(.horizontal, Space.l)
                 .padding(.vertical, Space.m)
-                .background(Palette.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Palette.accent.opacity(0.28), lineWidth: 0.75))
+                .background(Palette.cardElevated, in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 0.75))
             }
         } else {
             // Editorial open assistant prose directly on the canvas
@@ -694,14 +679,18 @@ private struct ChatMessageRow: View {
                         get: { entry.isStreaming && entry.content.isEmpty ? true : expandedThinking },
                         set: { expandedThinking = $0 }
                     )) {
-                        Text(entry.reasoning)
-                            .font(.callout).foregroundStyle(Palette.text2)
-                            .textSelection(.enabled)
-                            .padding(.leading, Space.m)
-                            .overlay(alignment: .leading) {
-                                Rectangle().fill(Palette.thinking.opacity(0.65)).frame(width: 2)
-                            }
-                            .padding(.top, Space.xs)
+                        ScrollView {
+                            Text(entry.reasoning)
+                                .font(.callout).foregroundStyle(Palette.text2)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.leading, Space.m)
+                        }
+                        .frame(maxHeight: entry.isStreaming ? 180 : 320)
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(Palette.hairline).frame(width: 2)
+                        }
+                        .padding(.top, Space.xs)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "brain.head.profile")
@@ -1016,7 +1005,7 @@ private struct FloatingComposer: View {
             .chromeGlass(RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
             .overlay(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(fieldFocused ? Palette.accent.opacity(0.45) : Palette.hairline.opacity(0.6), lineWidth: fieldFocused ? 1 : 0.6)
+                    .strokeBorder(fieldFocused ? Palette.text.opacity(0.28) : Palette.hairline.opacity(0.6), lineWidth: fieldFocused ? 1 : 0.6)
             )
             .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: pm.isStreaming)
             .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: coldStart)
@@ -1072,7 +1061,7 @@ private struct RequestOptionsPopover: View {
                     .font(.callout)
                     .foregroundStyle(Palette.text2)
             }
-            .toggleStyle(.switch).tint(Palette.accent)
+            .toggleStyle(.switch).tint(Palette.compute)
             .controlSize(.mini)
 
             Hairline()
