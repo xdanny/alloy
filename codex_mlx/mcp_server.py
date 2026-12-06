@@ -407,6 +407,129 @@ def _find_model(model_id: str) -> dict[str, Any]:
     return cur
 
 
+def _speculative_guidance(
+    model_id: str,
+    model_meta: dict[str, Any],
+    guard_gb: float,
+) -> dict[str, Any]:
+    """Summarize speculative decoding compatibility, local drafts, and ordered tuning candidates."""
+    drafts_dir = Path(os.getenv("OMLX_DRAFT_DIR", "~/.omlx/drafts")).expanduser()
+    low = model_id.lower()
+    cfg_type = str(model_meta.get("config_model_type") or "").lower()
+    is_qwen4 = ("qwen4" in low) or (cfg_type == "qwen4_moe")
+    is_inkling = "inkling" in low
+    settings = model_meta.get("settings") or {}
+    ple_ssd = bool(settings.get("qwen4_ple_ssd_offload"))
+
+    known_draft: dict[str, Any] | None = None
+    if is_qwen4:
+        known_draft = {
+            "slug": "qwen4-35b-dflash2",
+            "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "disk_gib": 0.74,
+        }
+    elif is_inkling:
+        known_draft = {
+            "slug": "inkling-2-mini-dflash2",
+            "repo": "incoai/Inkling-2-Mini-DFlash2",
+            "disk_gib": 0.92,
+        }
+
+    available_drafts: list[dict[str, Any]] = []
+    if drafts_dir.is_dir():
+        for entry in sorted(drafts_dir.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            slug = entry.name
+            slug_low = slug.lower()
+            matches = (
+                (is_qwen4 and "qwen4" in slug_low)
+                or (is_inkling and "inkling" in slug_low)
+                or (not is_qwen4 and not is_inkling and False)
+            )
+            available_drafts.append({
+                "slug": slug,
+                "path": str(entry),
+                "has_config": (entry / "config.json").is_file(),
+                "matches_family": matches,
+            })
+
+    if known_draft is not None:
+        target = drafts_dir / known_draft["slug"]
+        known_draft["installed"] = (target / "config.json").is_file()
+        known_draft["path"] = str(target)
+        known_draft["download_command"] = (
+            f"huggingface-cli download {known_draft['repo']} --local-dir \"{target}\""
+        )
+
+    dflash_ok = bool(model_meta.get("dflash_compatible"))
+    mtp_ok = bool(model_meta.get("mtp_compatible"))
+    matched_draft = next((d for d in available_drafts if d["matches_family"] and d["has_config"]), None)
+
+    candidates: list[dict[str, Any]] = []
+    if dflash_ok and matched_draft:
+        rec_block = 8 if is_inkling else (6 if ("oq6e" in low or "oq5e" in low) else 4)
+        alt_block = 6 if is_inkling else (4 if rec_block == 6 else 6)
+        primary_verify = "adaptive" if (is_inkling or ple_ssd) else "dflash"
+        alt_verify = "dflash" if primary_verify == "adaptive" else "adaptive"
+        base_dflash = {
+            "dflash_enabled": True,
+            "mtp_enabled": False,
+            "dflash_draft_model": matched_draft["path"],
+            "dflash_draft_quant_enabled": True,
+            "dflash_draft_quant_weight_bits": 4,
+        }
+        candidates.append({
+            "label": f"DFlash2 Q4 {primary_verify} b{rec_block} (recommended start)",
+            "settings": {**base_dflash, "dflash_block_size": rec_block, "dflash_verify_mode": primary_verify},
+        })
+        candidates.append({
+            "label": f"DFlash2 Q4 {primary_verify} b{alt_block}",
+            "settings": {**base_dflash, "dflash_block_size": alt_block, "dflash_verify_mode": primary_verify},
+        })
+        candidates.append({
+            "label": f"DFlash2 Q4 {alt_verify} b{rec_block}",
+            "settings": {**base_dflash, "dflash_block_size": rec_block, "dflash_verify_mode": alt_verify},
+        })
+    if mtp_ok:
+        candidates.append({
+            "label": "MTP adaptive (zero extra RAM)",
+            "settings": {"dflash_enabled": False, "mtp_enabled": True, "mtp_fixed_depth": None},
+        })
+        candidates.append({
+            "label": "MTP fixed depth 2",
+            "settings": {"dflash_enabled": False, "mtp_enabled": True, "mtp_fixed_depth": 2},
+        })
+    candidates.append({
+        "label": "Baseline (speculative off)",
+        "settings": {"dflash_enabled": False, "mtp_enabled": False},
+    })
+
+    if settings.get("dflash_enabled"):
+        bits = settings.get("dflash_draft_quant_weight_bits") if settings.get("dflash_draft_quant_enabled") else None
+        q = f"Q{bits}" if bits else "FP16"
+        verify = settings.get("dflash_verify_mode") or "adaptive"
+        blk = settings.get("dflash_block_size")
+        active = f"DFlash2 {q} {'Full' if verify == 'dflash' else verify.capitalize()}" + (f" b{blk}" if blk else "")
+    elif settings.get("mtp_enabled"):
+        fd = settings.get("mtp_fixed_depth")
+        active = f"MTP d{fd}" if fd else "MTP auto"
+    else:
+        active = "Off"
+
+    return {
+        "active_summary": active,
+        "guard_gb": round(guard_gb, 1),
+        "dflash_compatible": dflash_ok,
+        "dflash_compatibility_reason": model_meta.get("dflash_compatibility_reason") or "",
+        "mtp_compatible": mtp_ok,
+        "mtp_compatibility_reason": model_meta.get("mtp_compatibility_reason") or "",
+        "available_drafts": available_drafts,
+        "known_draft": known_draft,
+        "tuning_candidates": candidates,
+    }
+
+
 def _call_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "alloy_status":
         return {
@@ -461,6 +584,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
                 "reasoning_levels": cur.get("reasoning_levels") or cur.get("reasoning_effort_options") or [],
             },
             "settings": cur.get("settings") or {},
+            "speculative": _speculative_guidance(model_id, cur, guard_gb=guard_gb),
             "suggested_specs": _suggested_specs_for(model_id, guard_gb=guard_gb, model_meta=cur),
         }
     if name == "alloy_update_model_settings":

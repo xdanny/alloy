@@ -359,4 +359,91 @@ struct StudioTests {
         #expect(inst.enabled)
         #expect(inst.modelCount == 3)
     }
+
+    @Test("SpeculativeAdvisor recommends DFlash2 when draft exists, falls back to MTP when missing, and gates invalid configs")
+    func speculativeAdvisorRecommendationsAndDiagnostics() {
+        let qwen6 = ModelEntry(json: .object([
+            "id": .string("qwen4-35b-oq6e-mtp"),
+            "config_model_type": .string("qwen4_moe"),
+            "dflash_compatible": .bool(true),
+            "mtp_compatible": .bool(true),
+            "qwen4_ple_ssd_offload_supported": .bool(true),
+            "qwen4_ple_resident_bytes": .number(51_152_978_794),
+            "qwen4_ple_mmap_bytes": .number(32_319_628_902),
+        ]))
+        let qwenDraft = DraftModel(slug: "qwen4-35b-dflash2", path: "/tmp/drafts/qwen4-35b-dflash2")
+        let inklingDraft = DraftModel(slug: "inkling-2-mini-dflash2", path: "/tmp/drafts/inkling-2-mini-dflash2")
+
+        // With matching local draft + PLE SSD offload -> DFlash2 Q4 Adaptive b6
+        let recWithDraft = SpeculativeAdvisor.recommend(for: qwen6, guardGB: 48, drafts: [inklingDraft, qwenDraft], pleSSD: true)
+        #expect(recWithDraft.mode == .dflash)
+        #expect(recWithDraft.summary == "DFlash2 Q4 Adaptive b6")
+        #expect(recWithDraft.settings["dflash_block_size"] == .number(6))
+        #expect(recWithDraft.settings["dflash_verify_mode"] == .string("adaptive"))
+        #expect(recWithDraft.missingDraft == nil)
+
+        // Without local draft -> MTP fallback + reports missing Qwen4 draft download metadata
+        let recNoDraft = SpeculativeAdvisor.recommend(for: qwen6, guardGB: 48, drafts: [inklingDraft], pleSSD: true)
+        #expect(recNoDraft.mode == .mtp)
+        #expect(recNoDraft.missingDraft?.slug == "qwen4-35b-dflash2")
+
+        // Partition puts matching family draft first
+        let parts = SpeculativeAdvisor.partitionDrafts([inklingDraft, qwenDraft], for: qwen6)
+        #expect(parts.matching.map(\.slug) == ["qwen4-35b-dflash2"])
+        #expect(parts.other.map(\.slug) == ["inkling-2-mini-dflash2"])
+
+        // Diagnostics catch missing draft (error), mismatched draft (warn), Qwen4 block 8 (warn), and greedy+temp>0 (warn)
+        let diagsMissing = SpeculativeAdvisor.diagnostics(
+            for: qwen6,
+            effective: { key in key == "dflash_enabled" ? .bool(true) : nil },
+            drafts: [qwenDraft],
+            guardGB: 48
+        )
+        #expect(diagsMissing.contains { $0.id == "dflash-no-draft" && $0.severity == .error })
+
+        let diagsMismatch = SpeculativeAdvisor.diagnostics(
+            for: qwen6,
+            effective: { key in
+                switch key {
+                case "dflash_enabled": .bool(true)
+                case "dflash_draft_model": .string(inklingDraft.path)
+                case "dflash_block_size": .number(8)
+                case "dflash_verify_mode": .string("greedy")
+                case "temperature": .number(1.0)
+                default: nil
+                }
+            },
+            drafts: [inklingDraft, qwenDraft],
+            guardGB: 48
+        )
+        #expect(diagsMismatch.contains { $0.id == "dflash-draft-mismatch" && $0.severity == .warn })
+        #expect(diagsMismatch.contains { $0.id == "qwen4-block8" && $0.severity == .warn })
+        #expect(diagsMismatch.contains { $0.id == "greedy-with-temp" && $0.severity == .warn })
+    }
+
+    @Test("ModelEntry.speculativeSummary formats DFlash2, MTP fixed/adaptive, and Off cleanly")
+    func speculativeSummaryFormatting() {
+        #expect(ModelEntry.speculativeSummary(from: [:]) == "Off")
+        #expect(ModelEntry.speculativeSummary(from: [
+            "dflash_enabled": .bool(true),
+            "dflash_draft_quant_enabled": .bool(true),
+            "dflash_draft_quant_weight_bits": .number(4),
+            "dflash_verify_mode": .string("adaptive"),
+            "dflash_block_size": .number(6),
+        ]) == "DFlash2 Q4 Adaptive b6")
+        #expect(ModelEntry.speculativeSummary(from: [
+            "dflash_enabled": .bool(true),
+            "dflash_draft_quant_enabled": .bool(false),
+            "dflash_verify_mode": .string("dflash"),
+            "dflash_block_size": .number(4),
+        ]) == "DFlash2 FP16 Full b4")
+        #expect(ModelEntry.speculativeSummary(from: [
+            "mtp_enabled": .bool(true),
+            "mtp_adaptive_max_depth": .number(4),
+        ]) == "MTP auto≤4")
+        #expect(ModelEntry.speculativeSummary(from: [
+            "mtp_enabled": .bool(true),
+            "mtp_fixed_depth": .number(2),
+        ]) == "MTP d2")
+    }
 }

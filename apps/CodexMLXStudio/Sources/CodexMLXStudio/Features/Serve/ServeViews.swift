@@ -243,13 +243,22 @@ private struct ModelHeroCockpitCard: View {
                 }
             }
 
-            // Quiet disk / PLE footnote (no contradicting second RAM figure)
-            if model.diskFootprintBytes > 0 {
-                Hairline()
-                let ssdOffload = model.pleSupported && model.pleSSD
-                    ? max(Int64(0), model.diskFootprintBytes - (model.pleMmapBytes > 0 ? model.pleMmapBytes : model.estimatedRamBytes))
-                    : Int64(0)
-                HStack(spacing: Space.s) {
+            // Quiet disk / PLE + Speculative summary footnote (click speculative status to tune before loading)
+            let ssdOffload = model.pleSupported && model.pleSSD
+                ? max(Int64(0), model.diskFootprintBytes - (model.pleMmapBytes > 0 ? model.pleMmapBytes : model.estimatedRamBytes))
+                : Int64(0)
+            let specRec = SpeculativeAdvisor.recommend(
+                for: model,
+                guardGB: guardGB,
+                drafts: app.drafts,
+                pleSSD: model.pleSSD
+            )
+            let specSummary = model.speculativeSummary
+            let specOffButRecommended = !model.dflashEnabled && !model.mtpEnabled && specRec.mode != .off
+
+            Hairline()
+            HStack(spacing: Space.s) {
+                if model.diskFootprintBytes > 0 {
                     Text("\(Fmt.bytes(model.diskFootprintBytes)) on disk")
                         .font(Typo.monoCaption.monospacedDigit())
                         .foregroundStyle(Palette.text2)
@@ -258,10 +267,30 @@ private struct ModelHeroCockpitCard: View {
                             .font(Typo.monoCaption.monospacedDigit())
                             .foregroundStyle(Palette.text3)
                     }
-                    Spacer()
                 }
-                .accessibilityIdentifier(AccessibilityID.modelsCheckpointBar)
+                Spacer(minLength: Space.s)
+                Button {
+                    app.showModelSettings = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Speculative:")
+                            .foregroundStyle(Palette.text3)
+                        Text(specSummary)
+                            .foregroundStyle(specSummary == "Off" ? Palette.text2 : Palette.text)
+                        if specOffButRecommended {
+                            Text("· \(specRec.summary) available")
+                                .foregroundStyle(Palette.compute)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Palette.text3)
+                    }
+                    .font(Typo.monoCaption.monospacedDigit())
+                }
+                .buttonStyle(.plain)
+                .help("Open Model Settings to tune speculative decoding before loading")
             }
+            .accessibilityIdentifier(AccessibilityID.modelsCheckpointBar)
         }
         .padding(Space.xl)
         .elevatedCard(radius: Radius.panel)
@@ -651,7 +680,7 @@ struct ModelSettingsSheet: View {
                 .background(Palette.surface)
         }
         .background(Palette.surface)
-        .frame(minWidth: 660, idealWidth: 740, maxWidth: 860, minHeight: 540, idealHeight: 620, maxHeight: 780)
+        .frame(minWidth: 680, idealWidth: 760, maxWidth: 880, minHeight: 580, idealHeight: 680, maxHeight: 820)
     }
 }
 

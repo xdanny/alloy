@@ -53,6 +53,7 @@ final class TweaksModel {
 
     var isDirty: Bool { !staged.isEmpty }
     var needsReload: Bool { staged.keys.contains { TweakSchema.requiresReload($0) } }
+    var affectsPerformance: Bool { staged.keys.contains { TweakSchema.affectsPerformance($0) } }
 
     func stageRecommended(_ spec: SuggestedSpec, model: ModelEntry?, draftsDir: String) {
         for (k, v) in spec.settings {
@@ -60,13 +61,21 @@ final class TweaksModel {
         }
     }
 
-    func apply(app: AppModel) {
+    func stageSpeculative(_ rec: SpeculativeRecommendation, model: ModelEntry?, draftsDir: String) {
+        for (k, v) in rec.settings {
+            stage(k, value: v == .null ? nil : v, model: model, draftsDir: draftsDir)
+        }
+    }
+
+    func apply(app: AppModel, runSpeedCheckAfter: Bool = false) {
         guard let targetID = boundModelID,
               let model = app.telemetry.model(targetID),
               isDirty, !isApplying else { return }
         let patchDict = staged
         let diffSummary = TweakSchema.summarize(diffEntries(model: model))
-        let shouldReload = model.loaded && needsReload
+        let wasLoaded = model.loaded
+        let shouldReload = wasLoaded && needsReload
+        let shouldColdLoad = !wasLoaded && runSpeedCheckAfter
         let affectsHarnessCatalog = patchDict.keys.contains {
             $0 == "max_context_window" || $0 == "max_tokens" || $0 == "preserve_thinking"
         }
@@ -97,12 +106,25 @@ final class TweaksModel {
                     app.toasts.show("Saved settings, but reload failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
                     return
                 }
+            } else if shouldColdLoad {
+                applyStatus = "Loading \(model.alias)…"
+                do {
+                    _ = try await app.client.load(targetID)
+                } catch {
+                    await app.telemetry.refreshModels()
+                    app.toasts.show("Saved settings, but load failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
+                    return
+                }
             }
 
             await app.telemetry.refreshModels()
             app.toasts.show("Applied to \(model.alias): \(diffSummary)", kind: .success)
             if affectsHarnessCatalog {
                 app.scheduleHarnessSyncIfNeeded(reason: "updated \(model.alias) metadata")
+            }
+            if runSpeedCheckAfter {
+                app.showModelSettings = false
+                app.runSpeedCheck(model: targetID, summary: diffSummary)
             }
         }
     }
@@ -184,23 +206,43 @@ struct TweaksView: View {
     }
 }
 
-private struct TweakCard<Content: View>: View {
+private struct TweakCard<Trailing: View, Content: View>: View {
     let title: String
     let subtitle: String?
+    @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let content: () -> Content
 
-    init(_ title: String, subtitle: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+    init(
+        _ title: String,
+        subtitle: String? = nil,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
         self.title = title
         self.subtitle = subtitle
+        self.trailing = trailing
+        self.content = content
+    }
+
+    init(_ title: String, subtitle: String? = nil, @ViewBuilder content: @escaping () -> Content) where Trailing == EmptyView {
+        self.title = title
+        self.subtitle = subtitle
+        self.trailing = { EmptyView() }
         self.content = content
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).sectionLabelStyle()
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .center, spacing: Space.s) {
+                    Text(title).sectionLabelStyle()
+                    Spacer(minLength: Space.s)
+                    trailing()
+                }
                 if let subtitle {
-                    Text(subtitle).font(.caption).foregroundStyle(Palette.text2)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(Palette.text2)
                 }
             }
             content()
@@ -242,34 +284,87 @@ private struct TweakRow<Control: View>: View {
 
 private struct SpeculativeSection: View {
     @Environment(AppModel.self) private var app
+    @State private var showAdvanced = false
     let model: ModelEntry
 
     var body: some View {
         let tm = app.tweaks
+        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
+        let guardGB = Double(guardBytes) / Fmt.gib
+        let drafts = app.drafts
+        let pleSSD = tm.effective("qwen4_ple_ssd_offload", model: model)?.bool ?? model.pleSSD
+        let rec = SpeculativeAdvisor.recommend(for: model, guardGB: guardGB, drafts: drafts, pleSSD: pleSSD)
+        let matchesRec = rec.matches(effective: { tm.effective($0, model: model) }, draftsDir: app.draftsDir)
+        let diagnostics = SpeculativeAdvisor.diagnostics(
+            for: model,
+            effective: { tm.effective($0, model: model) },
+            drafts: drafts,
+            guardGB: guardGB
+        )
+        let latest = app.experiments.latest(for: model.id)
+
         let dflashOn = tm.effective("dflash_enabled", model: model)?.bool ?? false
         let mtpOn = tm.effective("mtp_enabled", model: model)?.bool ?? false
         let mode: SpeculativeModeChoice = dflashOn ? .dflash : (mtpOn ? .mtp : .off)
+        let partitioned = SpeculativeAdvisor.partitionDrafts(drafts, for: model)
 
-        TweakCard("Speculative Decoding") {
-            TweakRow("Mode") {
+        TweakCard("Speculative Decoding", subtitle: rec.rationale) {
+            HStack(spacing: Space.s) {
+                if let tps = latest?.metrics.decodeTPSMedian {
+                    Text("\(Fmt.tps(tps)) tok/s last")
+                        .font(Typo.monoCaption.monospacedDigit())
+                        .foregroundStyle(Palette.text2)
+                }
+                if !matchesRec {
+                    Button("Use \(rec.summary)") {
+                        tm.stageSpeculative(rec, model: model, draftsDir: app.draftsDir)
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .help("Stage the recommended speculative settings for \(model.alias)")
+                } else {
+                    Badge(text: "Recommended", tint: Palette.live)
+                }
+            }
+        } content: {
+            TweakRow("Mode", hint: modeHint(mode: mode, model: model)) {
                 TactileSegmentedControl(
                     options: SpeculativeModeChoice.allCases,
                     selection: Binding(
                         get: { mode },
                         set: { next in
-                            tm.stage("dflash_enabled", value: .bool(next == .dflash), model: model, draftsDir: app.draftsDir)
-                            tm.stage("mtp_enabled", value: .bool(next == .mtp), model: model, draftsDir: app.draftsDir)
+                            selectMode(next, model: model, drafts: drafts, pleSSD: pleSSD)
                         }
                     ),
                     tint: Palette.compute,
+                    isDisabled: { choice in
+                        switch choice {
+                        case .off: false
+                        case .mtp: !model.mtpCompatible && mode != .mtp
+                        case .dflash: !model.dflashCompatible && mode != .dflash
+                        }
+                    },
+                    helpText: { choice in
+                        switch choice {
+                        case .off: "Standard autoregressive decoding"
+                        case .mtp:
+                            model.mtpCompatible
+                                ? "Built-in multi-token prediction heads (zero extra RAM)"
+                                : (model.mtpReason.isEmpty ? "MTP is not supported by this checkpoint" : model.mtpReason)
+                        case .dflash:
+                            model.dflashCompatible
+                                ? "External DFlash2 block draft model (+~1.6 GiB RAM at 4-bit)"
+                                : (model.dflashReason.isEmpty ? "DFlash2 is not supported by this checkpoint" : model.dflashReason)
+                        }
+                    },
                     label: \.label
                 )
             }
 
             if mode == .mtp {
                 Hairline()
-                let depth = MTPDepthChoice(rawValue: tm.effective("mtp_fixed_depth", model: model)?.int ?? 0) ?? .adaptive
-                TweakRow("MTP Depth") {
+                let fixedDepth = tm.effective("mtp_fixed_depth", model: model)?.int
+                let depth = MTPDepthChoice(rawValue: fixedDepth ?? 0) ?? .adaptive
+                TweakRow("MTP Depth", hint: SpeculativeAdvisor.mtpDepthHint(fixedDepth: fixedDepth)) {
                     TactileSegmentedControl(
                         options: MTPDepthChoice.allCases,
                         selection: Binding(
@@ -280,53 +375,109 @@ private struct SpeculativeSection: View {
                         label: \.label
                     )
                 }
+
+                if depth == .adaptive {
+                    Hairline()
+                    let maxDepth = tm.effective("mtp_adaptive_max_depth", model: model)?.int ?? 0
+                    let maxOptions = TweakSchema.mtpAdaptiveMaxOptions.contains(maxDepth)
+                        ? TweakSchema.mtpAdaptiveMaxOptions
+                        : (TweakSchema.mtpAdaptiveMaxOptions + [maxDepth]).sorted()
+                    TweakRow("Adaptive Max Depth", hint: "Upper cap for adaptive MTP lookahead (Auto uses oMLX default).") {
+                        TactileSegmentedControl(
+                            options: maxOptions,
+                            selection: Binding(
+                                get: { maxDepth },
+                                set: { tm.stage("mtp_adaptive_max_depth", value: $0 == 0 ? nil : .number(Double($0)), model: model, draftsDir: app.draftsDir) }
+                            ),
+                            tint: Palette.compute,
+                            label: { $0 == 0 ? "Auto" : "\($0)" }
+                        )
+                    }
+                }
             }
 
             if mode == .dflash {
                 Hairline()
                 let draft = tm.effective("dflash_draft_model", model: model)?.string ?? ""
-                TweakRow("Draft Model") {
-                    Picker("Draft Model", selection: Binding(
-                        get: { draft },
-                        set: { tm.stage("dflash_draft_model", value: $0.isEmpty ? nil : .string($0), model: model, draftsDir: app.draftsDir) }
-                    )) {
-                        Text("None").tag("")
-                        ForEach(app.drafts) { d in
-                            Text(d.slug).tag(d.path)
+                TweakRow("Draft Model", hint: draftRowHint(draftPath: draft, model: model)) {
+                    HStack(spacing: Space.xs) {
+                        Picker("Draft Model", selection: Binding(
+                            get: { draft },
+                            set: { tm.stage("dflash_draft_model", value: $0.isEmpty ? nil : .string($0), model: model, draftsDir: app.draftsDir) }
+                        )) {
+                            Text("None").tag("")
+                            if !partitioned.matching.isEmpty {
+                                ForEach(partitioned.matching) { d in
+                                    Text("\(d.slug) (Recommended)").tag(d.path)
+                                }
+                            }
+                            if !partitioned.matching.isEmpty && !partitioned.other.isEmpty {
+                                Divider()
+                            }
+                            ForEach(partitioned.other) { d in
+                                Text(d.slug).tag(d.path)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(maxWidth: 260, alignment: .trailing)
+
+                        Button {
+                            app.refreshDrafts()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption)
+                                .foregroundStyle(Palette.text2)
+                                .frame(width: 24, height: 24)
+                                .background(Palette.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline.opacity(0.8), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Rescan \(app.draftsDir) for downloaded draft models")
                     }
-                    .labelsHidden()
-                    .frame(maxWidth: 280, alignment: .trailing)
                 }
 
                 Hairline()
-                let block = tm.effective("dflash_block_size", model: model)?.int ?? 4
-                TweakRow("Block Size", hint: model.id.lowercased().contains("qwen4") ? "Recommended: 6" : nil) {
-                    Stepper("\(block)", value: Binding(
-                        get: { block },
-                        set: { tm.stage("dflash_block_size", value: .number(Double($0)), model: model, draftsDir: app.draftsDir) }
-                    ), in: 2...8)
-                    .font(Typo.monoSmall.monospacedDigit())
+                let block = tm.effective("dflash_block_size", model: model)?.int ?? SpeculativeAdvisor.recommendedBlockSize(for: model)
+                let blockOptions = TweakSchema.dflashBlockOptions.contains(block)
+                    ? TweakSchema.dflashBlockOptions
+                    : (TweakSchema.dflashBlockOptions + [block]).sorted()
+                TweakRow("Block Size", hint: SpeculativeAdvisor.blockSizeHint(for: model)) {
+                    TactileSegmentedControl(
+                        options: blockOptions,
+                        selection: Binding(
+                            get: { block },
+                            set: { tm.stage("dflash_block_size", value: .number(Double($0)), model: model, draftsDir: app.draftsDir) }
+                        ),
+                        tint: Palette.compute,
+                        label: { "\($0)" }
+                    )
                 }
 
                 Hairline()
                 let verify = tm.effective("dflash_verify_mode", model: model)?.string ?? "adaptive"
-                TweakRow("Verify Mode") {
+                TweakRow("Verify Mode", hint: SpeculativeAdvisor.verifyModeHint(verify)) {
                     TactileSegmentedControl(
-                        options: ["adaptive", "dflash"],
+                        options: TweakSchema.verifyModes,
                         selection: Binding(
                             get: { verify },
                             set: { tm.stage("dflash_verify_mode", value: .string($0), model: model, draftsDir: app.draftsDir) }
                         ),
                         tint: Palette.compute,
-                        label: { $0 == "adaptive" ? "Adaptive" : "Full" }
+                        label: { mode in
+                            switch mode {
+                            case "adaptive": "Adaptive"
+                            case "dflash": "Full"
+                            case "greedy": "Greedy"
+                            default: mode.capitalized
+                            }
+                        }
                     )
                 }
 
                 Hairline()
                 let qOn = tm.effective("dflash_draft_quant_enabled", model: model)?.bool ?? true
                 let bits = DraftQuantChoice(rawValue: qOn ? (tm.effective("dflash_draft_quant_weight_bits", model: model)?.int ?? 4) : 0) ?? .q4
-                TweakRow("Draft Quantization") {
+                TweakRow("Draft Quantization", hint: SpeculativeAdvisor.draftQuantHint(bits: bits.rawValue)) {
                     TactileSegmentedControl(
                         options: DraftQuantChoice.allCases,
                         selection: Binding(
@@ -340,7 +491,126 @@ private struct SpeculativeSection: View {
                         label: \.label
                     )
                 }
+
+                Hairline()
+                DisclosureGroup("Advanced DFlash2", isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        TweakRow("Custom Block Size", hint: "Fine-tune any block size from 2 to 16.") {
+                            Stepper("\(block)", value: Binding(
+                                get: { block },
+                                set: { tm.stage("dflash_block_size", value: .number(Double($0)), model: model, draftsDir: app.draftsDir) }
+                            ), in: 2...16)
+                            .font(Typo.monoSmall.monospacedDigit())
+                        }
+                        Hairline()
+                        let win = tm.effective("dflash_draft_window_size", model: model)?.int ?? 0
+                        let winOptions = TweakSchema.dflashWindowOptions.contains(win)
+                            ? TweakSchema.dflashWindowOptions
+                            : (TweakSchema.dflashWindowOptions + [win]).sorted()
+                        TweakRow("Draft Context Window", hint: "Limits draft KV window on very long prompts (Auto uses oMLX default).") {
+                            TactileSegmentedControl(
+                                options: winOptions,
+                                selection: Binding(
+                                    get: { win },
+                                    set: { tm.stage("dflash_draft_window_size", value: $0 == 0 ? nil : .number(Double($0)), model: model, draftsDir: app.draftsDir) }
+                                ),
+                                tint: Palette.compute,
+                                label: { $0 == 0 ? "Auto" : "\($0 / 1024)K" }
+                            )
+                        }
+                    }
+                    .padding(.top, Space.s)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Palette.text2)
             }
+
+            if let missing = rec.missingDraft, mode != .off || model.dflashCompatible {
+                Hairline()
+                HStack(spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("DFlash2 draft not installed yet")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Palette.text)
+                        Text("\(missing.repo) · \(String(format: "%.2f", missing.diskGiB)) GiB on disk")
+                            .font(Typo.monoCaption)
+                            .foregroundStyle(Palette.text2)
+                    }
+                    Spacer()
+                    CopyButton(value: missing.downloadCommand(draftsDir: app.draftsDir))
+                    Button("Download in Terminal…") {
+                        app.openInTerminal(
+                            missing.downloadCommand(draftsDir: app.draftsDir),
+                            title: "Download \(missing.slug)"
+                        )
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                }
+            }
+
+            if !diagnostics.isEmpty {
+                Hairline()
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    ForEach(diagnostics) { d in
+                        StatusLine(
+                            kind: d.severity == .error ? .bad : (d.severity == .warn ? .warn : .info),
+                            text: d.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectMode(_ next: SpeculativeModeChoice, model: ModelEntry, drafts: [DraftModel], pleSSD: Bool) {
+        let tm = app.tweaks
+        tm.stage("dflash_enabled", value: .bool(next == .dflash), model: model, draftsDir: app.draftsDir)
+        tm.stage("mtp_enabled", value: .bool(next == .mtp), model: model, draftsDir: app.draftsDir)
+        if next == .dflash {
+            let curDraft = tm.effective("dflash_draft_model", model: model)?.string ?? ""
+            let needsDraft = curDraft.isEmpty || {
+                if case .mismatch = SpeculativeAdvisor.draftFit(for: model, draftPathOrSlug: curDraft) { return true }
+                return false
+            }()
+            if needsDraft, let preferred = SpeculativeAdvisor.preferredLocalDraft(for: model, drafts: drafts) {
+                tm.stage("dflash_draft_model", value: .string(preferred.path), model: model, draftsDir: app.draftsDir)
+            }
+            if tm.effective("dflash_block_size", model: model) == nil {
+                let recBlock = SpeculativeAdvisor.recommendedBlockSize(for: model)
+                tm.stage("dflash_block_size", value: .number(Double(recBlock)), model: model, draftsDir: app.draftsDir)
+            }
+            if tm.effective("dflash_verify_mode", model: model) == nil {
+                let recVerify = SpeculativeAdvisor.recommendedVerifyMode(for: model, pleSSD: pleSSD)
+                tm.stage("dflash_verify_mode", value: .string(recVerify), model: model, draftsDir: app.draftsDir)
+            }
+            if tm.effective("dflash_draft_quant_enabled", model: model) == nil {
+                tm.stage("dflash_draft_quant_enabled", value: .bool(true), model: model, draftsDir: app.draftsDir)
+                tm.stage("dflash_draft_quant_weight_bits", value: .number(4), model: model, draftsDir: app.draftsDir)
+            }
+        }
+    }
+
+    private func modeHint(mode: SpeculativeModeChoice, model: ModelEntry) -> String? {
+        switch mode {
+        case .off:
+            if !model.dflashCompatible && !model.mtpCompatible {
+                return "Neither DFlash2 nor MTP is supported by this checkpoint."
+            }
+            return "Standard token-by-token decoding."
+        case .mtp:
+            return "Uses built-in MTP heads · zero extra RAM."
+        case .dflash:
+            return "External block draft · changes take effect on reload."
+        }
+    }
+
+    private func draftRowHint(draftPath: String, model: ModelEntry) -> String? {
+        guard !draftPath.isEmpty else { return "Stored under ~/.omlx/drafts" }
+        switch SpeculativeAdvisor.draftFit(for: model, draftPathOrSlug: draftPath) {
+        case .recommended: return "Matched to \(SpeculativeAdvisor.knownDraft(for: model)?.family ?? model.alias)."
+        case .compatible: return "Compatible draft."
+        case .mismatch(let fam): return "Mismatched family (expected \(fam))."
+        case .unknown: return "Custom local draft."
         }
     }
 }
@@ -598,15 +868,31 @@ private struct ChangeBar: View {
 
     var body: some View {
         let tm = app.tweaks
+        let guardBytes = app.telemetry.guardBytes > 0 ? app.telemetry.guardBytes : SystemSampler.metalCap
+        let guardGB = Double(guardBytes) / Fmt.gib
+        let blocker = SpeculativeAdvisor.diagnostics(
+            for: model,
+            effective: { tm.effective($0, model: model) },
+            drafts: app.drafts,
+            guardGB: guardGB
+        ).first(where: { $0.severity == .error })
         let keys = tm.staged.keys.sorted().map(TweakSchema.label).joined(separator: ", ")
+
         HStack(spacing: Space.m) {
             if tm.isApplying {
                 ProgressView().controlSize(.small)
                 Text(tm.applyStatus ?? "Applying…").font(.callout)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(tm.staged.count) change(s)" + (tm.needsReload && model.loaded ? " · reloads model" : " · applies live"))
-                        .font(.callout.weight(.semibold))
+                    if let blocker {
+                        Text(blocker.message)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(Palette.Status.bad)
+                            .lineLimit(1)
+                    } else {
+                        Text("\(tm.staged.count) change(s)" + (tm.needsReload && model.loaded ? " · reloads model" : (tm.needsReload ? " · applies on next load" : " · applies live")))
+                            .font(.callout.weight(.semibold))
+                    }
                     if !keys.isEmpty {
                         Text(keys).font(Typo.monoCaption).foregroundStyle(Palette.text2).lineLimit(1)
                     }
@@ -616,13 +902,21 @@ private struct ChangeBar: View {
             Button("Discard") { tm.discard() }
                 .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 .disabled(tm.isApplying)
+            if tm.affectsPerformance {
+                Button("Apply & Test") { tm.apply(app: app, runSpeedCheckAfter: true) }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .disabled(tm.isApplying || blocker != nil)
+                    .help(model.loaded
+                          ? "Save, reload, and run a Speed Check to measure decode speed"
+                          : "Save, load model, and run a Speed Check to measure decode speed")
+            }
             Button(tm.needsReload && model.loaded ? "Apply & Reload" : "Apply") { tm.apply(app: app) }
                 .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
-                .disabled(tm.isApplying)
+                .disabled(tm.isApplying || blocker != nil)
         }
         .padding(.horizontal, Space.l)
         .padding(.vertical, Space.m)
-        .frame(maxWidth: 720)
+        .frame(maxWidth: 740)
         .chromeGlass(RoundedRectangle(cornerRadius: Radius.bar, style: .continuous))
     }
 }
@@ -659,16 +953,21 @@ struct ExperimentsTableOnlyView: View {
                            message: "Run a Speed Check in Diagnostics to record throughput and memory snapshots.")
             } else {
                 Table(all.sorted(using: sortOrder), selection: $tm.selectedExperimentIDs, sortOrder: $sortOrder) {
-                    TableColumn("Time", value: \.ts) { e in Text(Fmt.dayTime(e.ts)).font(Typo.monoCaption) }.width(min: 95, ideal: 110)
-                    TableColumn("Model", value: \.model) { e in Text(ModelAliases.alias(for: e.model)).font(Typo.monoSmall) }.width(min: 100, ideal: 120)
-                    TableColumn("Decode", value: \.decodeSort) { e in Text(Fmt.tps(e.metrics.decodeTPSMedian)).font(Typo.monoSmall.weight(.medium)) }.width(min: 65, ideal: 75)
-                    TableColumn("Prefill 8K", value: \.prefillSort) { e in Text(Fmt.tps(e.metrics.prefillTPS8K)).font(Typo.monoSmall) }.width(min: 70, ideal: 80)
-                    TableColumn("Warm TTFT", value: \.ttftSort) { e in Text(Fmt.duration(e.metrics.ttftWarmS)).font(Typo.monoSmall) }.width(min: 70, ideal: 78)
-                    TableColumn("RAM", value: \.ramSort) { e in Text(e.metrics.ramGiBPeak.map { String(format: "%.1f GiB", $0) } ?? "—").font(Typo.monoSmall) }.width(min: 65, ideal: 72)
+                    TableColumn("Time", value: \.ts) { e in Text(Fmt.dayTime(e.ts)).font(Typo.monoCaption) }.width(min: 90, ideal: 104)
+                    TableColumn("Model", value: \.model) { e in Text(ModelAliases.alias(for: e.model)).font(Typo.monoSmall) }.width(min: 92, ideal: 110)
+                    TableColumn("Speculative") { e in
+                        Text(ModelEntry.speculativeSummary(from: e.settings))
+                            .font(Typo.monoCaption)
+                            .foregroundStyle(Palette.text2)
+                    }.width(min: 110, ideal: 138)
+                    TableColumn("Decode", value: \.decodeSort) { e in Text(Fmt.tps(e.metrics.decodeTPSMedian)).font(Typo.monoSmall.weight(.medium)) }.width(min: 60, ideal: 68)
+                    TableColumn("Prefill 8K", value: \.prefillSort) { e in Text(Fmt.tps(e.metrics.prefillTPS8K)).font(Typo.monoSmall) }.width(min: 66, ideal: 74)
+                    TableColumn("Warm TTFT", value: \.ttftSort) { e in Text(Fmt.duration(e.metrics.ttftWarmS)).font(Typo.monoSmall) }.width(min: 66, ideal: 74)
+                    TableColumn("RAM", value: \.ramSort) { e in Text(e.metrics.ramGiBPeak.map { String(format: "%.1f GiB", $0) } ?? "—").font(Typo.monoSmall) }.width(min: 60, ideal: 68)
                     TableColumn("Tool", value: \.toolSort) { e in
                         Text(e.metrics.toolCallOK == true ? "✓" : (e.metrics.toolCallOK == false ? "✗" : "—"))
                             .foregroundStyle(e.metrics.toolCallOK == true ? Palette.Status.ok : Palette.Status.bad)
-                    }.width(36)
+                    }.width(34)
                 }
             }
         }

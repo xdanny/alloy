@@ -9,6 +9,7 @@ from pathlib import Path
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -261,6 +262,43 @@ class AlloyMCPStdioTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(proc.returncode, 0)
+
+    def test_speculative_guidance_returns_drafts_and_tuning_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            draft_dir = Path(tmp) / "qwen4-35b-dflash2"
+            draft_dir.mkdir(parents=True)
+            (draft_dir / "config.json").write_text("{}", encoding="utf-8")
+            prev = os.environ.get("OMLX_DRAFT_DIR")
+            os.environ["OMLX_DRAFT_DIR"] = tmp
+            try:
+                meta = {
+                    "id": "qwen4-35b-oq6e-mtp",
+                    "config_model_type": "qwen4_moe",
+                    "dflash_compatible": True,
+                    "dflash_compatibility_reason": "",
+                    "mtp_compatible": True,
+                    "mtp_compatibility_reason": "",
+                    "settings": {
+                        "qwen4_ple_ssd_offload": True,
+                        "dflash_enabled": True,
+                        "dflash_draft_quant_enabled": True,
+                        "dflash_draft_quant_weight_bits": 4,
+                        "dflash_verify_mode": "adaptive",
+                        "dflash_block_size": 6,
+                    },
+                }
+                guide = mcp_server._speculative_guidance("qwen4-35b-oq6e-mtp", meta, guard_gb=48.0)
+                self.assertEqual(guide["active_summary"], "DFlash2 Q4 Adaptive b6")
+                self.assertTrue(guide["known_draft"]["installed"])
+                self.assertGreaterEqual(len(guide["tuning_candidates"]), 4)
+                first = guide["tuning_candidates"][0]["settings"]
+                self.assertEqual(first["dflash_block_size"], 6)
+                self.assertEqual(first["dflash_verify_mode"], "adaptive")
+            finally:
+                if prev is None:
+                    os.environ.pop("OMLX_DRAFT_DIR", None)
+                else:
+                    os.environ["OMLX_DRAFT_DIR"] = prev
 
 
 if __name__ == "__main__":
