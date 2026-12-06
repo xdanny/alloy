@@ -32,24 +32,33 @@ struct StatusDot: View {
     }
 }
 
-/// Status pill: dot + label + live extras. Click opens the mini telemetry popover.
+/// Unified toolbar server status & lifecycle control (merges Ready pill + power + profile menu).
 struct StatusPillButton: View {
     @Environment(AppModel.self) private var app
     @State private var showPopover = false
+    @State private var showCustomGuard = false
+    @State private var customGuard = ""
 
     var body: some View {
         let phase = app.phase
         Button {
             if phase.isFailed {
                 app.showDiagnostics = true
+            } else if case .stopped = phase {
+                app.startServer()
             } else {
                 showPopover.toggle()
             }
         } label: {
             HStack(spacing: 6) {
                 StatusDot(phase: phase)
-                Text(phase.label).font(.callout.weight(.medium)).lineLimit(1)
+                Text(buttonLabel(phase)).font(.callout.weight(.medium)).lineLimit(1)
                 extras(phase)
+                if phase.isRunning || phase.isStarting {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.text2)
+                }
             }
             .padding(.horizontal, 6)
         }
@@ -58,22 +67,107 @@ struct StatusPillButton: View {
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: Space.m) {
                 MiniTelemetry().environment(app)
+
                 Hairline()
+
+                // Startup Profile selector
                 HStack(spacing: Space.s) {
-                    Button("Diagnostics & Cache…") {
+                    Text("Profile")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Palette.text2)
+                    Spacer()
+                    Picker("Profile", selection: Binding(
+                        get: { app.settings.serverProfile },
+                        set: { p in
+                            showPopover = false
+                            if phase.isRunning { app.requestRestart(profile: p) } else { app.startServer(profile: p) }
+                        }
+                    )) {
+                        ForEach(ServerProfile.allCases) { p in Text(p.menuTitle).tag(p) }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 190, alignment: .trailing)
+                }
+
+                // Explicit named lifecycle controls
+                HStack(spacing: Space.s) {
+                    if phase.isRunning {
+                        Button("Restart") {
+                            showPopover = false
+                            app.requestRestart()
+                        }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                        Button("Stop…") {
+                            showPopover = false
+                            app.stopServer()
+                        }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.Status.bad))
+                    } else if phase.isStarting {
+                        Button("Cancel Start") {
+                            showPopover = false
+                            app.stopServer()
+                        }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.Status.bad))
+                    } else {
+                        Button("Start Server") {
+                            showPopover = false
+                            app.startServer()
+                        }
+                        .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    }
+                    Spacer()
+                    Button("Custom Guard…") {
+                        showPopover = false
+                        customGuard = app.settings.customGuardGB.map { String(format: "%g", $0) } ?? ""
+                        showCustomGuard = true
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                }
+
+                Hairline()
+
+                HStack(spacing: Space.s) {
+                    Button("Diagnostics…") {
                         showPopover = false
                         app.showDiagnostics = true
                     }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    Spacer()
                     OpenLogWindowButton()
                         .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    Spacer()
+                    Button("Admin") {
+                        showPopover = false
+                        app.openAdminInBrowser()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(Palette.text2)
                 }
             }
-            .frame(width: 320)
+            .frame(width: 336)
             .padding(Space.l)
             .background(Palette.cardFill)
         }
+        .alert("Custom memory guard", isPresented: $showCustomGuard) {
+            TextField("GB, e.g. 40", text: $customGuard)
+            Button("Apply") {
+                let value = Double(customGuard.trimmingCharacters(in: .whitespaces))
+                app.settings.customGuardGB = value
+                if phase.isRunning { app.requestRestart(guardGB: value) } else { app.startServer(guardGB: value) }
+            }
+            Button("Use profile default") {
+                app.settings.customGuardGB = nil
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Passed to serve.sh as OMLX_MEMORY_GUARD_GB. Applies on the next start or restart.")
+        }
+    }
+
+    private func buttonLabel(_ phase: ServerPhase) -> String {
+        if case .stopped = phase { return "Start Server" }
+        return phase.label
     }
 
     @ViewBuilder

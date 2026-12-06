@@ -128,7 +128,41 @@ actor OMLXClient {
 
     // MARK: Liveness & telemetry
 
-    func health() async throws -> Health { Health(json: try await get("/health", timeout: 2.5)) }
+    /// Decode `/health`, accepting HTTP 503 when pinned oMLX reports `status: "loading"` or `"starting"`.
+    func health() async throws -> Health {
+        let req = makeRequest("GET", "/health", timeout: 2.5)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch is CancellationError {
+            throw OMLXError.cancelled
+        } catch let error as URLError where error.code == .cancelled {
+            throw OMLXError.cancelled
+        } catch {
+            throw OMLXError.transport(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else { throw OMLXError.invalidResponse("No HTTP response") }
+        if (200..<300).contains(http.statusCode) {
+            return Health(json: (try? JSONValue.parse(data)) ?? .object([:]))
+        }
+        if http.statusCode == 503, let parsed = try? JSONValue.parse(data) {
+            let h = Health(json: parsed)
+            let st = h.status.lowercased()
+            if st == "loading" || st == "starting" {
+                return h
+            }
+        }
+        throw OMLXError.http(status: http.statusCode, detail: OMLXError.detail(from: data))
+    }
+
+    var endpointHostPort: String {
+        let h = baseURL.host() ?? "127.0.0.1"
+        let p = baseURL.port ?? 8000
+        return "\(h):\(p)"
+    }
+
+    var endpointPort: Int { baseURL.port ?? 8000 }
     func stats() async throws -> ServerStats { ServerStats(json: try await get("/admin/api/stats", timeout: 4)) }
     func models() async throws -> [ModelEntry] {
         let json = try await get("/admin/api/models", timeout: 8)

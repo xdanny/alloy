@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Apply 64 GB or 36 GB oMLX model profiles (with DFlash2 + MTP fallback)."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-
-from bench.serving.api import APIError, Client
 
 
 def read_json(path: Path, default: dict | None = None) -> dict:
@@ -82,7 +83,7 @@ def apply_offline(base: Path, models: dict, server: dict | None) -> None:
     save_json(global_path, global_settings)
 
 
-def apply_online(client: Client, models: dict, import_models: set[str], *, explicit: bool) -> None:
+def apply_online(client: Any, models: dict, import_models: set[str], *, explicit: bool) -> None:
     discovered = {entry["id"]: entry for entry in client.json("/admin/api/models")["models"]}
     missing = models.keys() - discovered.keys()
     if explicit and missing:
@@ -139,8 +140,13 @@ def main() -> None:
             if profile:
                 print("\n".join(profile["args"]))
         else:
-            apply_online(Client(args.base_url), models, imports, explicit=bool(args.model))
-    except (APIError, OSError, ValueError) as exc:
+            from bench.serving.api import APIError, Client
+
+            try:
+                apply_online(Client(args.base_url), models, imports, explicit=bool(args.model))
+            except APIError as exc:
+                parser.exit(1, f"{exc}\n")
+    except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
 
 

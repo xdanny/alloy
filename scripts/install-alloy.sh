@@ -65,7 +65,10 @@ if [[ -z "$REPO_DIR" ]]; then
         git -C "$REPO_DIR" pull --ff-only
     else
         echo "Cloning Alloy into ${REPO_DIR}..."
-        git clone --depth 1 "$REPO_URL" "$REPO_DIR"
+        TMP_CLONE="$(mktemp -d "${TMPDIR:-/tmp}/alloy-clone.XXXXXX")"
+        git clone --depth 1 "$REPO_URL" "$TMP_CLONE"
+        rm -rf "$REPO_DIR"
+        mv "$TMP_CLONE" "$REPO_DIR"
     fi
 fi
 
@@ -78,6 +81,7 @@ case "$REPO_DIR" in
         RUNTIME_DIR="$DEFAULT_INSTALL_ROOT"
         mkdir -p "$RUNTIME_DIR"
         rsync -a --delete \
+            --include='/bench/***' \
             --include='/codex_mlx/***' \
             --include='/locks/***' \
             --include='/profiles/***' \
@@ -90,10 +94,19 @@ case "$REPO_DIR" in
         ;;
 esac
 (cd "$RUNTIME_DIR" && uv sync)
+# Self-validate the staged runtime with its own interpreter before publishing Alloy.app
+"$RUNTIME_DIR/.venv/bin/python" -c "import bench.serving.api, codex_mlx.studio, codex_mlx.mcp_server"
+TMP_CFG_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/alloy-cfg-check.XXXXXX")"
+trap 'rm -rf "$TMP_CFG_CHECK"' EXIT
+"$RUNTIME_DIR/.venv/bin/python" "$RUNTIME_DIR/scripts/configure-models.py" \
+    --offline --base-path "$TMP_CFG_CHECK" --model-profile 64gb --server-profile codex-64gb >/dev/null
+rm -rf "$TMP_CFG_CHECK"
 
 if [[ "$INSTALL_CLI" == true ]]; then
     echo "2/4 Installing global alloy CLI via uv tool..."
-    uv tool install --force --editable "$RUNTIME_DIR" >/dev/null 2>&1 || true
+    if ! uv tool install --force --editable "$RUNTIME_DIR"; then
+        echo "Warning: global alloy CLI install failed (Alloy.app will still work via ${RUNTIME_DIR}/.venv)." >&2
+    fi
 else
     echo "2/4 Skipping global CLI install (--no-cli)."
 fi
@@ -107,12 +120,17 @@ if [[ "$RUNTIME_DIR" != "$REPO_DIR" ]]; then
     defaults write day.quotie.Alloy repoPath "$RUNTIME_DIR" 2>/dev/null || true
 fi
 
+INSTALLED_APP="/Applications/Alloy.app"
+if [[ ! -d "$INSTALLED_APP" && -d "$HOME/Applications/Alloy.app" ]]; then
+    INSTALLED_APP="$HOME/Applications/Alloy.app"
+fi
+
 echo ""
 echo "Alloy is installed!"
-echo "  App:            /Applications/Alloy.app  (or open via Spotlight: Alloy)"
+echo "  App:            ${INSTALLED_APP}  (or open via Spotlight: Alloy)"
 echo "  Model library:  ~/.omlx/models"
 echo "  CLI / MCP:      alloy gui   |   alloy mcp   |   uv --project \"$REPO_DIR\" run alloy"
 
 if [[ "$OPEN_AFTER" == true ]]; then
-    open -a /Applications/Alloy.app
+    open -a "$INSTALLED_APP"
 fi

@@ -175,7 +175,7 @@ struct CommandPalette: View {
     private var allItems: [PaletteItem] {
         var list: [PaletteItem] = []
 
-        // Picking a model selects it in the workspace (zero surprise default-change or auto-load!)
+        // Picking a model selects it in place when in Chat/Connect (zero surprise navigation or auto-load!)
         for m in app.telemetry.models {
             list.append(PaletteItem(
                 id: "model:\(m.id)", section: "Model",
@@ -183,7 +183,7 @@ struct CommandPalette: View {
                 subtitle: "\(m.loaded ? "Loaded" : "Not loaded") · \(m.displaySize)" + (m.isDefault ? " · Default" : ""),
                 symbol: m.loaded ? "circle.fill" : "circle",
                 keywords: "\(m.alias) \(m.id) model",
-                action: { app.selectModel(m.id, navigateToModels: true) }
+                action: { app.selectModel(m.id, navigateToModels: app.destination == .serve) }
             ))
         }
 
@@ -252,46 +252,54 @@ struct CommandPalette: View {
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
+    @State private var hostDraft = "127.0.0.1"
+    @State private var portDraft = 8000
     @State private var apiKeyDraft = ""
-    @State private var keySaved = false
+    @State private var initialApiKey = ""
     @FocusState private var focusedField: Field?
 
     private enum Field { case host, port, apiKey, repo, project }
+    private let labelWidth: CGFloat = 148
+
+    private var connectionDirty: Bool {
+        hostDraft.trimmingCharacters(in: .whitespacesAndNewlines) != app.settings.host
+            || StudioSettings.clampPort(portDraft) != app.settings.port
+            || apiKeyDraft != initialApiKey
+    }
 
     var body: some View {
         @Bindable var s = app.settings
         ScrollView {
             VStack(alignment: .leading, spacing: Space.m) {
-                // Server Connection
-                VStack(alignment: .leading, spacing: 10) {
+                // Server Connection (staged Host/Port commit cleanly on Reconnect)
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Server Connection & Startup Profile").sectionLabelStyle()
 
-                    HStack(spacing: Space.m) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Host").font(.caption).foregroundStyle(Palette.text2)
-                            TextField("127.0.0.1", text: $s.host)
-                                .focused($focusedField, equals: .host)
-                                .font(Typo.monoSmall)
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, Space.s).padding(.vertical, 6)
-                                .insetCodeWell(fallbackRadius: Radius.control)
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Port").font(.caption).foregroundStyle(Palette.text2)
-                            TextField("8000", value: $s.port, format: .number.grouping(.never))
-                                .focused($focusedField, equals: .port)
-                                .font(Typo.monoSmall.monospacedDigit())
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, Space.s).padding(.vertical, 6)
-                                .frame(width: 96)
-                                .insetCodeWell(fallbackRadius: Radius.control)
-                        }
+                    HStack(spacing: Space.s) {
+                        Text("Host & Port")
+                            .font(.callout.weight(.medium))
+                            .frame(width: labelWidth, alignment: .leading)
+                        TextField("127.0.0.1", text: $hostDraft)
+                            .focused($focusedField, equals: .host)
+                            .font(Typo.monoSmall)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 5)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                        TextField("8000", value: $portDraft, format: .number.grouping(.never))
+                            .focused($focusedField, equals: .port)
+                            .font(Typo.monoSmall.monospacedDigit())
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 5)
+                            .frame(width: 76)
+                            .insetCodeWell(fallbackRadius: Radius.control)
                     }
 
                     Hairline()
 
-                    HStack {
-                        Text("Startup Profile").font(.callout.weight(.medium))
+                    HStack(spacing: Space.s) {
+                        Text("Startup Profile")
+                            .font(.callout.weight(.medium))
+                            .frame(width: labelWidth, alignment: .leading)
                         Spacer()
                         Picker("Startup Profile", selection: $s.serverProfile) {
                             ForEach(ServerProfile.allCases) { p in Text(p.menuTitle).tag(p) }
@@ -302,84 +310,84 @@ struct SettingsView: View {
 
                     Hairline()
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("API Key (optional)").font(.caption).foregroundStyle(Palette.text2)
-                        HStack(spacing: Space.s) {
-                            SecureField("Stored in macOS Keychain", text: $apiKeyDraft)
-                                .focused($focusedField, equals: .apiKey)
-                                .font(Typo.monoSmall)
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, Space.s).padding(.vertical, 6)
-                                .insetCodeWell(fallbackRadius: Radius.control)
-                            Button(keySaved ? "Saved" : "Save Key") {
-                                app.settings.apiKey = apiKeyDraft.isEmpty ? nil : apiKeyDraft
-                                app.applyConnectionSettings()
-                                keySaved = true
-                            }
-                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                            Button("Reconnect") { app.applyConnectionSettings() }
-                                .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    HStack(spacing: Space.s) {
+                        Text("API Key")
+                            .font(.callout.weight(.medium))
+                            .frame(width: labelWidth, alignment: .leading)
+                        SecureField("Optional · Keychain", text: $apiKeyDraft)
+                            .focused($focusedField, equals: .apiKey)
+                            .font(Typo.monoSmall)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 5)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                        Button(connectionDirty ? "Apply & Reconnect" : "Reconnect") {
+                            commitConnection()
                         }
+                        .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
                     }
                 }
-                .padding(14)
+                .padding(12)
                 .elevatedCard(radius: Radius.card)
 
-                // Shared Model Library
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                // Shared Model Library (single clean row)
+                HStack(spacing: Space.m) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Shared Model Library").sectionLabelStyle()
-                        Spacer()
-                        Button("Open in Finder") { app.revealInFinder(app.modelsLibraryDir) }
-                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    }
-
-                    HStack {
-                        Text(app.modelsLibraryDir.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                            .font(Typo.monoSmall)
-                            .foregroundStyle(Palette.text)
-                            .textSelection(.enabled)
-                        Spacer()
-                        if let free = app.modelsVolumeFreeBytes {
-                            Text("\(Fmt.bytes(free)) free")
-                                .font(Typo.monoCaption.monospacedDigit())
-                                .foregroundStyle(Palette.text2)
+                        HStack(spacing: 6) {
+                            Text(app.modelsLibraryDir.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                                .font(Typo.monoSmall)
+                                .foregroundStyle(Palette.text)
+                                .textSelection(.enabled)
+                            if let free = app.modelsVolumeFreeBytes {
+                                Text("· \(Fmt.bytes(free)) free")
+                                    .font(Typo.monoCaption.monospacedDigit())
+                                    .foregroundStyle(Palette.text2)
+                            }
                         }
                     }
-                    .padding(.horizontal, Space.m).padding(.vertical, Space.s)
-                    .insetCodeWell(fallbackRadius: Radius.control)
+                    Spacer()
+                    Button("Open in Finder") { app.revealInFinder(app.modelsLibraryDir) }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                 }
-                .padding(14)
+                .padding(12)
                 .elevatedCard(radius: Radius.card)
 
                 // Workspace & Terminal
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Workspace & Terminal").sectionLabelStyle()
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Repo Path").font(.caption).foregroundStyle(Palette.text2)
-                        TextField("Repository path", text: $s.repoPath)
+                    HStack(spacing: Space.s) {
+                        Text("Runtime Path")
+                            .font(.callout.weight(.medium))
+                            .frame(width: labelWidth, alignment: .leading)
+                        TextField("Runtime path", text: $s.repoPath)
                             .focused($focusedField, equals: .repo)
                             .font(Typo.monoSmall)
                             .textFieldStyle(.plain)
-                            .padding(.horizontal, Space.s).padding(.vertical, 6)
-                            .insetCodeWell(fallbackRadius: Radius.control)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Default Project Directory").font(.caption).foregroundStyle(Palette.text2)
-                        TextField("Default project directory", text: $s.projectDirectory)
-                            .focused($focusedField, equals: .project)
-                            .font(Typo.monoSmall)
-                            .textFieldStyle(.plain)
-                            .padding(.horizontal, Space.s).padding(.vertical, 6)
+                            .padding(.horizontal, Space.s).padding(.vertical, 5)
                             .insetCodeWell(fallbackRadius: Radius.control)
                     }
 
                     Hairline()
 
-                    HStack {
-                        Text("Terminal App").font(.callout.weight(.medium))
+                    HStack(spacing: Space.s) {
+                        Text("Project Directory")
+                            .font(.callout.weight(.medium))
+                            .frame(width: labelWidth, alignment: .leading)
+                        TextField("Default project directory", text: $s.projectDirectory)
+                            .focused($focusedField, equals: .project)
+                            .font(Typo.monoSmall)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Space.s).padding(.vertical, 5)
+                            .insetCodeWell(fallbackRadius: Radius.control)
+                    }
+
+                    Hairline()
+
+                    HStack(spacing: Space.s) {
+                        Text("Terminal App")
+                            .font(.callout.weight(.medium))
+                            .frame(width: labelWidth, alignment: .leading)
                         Spacer()
                         Picker("Terminal App", selection: $s.terminal) {
                             ForEach(TerminalApp.allCases) { t in Text(t.label).tag(t) }
@@ -388,11 +396,11 @@ struct SettingsView: View {
                         .frame(maxWidth: 200, alignment: .trailing)
                     }
                 }
-                .padding(14)
+                .padding(12)
                 .elevatedCard(radius: Radius.card)
 
                 // Behavior
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text("Behavior").sectionLabelStyle()
                     settingsToggle("Auto-save Speed Check results", isOn: $s.autoSaveSpeedChecks)
                     Hairline()
@@ -404,17 +412,34 @@ struct SettingsView: View {
                         settingsToggle("Launch Alloy at login", isOn: $s.launchAtLogin)
                     }
                 }
-                .padding(14)
+                .padding(12)
                 .elevatedCard(radius: Radius.card)
             }
             .padding(Space.l)
         }
         .background(Palette.surface)
-        .frame(minWidth: 560, idealWidth: 620, minHeight: 620, idealHeight: 660)
+        .frame(minWidth: 580, idealWidth: 640, minHeight: 540, idealHeight: 560)
         .onAppear {
-            apiKeyDraft = app.settings.apiKey ?? ""
+            hostDraft = app.settings.host
+            portDraft = app.settings.port
+            let stored = app.settings.apiKey ?? ""
+            apiKeyDraft = stored
+            initialApiKey = stored
             DispatchQueue.main.async { focusedField = nil }
         }
+    }
+
+    private func commitConnection() {
+        let trimmedHost = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        app.settings.host = trimmedHost.isEmpty ? "127.0.0.1" : trimmedHost
+        let clampedPort = StudioSettings.clampPort(portDraft)
+        app.settings.port = clampedPort
+        portDraft = clampedPort
+        if apiKeyDraft != initialApiKey {
+            app.settings.apiKey = apiKeyDraft.isEmpty ? nil : apiKeyDraft
+            initialApiKey = apiKeyDraft
+        }
+        app.applyConnectionSettings()
     }
 
     private func settingsToggle(_ title: String, isOn: Binding<Bool>) -> some View {

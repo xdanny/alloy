@@ -90,7 +90,6 @@ struct HFModelBrowserSheet: View {
     @State private var searchGeneration = 0
     @State private var debounceTask: Task<Void, Never>?
     @State private var hoveredRepo: String?
-    @State private var hoveredTrashRepo: String?
     @State private var error: String?
     @State private var pollTask: Task<Void, Never>?
 
@@ -173,13 +172,22 @@ struct HFModelBrowserSheet: View {
 
             // 2. Interactive Filter Capsules + Sort + Shared Library Folder Path
             HStack(spacing: Space.s) {
-                ToggleChip(title: "Fits \(Fmt.gibString(hardwareLimitBytes, decimals: 0)) GiB Mac", isOn: $fitMyMac)
+                ToggleChip(title: "Hide over-limit models", isOn: $fitMyMac)
                     .accessibilityIdentifier(AccessibilityID.hfFilterFitsMac)
-                ToggleChip(title: "MLX", isOn: $mlxOnly)
-                    .accessibilityIdentifier(AccessibilityID.hfFilterMlx)
-                    .onChange(of: mlxOnly) { _, _ in if !query.isEmpty { runSearch() } }
+                    .help("Hide models whose estimated RAM exceeds the \(Fmt.gibString(hardwareLimitBytes, decimals: 0)) GiB memory budget (unknown sizes remain visible)")
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ToggleChip(title: "MLX", isOn: $mlxOnly)
+                        .accessibilityIdentifier(AccessibilityID.hfFilterMlx)
+                        .onChange(of: mlxOnly) { _, _ in runSearch() }
+                }
                 ToggleChip(title: "Installed", isOn: $installedOnly)
                     .accessibilityIdentifier(AccessibilityID.hfFilterInstalled)
+
+                if hardwareLimitBytes > 0 {
+                    Text("· \(Fmt.gibString(hardwareLimitBytes, decimals: 0)) GiB budget")
+                        .font(Typo.monoCaption.monospacedDigit())
+                        .foregroundStyle(Palette.text3)
+                }
 
                 Spacer()
 
@@ -254,7 +262,7 @@ struct HFModelBrowserSheet: View {
                 }
                 .softTopScrollEdge()
                 .softBottomScrollEdge()
-                .frame(minHeight: 330, maxHeight: 380)
+                .frame(minHeight: 380, maxHeight: 470)
             }
 
             Hairline()
@@ -310,12 +318,9 @@ struct HFModelBrowserSheet: View {
         let task = tasks.first { $0.repoID == item.repoID }
         let fit = HFFitCalculator.estimate(repoID: item.repoID, sizeBytes: item.sizeBytes, limitBytes: hardwareLimitBytes)
         let fitTint = color(for: fit.band)
-        let quant = ModelMetadataBadge.quant(for: item.repoID)
         let hovered = hoveredRepo == item.repoID
 
         return HStack(spacing: Space.m) {
-            EmblemBadge(monogram: quant, tint: fitTint, size: 34)
-
             // Column 1: Model Name & Publisher Metadata
             VStack(alignment: .leading, spacing: 3) {
                 Text(modelName)
@@ -360,9 +365,9 @@ struct HFModelBrowserSheet: View {
                     }
                     .frame(width: 96, height: 5)
 
-                    Text("\(Fmt.gibString(fit.estimatedRAMBytes, decimals: 1))/\(Fmt.gibString(hardwareLimitBytes, decimals: 0)) GiB · \(fit.label)")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(fitTint)
+                    Text("~\(Fmt.gibString(fit.estimatedRAMBytes, decimals: 1)) GiB · \(fit.label)")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(Palette.text2)
                         .lineLimit(1)
                     if fit.usesPLE {
                         Text("\(Fmt.bytes(item.sizeBytes)) on disk")
@@ -381,29 +386,12 @@ struct HFModelBrowserSheet: View {
                     Button("Cancel") { cancelDownload(task.id) }
                         .buttonStyle(.borderless).font(.caption).foregroundStyle(Palette.Status.bad)
                 } else if let entry = match.entry {
-                    Button {
+                    Button("Show in Models") {
                         app.selectModel(entry.id, navigateToModels: true)
                         dismiss()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(Palette.live)
-                            Text("Show in Models")
-                        }
                     }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                     .accessibilityIdentifier(AccessibilityID.hfRowAction(item.repoID))
-
-                    Button {
-                        app.requestDeleteModel(entry)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption)
-                            .foregroundStyle(hoveredTrashRepo == item.repoID ? Palette.Status.bad : Palette.text2)
-                    }
-                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
-                    .onHover { hovering in hoveredTrashRepo = hovering ? item.repoID : (hoveredTrashRepo == item.repoID ? nil : hoveredTrashRepo) }
-                    .help("Move \(entry.alias) to Trash")
                 } else if match.onDisk {
                     Badge(text: "On disk", tint: Palette.live)
                 } else {
@@ -452,6 +440,38 @@ struct HFModelBrowserSheet: View {
         }
         if installedOnly {
             list = list.filter { localModelMatch(for: $0.repoID).onDisk }
+        }
+        if trimmed.isEmpty {
+            switch sort {
+            case "smallest":
+                return list.sorted { a, b in
+                    let aKnown = a.sizeBytes > 0
+                    let bKnown = b.sizeBytes > 0
+                    if aKnown != bKnown { return aKnown }
+                    if aKnown && a.sizeBytes != b.sizeBytes { return a.sizeBytes < b.sizeBytes }
+                    return false
+                }
+            case "largest":
+                return list.sorted { a, b in
+                    let aKnown = a.sizeBytes > 0
+                    let bKnown = b.sizeBytes > 0
+                    if aKnown != bKnown { return aKnown }
+                    if aKnown && a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+                    return false
+                }
+            case "downloads":
+                return list.sorted { a, b in
+                    if a.downloads != b.downloads { return a.downloads > b.downloads }
+                    return false
+                }
+            default:
+                return list.sorted { a, b in
+                    let aKnown = a.sizeBytes > 0
+                    let bKnown = b.sizeBytes > 0
+                    if aKnown != bKnown { return aKnown }
+                    return false
+                }
+            }
         }
         return list.sorted { a, b in
             let aKnown = a.sizeBytes > 0

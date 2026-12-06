@@ -28,6 +28,8 @@ struct AppCommands: Commands {
             Divider()
             Button("Command Palette…") { app.openPalette() }
                 .keyboardShortcut("k", modifiers: .command)
+            Button("Switch Model…") { app.openPalette(scope: .models) }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
         }
 
         CommandMenu("Server") {

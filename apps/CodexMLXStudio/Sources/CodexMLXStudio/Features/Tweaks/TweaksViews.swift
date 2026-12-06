@@ -211,18 +211,22 @@ private struct TweakCard<Content: View>: View {
 private struct TweakRow<Control: View>: View {
     let label: String
     let hint: String?
+    var dimmed: Bool = false
     @ViewBuilder let control: () -> Control
 
-    init(_ label: String, hint: String? = nil, @ViewBuilder control: @escaping () -> Control) {
+    init(_ label: String, hint: String? = nil, dimmed: Bool = false, @ViewBuilder control: @escaping () -> Control) {
         self.label = label
         self.hint = hint
+        self.dimmed = dimmed
         self.control = control
     }
 
     var body: some View {
         HStack(alignment: .center, spacing: Space.m) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.callout.weight(.medium)).foregroundStyle(Palette.text)
+                Text(label)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(dimmed ? Palette.text2 : Palette.text)
                 if let hint {
                     Text(hint).font(.caption).foregroundStyle(Palette.text3)
                 }
@@ -424,17 +428,23 @@ private struct ContextMemorySection: View {
             let kvOn = tm.effective("turboquant_kv_enabled", model: model)?.bool ?? false
             TweakRow(
                 "KV Cache Quantization (affine8)",
-                hint: isQwen4 ? "Disabled on Qwen4: 30 recurrent + 10 QSA layers use hybrid state caches." : nil
+                hint: isQwen4 ? "Unsupported on Qwen4: 30 recurrent + 10 QSA layers use hybrid state caches." : nil,
+                dimmed: isQwen4
             ) {
-                Toggle("KV Cache Quantization", isOn: Binding(
-                    get: { kvOn },
-                    set: { tm.stage("turboquant_kv_enabled", value: .bool($0), model: model, draftsDir: app.draftsDir) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(Palette.compute)
-                .controlSize(.small)
-                .disabled(isQwen4)
+                if isQwen4 {
+                    Text("Unsupported")
+                        .font(Typo.monoCaption)
+                        .foregroundStyle(Palette.text3)
+                } else {
+                    Toggle("KV Cache Quantization", isOn: Binding(
+                        get: { kvOn },
+                        set: { tm.stage("turboquant_kv_enabled", value: .bool($0), model: model, draftsDir: app.draftsDir) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(Palette.compute)
+                    .controlSize(.small)
+                }
             }
         }
     }

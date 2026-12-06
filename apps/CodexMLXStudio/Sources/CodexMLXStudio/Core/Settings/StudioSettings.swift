@@ -43,7 +43,13 @@ final class StudioSettings {
 
     var repoPath: String { didSet { defaults.set(repoPath, forKey: "repoPath") } }
     var host: String { didSet { defaults.set(host, forKey: "host") } }
-    var port: Int { didSet { defaults.set(port, forKey: "port") } }
+    var port: Int {
+        didSet {
+            let clamped = StudioSettings.clampPort(port)
+            if port != clamped { port = clamped; return }
+            defaults.set(port, forKey: "port")
+        }
+    }
     var terminal: TerminalApp { didSet { defaults.set(terminal.rawValue, forKey: "terminal") } }
     var projectDirectory: String { didSet { defaults.set(projectDirectory, forKey: "projectDirectory") } }
     var serverProfile: ServerProfile { didSet { defaults.set(serverProfile.rawValue, forKey: "serverProfile") } }
@@ -59,14 +65,21 @@ final class StudioSettings {
 
     init() {
         let savedRepo = defaults.string(forKey: "repoPath")
-        if let savedRepo, StudioSettings.isValidRepo(savedRepo) {
+        if let savedRepo,
+           StudioSettings.isProtectedFolder(savedRepo),
+           let bundled = StudioSettings.bundledRuntimePath(),
+           !StudioSettings.isProtectedFolder(bundled),
+           StudioSettings.isValidRepo(bundled) {
+            repoPath = bundled
+            defaults.set(bundled, forKey: "repoPath")
+        } else if let savedRepo, StudioSettings.isValidRepo(savedRepo) {
             repoPath = savedRepo
         } else {
             repoPath = StudioSettings.detectRepoPath()
         }
         host = defaults.string(forKey: "host") ?? "127.0.0.1"
         let storedPort = defaults.integer(forKey: "port")
-        port = storedPort == 0 ? 8000 : storedPort
+        port = StudioSettings.clampPort(storedPort == 0 ? 8000 : storedPort)
         terminal = TerminalApp(rawValue: defaults.string(forKey: "terminal") ?? "") ?? .terminal
         projectDirectory = defaults.string(forKey: "projectDirectory") ?? NSHomeDirectory()
         let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
@@ -90,9 +103,29 @@ final class StudioSettings {
 
     var repoIsValid: Bool { StudioSettings.isValidRepo(repoPath) }
 
+    static func clampPort(_ raw: Int) -> Int {
+        (1...65535).contains(raw) ? raw : 8000
+    }
+
+    static func isProtectedFolder(_ path: String) -> Bool {
+        let home = NSHomeDirectory()
+        return path.hasPrefix("\(home)/Documents/") || path == "\(home)/Documents"
+            || path.hasPrefix("\(home)/Downloads/") || path == "\(home)/Downloads"
+            || path.hasPrefix("\(home)/Desktop/") || path == "\(home)/Desktop"
+    }
+
+    static func bundledRuntimePath() -> String? {
+        guard let plistRepo = Bundle.main.object(forInfoDictionaryKey: "AlloyRepoPath") as? String,
+              !plistRepo.isEmpty else { return nil }
+        return plistRepo
+    }
+
     static func isValidRepo(_ path: String) -> Bool {
-        FileManager.default.fileExists(atPath: "\(path)/locks/manifest.json")
-            && FileManager.default.fileExists(atPath: "\(path)/scripts/serve.sh")
+        let fm = FileManager.default
+        return fm.fileExists(atPath: "\(path)/locks/manifest.json")
+            && fm.fileExists(atPath: "\(path)/scripts/serve.sh")
+            && fm.fileExists(atPath: "\(path)/codex_mlx/__init__.py")
+            && fm.fileExists(atPath: "\(path)/bench/serving/api.py")
     }
 
     /// Resolve repo path cleanly without touching TCC-protected folders unless explicitly configured:

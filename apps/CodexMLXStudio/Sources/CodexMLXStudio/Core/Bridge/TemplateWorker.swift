@@ -162,6 +162,8 @@ actor TemplateWorker {
             throw OMLXError.invalidResponse("Repo venv not found at \(python). Run `uv sync` in the repo.")
         }
         var env = await ShellEnvironment.shared.environment()
+        // Re-check after awaiting shell environment so concurrent first requests cannot launch duplicate workers.
+        if let process, process.isRunning { return }
         env["PYTHONPATH"] = repoPath
         env["PYTHONUNBUFFERED"] = "1"
         env["TOKENIZERS_PARALLELISM"] = "false"

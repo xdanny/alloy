@@ -222,6 +222,7 @@ final class ConnectModel {
 struct ConnectView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         @Bindable var cm = app.connect
@@ -231,56 +232,49 @@ struct ConnectView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: Space.l) {
-                // 1. 5 Tactile Harness Identity Tiles (Replaces dull stock AppKit blue segmented bar!)
+                // 1. Single-Line Segmented Harness Strip + Compact Refresh
                 HStack(spacing: Space.s) {
-                    ForEach(ConnectClientTab.allCases) { item in
-                        let active = cm.selectedTab == item
-                        let meta = HarnessIdentity.info(for: item)
-                        let st = cm.status(for: item)
-                        let dotColor: Color = {
-                            guard let st else { return Palette.text3 }
-                            if item == .t3 {
-                                return (st.t3Installed && st.t3PiEnabled && !st.t3PiModels.isEmpty) ? Palette.live : (st.t3Installed ? Palette.offload : Palette.text3)
-                            }
-                            return st.configured ? Palette.live : (st.installed ? Palette.offload : Palette.text3)
-                        }()
+                    HStack(spacing: 3) {
+                        ForEach(ConnectClientTab.allCases) { item in
+                            let active = cm.selectedTab == item
+                            let st = cm.status(for: item)
+                            let dotColor: Color = {
+                                guard let st else { return Palette.text3 }
+                                if item == .t3 {
+                                    return (st.t3Installed && st.t3PiEnabled && !st.t3PiModels.isEmpty) ? Palette.live : (st.t3Installed ? Palette.offload : Palette.text3)
+                                }
+                                return st.configured ? Palette.live : (st.installed ? Palette.offload : Palette.text3)
+                            }()
 
-                        Button {
-                            if reduceMotion { cm.selectedTab = item }
-                            else { withAnimation(.snappy(duration: 0.18)) { cm.selectedTab = item } }
-                        } label: {
-                            HStack(spacing: 8) {
-                                EmblemBadge(monogram: meta.monogram, tint: active ? meta.tint : Palette.text2, size: 26)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    HStack(spacing: 4) {
-                                        Text(item.label)
-                                            .font(.callout.weight(active ? .semibold : .medium))
-                                            .foregroundStyle(active ? Palette.text : Palette.text2)
-                                            .lineLimit(1)
-                                        Circle().fill(dotColor).frame(width: 5.5, height: 5.5)
-                                    }
-                                    Text(meta.subtitle)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Palette.text3)
+                            Button {
+                                if reduceMotion { cm.selectedTab = item }
+                                else { withAnimation(.snappy(duration: 0.16)) { cm.selectedTab = item } }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                                    Text(item.label)
+                                        .font(.callout.weight(active ? .semibold : .medium))
+                                        .foregroundStyle(active ? Palette.text : Palette.text2)
                                         .lineLimit(1)
                                 }
-                                Spacer(minLength: 0)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(
+                                    active ? Palette.segmentThumb : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(active ? Palette.hairline : Color.clear, lineWidth: 0.75)
+                                )
+                                .shadow(color: active ? Color.black.opacity(scheme == .dark ? 0.20 : 0.06) : .clear, radius: 2, y: 1)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                            .background(
-                                active ? Palette.cardElevated : Palette.cardFill,
-                                in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                                    .strokeBorder(active ? Palette.text.opacity(0.45) : Palette.hairline, lineWidth: active ? 1.25 : 0.75)
-                            )
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier(AccessibilityID.connectClientTab(item.rawValue))
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier(AccessibilityID.connectClientTab(item.rawValue))
                     }
+                    .padding(3)
+                    .insetCodeWell(fallbackRadius: Radius.control)
 
                     Button {
                         cm.refresh(app: app)
@@ -292,7 +286,7 @@ struct ConnectView: View {
                                 Image(systemName: "arrow.clockwise")
                             }
                         }
-                        .frame(width: 30, height: 48)
+                        .frame(width: 18, height: 26)
                     }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
                     .accessibilityIdentifier(AccessibilityID.connectRefreshButton)
@@ -344,7 +338,7 @@ private struct UseModelSection: View {
         VStack(alignment: .leading, spacing: Space.m) {
             HStack(alignment: .top, spacing: Space.m) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(tab == .t3 ? "T3 Code (via Pi)" : tab.label)
+                    Text(tab.label)
                         .font(.headline)
                     Text(statusSummary)
                         .font(.callout)
@@ -397,24 +391,27 @@ private struct UseModelSection: View {
                         )
                         .accessibilityIdentifier(AccessibilityID.connectThinkingPicker)
                     }
-                    Toggle(isOn: $cm.piMakeDefault) {
-                        let current = client?.currentDefault ?? "unset"
-                        let suffix = current == "omlx/\(modelID)" ? "already default" : "currently \(current)"
-                        Text("Set as Pi default (\(suffix))")
+                    if client?.currentDefault != "omlx/\(modelID)" {
+                        Toggle(isOn: $cm.piMakeDefault) {
+                            let current = client?.currentDefault ?? "unset"
+                            Text("Set as Pi default (currently \(current))")
+                                .font(.callout)
+                                .foregroundStyle(Palette.text2)
+                        }
+                        .toggleStyle(.switch).tint(Palette.compute)
+                        .controlSize(.mini)
+                    }
+                }
+            } else if tab == .opencode {
+                if client?.currentDefault != "omlx/\(modelID)" && client?.currentDefault != modelID {
+                    Toggle(isOn: $cm.openCodeMakeDefault) {
+                        Text("Set as OpenCode default (currently \(client?.currentDefault ?? "unset"))")
                             .font(.callout)
                             .foregroundStyle(Palette.text2)
                     }
                     .toggleStyle(.switch).tint(Palette.compute)
                     .controlSize(.mini)
                 }
-            } else if tab == .opencode {
-                Toggle(isOn: $cm.openCodeMakeDefault) {
-                    Text("Set as OpenCode default (currently \(client?.currentDefault ?? "unset"))")
-                        .font(.callout)
-                        .foregroundStyle(Palette.text2)
-                }
-                .toggleStyle(.switch).tint(Palette.compute)
-                .controlSize(.mini)
             } else if tab == .claude {
                 Toggle(isOn: $cm.claudeCrossSession) {
                     Text("Enable cross-session messaging")
@@ -471,14 +468,14 @@ private struct UseModelSection: View {
                 }
 
                 Button("Copy Command") { cm.copyCommand(tab: tab, raw: false, app: app) }
-                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .buttonStyle(AlloySecondaryButtonStyle())
                     .disabled(model == nil)
 
                 Spacer()
 
                 if let m = model, !m.loaded && app.phase.isRunning {
                     Button("Load \(m.alias)") { app.load(m.id) }
-                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                        .buttonStyle(AlloySecondaryButtonStyle())
                 }
 
                 Button {
@@ -486,20 +483,21 @@ private struct UseModelSection: View {
                 } label: {
                     HStack(spacing: 5) {
                         if cm.probing.contains(probeKey) { ProgressView().controlSize(.mini) }
-                        Text("Test Endpoint")
+                        Text("Test API")
                     }
                 }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: probe?.ok == true ? Palette.live : nil))
+                .buttonStyle(AlloySecondaryButtonStyle(tint: probe?.ok == true ? Palette.live : nil))
                 .accessibilityIdentifier(AccessibilityID.connectTestEndpointBtn)
                 .disabled(client == nil || model?.loaded != true || !app.phase.isRunning || cm.probing.contains(probeKey))
-                .help(model?.loaded == true ? "Run a live tool-call probe on \(client?.proto ?? "oMLX")" : "Load \(model?.alias ?? "model") first to test")
+                .help(model?.loaded == true ? "Send a direct \(client?.proto ?? "OpenAI") tool-call probe to \(endpointURL)" : "Load \(model?.alias ?? "model") first to test")
             }
 
             if cm.probing.contains(probeKey) {
                 StatusLine(kind: .busy, text: "Probing \(client?.proto ?? "API") tool call on \(model?.alias ?? "")…")
             } else if let probe {
+                let proto = client?.proto ?? "API"
                 StatusLine(kind: probe.ok ? .ok : .bad,
-                           text: "Endpoint tested · \(probe.ttft.map { Fmt.duration($0) + " first output · " } ?? "")\(probe.detail)")
+                           text: "Direct \(proto) probe · \(probe.ttft.map { Fmt.duration($0) + " first output · " } ?? "")\(probe.detail)")
             }
         }
         .padding(Space.l)
@@ -527,7 +525,8 @@ private struct UseModelSection: View {
 
     private var readinessBadge: (label: String, tint: Color) {
         if !isInstalled { return ("Not installed", Palette.text2) }
-        if isModelRegistered { return ("Configured", Palette.live) }
+        if tab == .codex || tab == .claude { return ("CLI installed", Palette.live) }
+        if isModelRegistered { return ("Config found", Palette.live) }
         return ("Needs setup", Palette.offload)
     }
 
@@ -579,11 +578,14 @@ private struct UseModelSection: View {
 
 private struct MCPSetupSection: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.colorScheme) private var scheme
     let tab: ConnectClientTab
     let client: ClientStatus?
-    @State private var showManual = false
-    @State private var showInspector = false
+    @State private var showDetails = false
+    @State private var detailTab: MCPDrawer = .tools
     @State private var selectedToolName: String? = "alloy_status"
+
+    private enum MCPDrawer: Hashable { case tools, config }
 
     private static let fallbackTools: [MCPToolSpec] = [
         MCPToolSpec(json: .object(["name": .string("alloy_status"), "description": .string("Check oMLX health, memory budget, and loaded models."), "input_schema": .object(["type": .string("object"), "properties": .object([:])])])),
@@ -591,7 +593,7 @@ private struct MCPSetupSection: View {
         MCPToolSpec(json: .object(["name": .string("alloy_load_model"), "description": .string("Load a local MLX model into Apple Silicon unified memory."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_unload_model"), "description": .string("Unload a loaded model to free unified memory."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_set_default_model"), "description": .string("Explicitly update the server default model."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
-        MCPToolSpec(json: .object(["name": .string("alloy_apply_suggested_specs"), "description": .string("Apply hardware-verified DFlash2, PLE SSD, and sampling specs."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
+        MCPToolSpec(json: .object(["name": .string("alloy_apply_suggested_specs"), "description": .string("Apply suggested DFlash2, PLE SSD, and sampling specs for this Mac."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_search_hf_models"), "description": .string("Search Hugging Face MLX models filtered by your Mac's memory limit."), "input_schema": .object(["type": .string("object"), "properties": .object(["query": .object(["type": .string("string")]), "fit_my_mac": .object(["type": .string("boolean")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_download_hf_model"), "description": .string("Download and mount a Hugging Face MLX repo into ~/.omlx/models."), "input_schema": .object(["type": .string("object"), "properties": .object(["repo_id": .object(["type": .string("string")])])])])),
         MCPToolSpec(json: .object(["name": .string("alloy_quick_test"), "description": .string("Run a quick chat completion sanity check against a loaded model."), "input_schema": .object(["type": .string("object"), "properties": .object(["model_id": .object(["type": .string("string")]), "prompt": .object(["type": .string("string")])])])])),
@@ -622,13 +624,11 @@ private struct MCPSetupSection: View {
                     Badge(text: "Checking…", tint: Palette.text2)
                 } else if let client {
                     if let v = cm.mcpVerify, v.ok {
-                        Badge(text: client.mcpRegistered ? "Registered · \(v.toolCount) tools" : "Stdio verified · \(v.toolCount) tools", tint: Palette.live)
+                        Badge(text: client.mcpRegistered ? "Config found · MCP verified" : "MCP verified · \(v.toolCount) tools", tint: Palette.live)
                     } else if client.mcpRegistered {
-                        Badge(text: "Registered", tint: Palette.live)
+                        Badge(text: "Config found", tint: Palette.live)
                     } else if supportsAuto {
                         Badge(text: "Not registered", tint: Palette.text2)
-                    } else {
-                        Badge(text: "Manual setup", tint: Palette.text2)
                     }
                 } else {
                     Badge(text: "Status unavailable", tint: Palette.text2)
@@ -656,11 +656,11 @@ private struct MCPSetupSection: View {
                 }
 
                 Button {
-                    showInspector.toggle()
+                    showDetails.toggle()
                 } label: {
-                    Label("Tools (\(tools.count))", systemImage: showInspector ? "chevron.down" : "chevron.right")
+                    Label("Details", systemImage: showDetails ? "chevron.down" : "chevron.right")
                 }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                .buttonStyle(AlloySecondaryButtonStyle())
                 .accessibilityIdentifier(AccessibilityID.connectMcpInspectToggle)
 
                 Spacer()
@@ -673,7 +673,7 @@ private struct MCPSetupSection: View {
                         Text("Verify MCP")
                     }
                 }
-                .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: isLiveVerified ? Palette.live : nil))
+                .buttonStyle(AlloySecondaryButtonStyle(tint: isLiveVerified ? Palette.live : nil))
                 .accessibilityIdentifier(AccessibilityID.connectMcpVerifyBtn)
                 .disabled(cm.verifyingMCP)
             }
@@ -688,79 +688,87 @@ private struct MCPSetupSection: View {
                 )
             }
 
-            // Lean 9-Tool Explorer Drawer (compact typed param summary + live vs static tag)
-            if showInspector {
+            // Unified Details Drawer: Tools (9) + Configuration Snippet
+            if showDetails {
                 VStack(alignment: .leading, spacing: Space.s) {
                     HStack {
-                        Text(isLiveVerified ? "Live stdio schema" : "Static spec · click Verify MCP for live check")
-                            .font(.caption)
-                            .foregroundStyle(Palette.text3)
+                        TactileSegmentedControl(
+                            selection: $detailTab,
+                            options: [
+                                (.tools, "Tools (\(tools.count))"),
+                                (.config, supportsAuto ? "Manual Snippet" : "Configuration"),
+                            ]
+                        )
                         Spacer()
-                    }
-                    FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
-                        ForEach(tools) { tool in
-                            let selected = activeTool?.name == tool.name
-                            let shortName = tool.name.hasPrefix("alloy_") ? String(tool.name.dropFirst(6)) : tool.name
-                            Button {
-                                selectedToolName = tool.name
-                            } label: {
-                                Text(shortName)
-                                    .font(Typo.monoCaption.weight(selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? Palette.text : Palette.text2)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(selected ? Palette.cardElevated : Palette.codeSurface, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(selected ? Palette.text.opacity(0.35) : Palette.hairline, lineWidth: 0.75))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier(AccessibilityID.connectMcpToolChip(tool.name))
+                        if detailTab == .tools {
+                            Text(isLiveVerified ? "Live stdio schema" : "Static spec · click Verify MCP for live check")
+                                .font(.caption)
+                                .foregroundStyle(Palette.text3)
                         }
                     }
 
-                    if let activeTool {
-                        Hairline()
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: Space.s) {
-                                Text(activeTool.name).font(Typo.monoSmall.weight(.semibold))
-                                Text("— \(activeTool.description)")
-                                    .font(.caption)
-                                    .foregroundStyle(Palette.text2)
-                                    .lineLimit(2)
-                            }
-                            let params = compactParams(from: activeTool.schemaJSON)
-                            if params.isEmpty {
-                                Text("Parameters: none")
-                                    .font(Typo.monoCaption)
-                                    .foregroundStyle(Palette.text3)
-                            } else {
-                                FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
-                                    ForEach(params, id: \.self) { p in
-                                        Text(p)
-                                            .font(Typo.monoCaption)
-                                            .foregroundStyle(Palette.text2)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(Palette.fill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                    }
+                    if detailTab == .tools {
+                        FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
+                            ForEach(tools) { tool in
+                                let selected = activeTool?.name == tool.name
+                                let shortName = tool.name.hasPrefix("alloy_") ? String(tool.name.dropFirst(6)) : tool.name
+                                Button {
+                                    selectedToolName = tool.name
+                                } label: {
+                                    Text(shortName)
+                                        .font(Typo.monoCaption.weight(selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? Palette.text : Palette.text2)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(selected ? Palette.segmentThumb : Palette.codeSurface, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(selected ? Palette.hairline : Palette.hairline.opacity(0.6), lineWidth: 0.75))
+                                        .shadow(color: selected ? Color.black.opacity(scheme == .dark ? 0.20 : 0.06) : .clear, radius: 2, y: 1)
                                 }
-                            }
-                            if activeTool.name == "alloy_status", let out = cm.mcpVerify?.statusOutput, !out.isEmpty {
-                                SyntaxCodeBlock(code: String(out.prefix(900)), language: "json")
-                                    .padding(.top, Space.xs)
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier(AccessibilityID.connectMcpToolChip(tool.name))
                             }
                         }
+
+                        if let activeTool {
+                            Hairline()
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: Space.s) {
+                                    Text(activeTool.name).font(Typo.monoSmall.weight(.semibold))
+                                    Text("— \(activeTool.description)")
+                                        .font(.caption)
+                                        .foregroundStyle(Palette.text2)
+                                        .lineLimit(2)
+                                }
+                                let params = compactParams(from: activeTool.schemaJSON)
+                                if params.isEmpty {
+                                    Text("Parameters: none")
+                                        .font(Typo.monoCaption)
+                                        .foregroundStyle(Palette.text3)
+                                } else {
+                                    FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
+                                        ForEach(params, id: \.self) { p in
+                                            Text(p)
+                                                .font(Typo.monoCaption)
+                                                .foregroundStyle(Palette.text2)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Palette.fill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                    }
+                                }
+                                if activeTool.name == "alloy_status", let out = cm.mcpVerify?.statusOutput, !out.isEmpty {
+                                    SyntaxCodeBlock(code: String(out.prefix(900)), language: "json")
+                                        .padding(.top, Space.xs)
+                                }
+                            }
+                        }
+                    } else {
+                        SyntaxCodeBlock(code: snippet.text, language: snippet.language)
                     }
                 }
                 .padding(Space.m)
                 .insetCodeWell(fallbackRadius: Radius.field)
             }
-
-            DisclosureGroup(supportsAuto ? "Manual snippet (\(snippet.targetPath))" : "Preview JSON", isExpanded: $showManual) {
-                SyntaxCodeBlock(code: snippet.text, language: snippet.language)
-                    .padding(.top, Space.xs)
-            }
-            .font(.caption)
-            .foregroundStyle(Palette.text2)
         }
         .padding(Space.l)
         .elevatedCard(radius: Radius.panel)
@@ -779,45 +787,43 @@ private struct MCPSetupSection: View {
         }
     }
 
+    private func shellQuote(_ raw: String) -> String {
+        let safe = raw.allSatisfy { $0.isLetter || $0.isNumber || "/._-:@=".contains($0) }
+        if safe && !raw.isEmpty { return raw }
+        return "'" + raw.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+
     private func mcpSnippet(tab: ConnectClientTab, repo: String, baseURL: String) -> (buttonLabel: String, targetPath: String, language: String, text: String) {
         switch tab {
         case .claude:
-            return ("Copy CLI command", "~/.claude.json", "bash",
-                    "claude mcp add alloy -e OMLX_BASE_URL=\(baseURL) -- uv run --directory \(repo) alloy mcp")
+            return ("Copy CLI command", "~/.claude.json (user scope)", "bash",
+                    "claude mcp add --scope user alloy -e \(shellQuote("OMLX_BASE_URL=\(baseURL)")) -- uv run --directory \(shellQuote(repo)) alloy mcp")
         case .codex:
             return ("Copy CLI command", "~/.codex/config.toml", "bash",
-                    "codex mcp add alloy --env OMLX_BASE_URL=\(baseURL) -- uv run --directory \(repo) alloy mcp")
+                    "codex mcp add alloy --env \(shellQuote("OMLX_BASE_URL=\(baseURL)")) -- uv run --directory \(shellQuote(repo)) alloy mcp")
         case .opencode:
-            let json = """
-            {
-              "mcp": {
-                "alloy": {
-                  "type": "local",
-                  "command": ["uv", "run", "--directory", "\(repo)", "alloy", "mcp"],
-                  "environment": {
-                    "OMLX_BASE_URL": "\(baseURL)"
-                  },
-                  "enabled": true
-                }
-              }
-            }
-            """
-            return ("Copy OpenCode JSON", "~/.config/opencode/opencode.json", "json", json)
+            let obj: JSONValue = .object([
+                "mcp": .object([
+                    "alloy": .object([
+                        "type": .string("local"),
+                        "command": .array([.string("uv"), .string("run"), .string("--directory"), .string(repo), .string("alloy"), .string("mcp")]),
+                        "environment": .object(["OMLX_BASE_URL": .string(baseURL)]),
+                        "enabled": .bool(true),
+                    ])
+                ])
+            ])
+            return ("Copy OpenCode JSON", "~/.config/opencode/opencode.json", "json", obj.prettyString)
         case .t3, .pi:
-            let json = """
-            {
-              "mcpServers": {
-                "alloy": {
-                  "command": "uv",
-                  "args": ["run", "--directory", "\(repo)", "alloy", "mcp"],
-                  "env": {
-                    "OMLX_BASE_URL": "\(baseURL)"
-                  }
-                }
-              }
-            }
-            """
-            return ("Copy MCP JSON", "MCP client config", "json", json)
+            let obj: JSONValue = .object([
+                "mcpServers": .object([
+                    "alloy": .object([
+                        "command": .string("uv"),
+                        "args": .array([.string("run"), .string("--directory"), .string(repo), .string("alloy"), .string("mcp")]),
+                        "env": .object(["OMLX_BASE_URL": .string(baseURL)]),
+                    ])
+                ])
+            ])
+            return ("Copy MCP JSON", "Generic MCP client config", "json", obj.prettyString)
         }
     }
 }
