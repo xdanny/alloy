@@ -12,7 +12,7 @@ from unittest.mock import patch
 import urllib.error
 import urllib.request
 
-from codex_mlx import studio
+from alloy import studio
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = json.loads((ROOT / "locks/manifest.json").read_text())

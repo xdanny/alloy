@@ -52,7 +52,7 @@ SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 REPO_DIR=""
 if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
     CANDIDATE="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd)"
-    if [[ -f "$CANDIDATE/locks/manifest.json" && -f "$CANDIDATE/apps/CodexMLXStudio/Package.swift" ]]; then
+    if [[ -f "$CANDIDATE/locks/manifest.json" && -f "$CANDIDATE/apps/Alloy/Package.swift" ]]; then
         REPO_DIR="$CANDIDATE"
     fi
 fi
@@ -82,7 +82,7 @@ case "$REPO_DIR" in
         mkdir -p "$RUNTIME_DIR"
         rsync -a --delete \
             --include='/bench/***' \
-            --include='/codex_mlx/***' \
+            --include='/alloy/***' \
             --include='/locks/***' \
             --include='/profiles/***' \
             --include='/scripts/***' \
@@ -96,7 +96,7 @@ case "$REPO_DIR" in
 esac
 (cd "$RUNTIME_DIR" && uv sync)
 # Self-validate the staged runtime with its own interpreter before publishing Alloy.app
-"$RUNTIME_DIR/.venv/bin/python" -c "import bench.serving.api, codex_mlx.studio, codex_mlx.mcp_server"
+"$RUNTIME_DIR/.venv/bin/python" -c "import bench.serving.api, alloy.studio, alloy.mcp_server"
 TMP_CFG_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/alloy-cfg-check.XXXXXX")"
 trap 'rm -rf "$TMP_CFG_CHECK"' EXIT
 "$RUNTIME_DIR/.venv/bin/python" "$RUNTIME_DIR/scripts/configure-models.py" \
@@ -116,7 +116,7 @@ echo "3/4 Preparing shared model library at ~/.omlx/models..."
 mkdir -p "$HOME/.omlx/models" "$HOME/.omlx/drafts"
 
 echo "4/4 Building Alloy.app and installing to /Applications..."
-ALLOY_RUNTIME_REPO="$RUNTIME_DIR" "$REPO_DIR/apps/CodexMLXStudio/scripts/build-app.sh" --rebuild --install
+ALLOY_RUNTIME_REPO="$RUNTIME_DIR" "$REPO_DIR/apps/Alloy/scripts/build-app.sh" --rebuild --install
 if [[ "$RUNTIME_DIR" != "$REPO_DIR" ]]; then
     defaults write day.quotie.Alloy repoPath "$RUNTIME_DIR" 2>/dev/null || true
 fi

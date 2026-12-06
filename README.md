@@ -18,7 +18,7 @@ Alloy ships three pieces that share one local model library at `~/.omlx/models`:
 
 You need an Apple Silicon Mac (macOS 15+) and Xcode Command Line Tools (`xcode-select --install`).
 
-Install `/Applications/Alloy.app`, the Python bridge via `uv`, and the global `alloy` CLI (plus the `codex-mlx` alias) in one command:
+Install `/Applications/Alloy.app`, the Python bridge via `uv`, and the global `alloy` CLI in one command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash
@@ -36,7 +36,7 @@ To build a drag-to-Applications `.dmg` for sharing:
 
 ```bash
 uv run alloy gui --rebuild --install --dmg --build-only
-# Output: apps/CodexMLXStudio/.build/Alloy.dmg
+# Output: apps/Alloy/.build/Alloy.dmg
 ```
 
 ---
@@ -207,7 +207,7 @@ alloy bench --full --track coding --thinking on --max-tokens 16384
 
 # Run all automated test suites
 uv run python -m unittest discover -s tests -v
-(cd apps/CodexMLXStudio && swift test)
+(cd apps/Alloy && swift test)
 uv run python scripts/export_results.py --check
 swift scripts/ui_e2e_test.swift
 ```

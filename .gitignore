@@ -3,8 +3,8 @@ __pycache__/
 *.pyc
 .DS_Store
 /bench/coding/.cache/
-apps/CodexMLXStudio/.build/
-apps/CodexMLXStudio/.swiftpm/
+apps/Alloy/.build/
+apps/Alloy/.swiftpm/
 
 # Raw runs contain session logs and machine-local metadata.
 # This includes the full, thinking, Inkling budget, precheck, and sweep runs.

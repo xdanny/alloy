@@ -17,7 +17,7 @@ from bench.coding.grader import extract_code, grade
 from bench.serving.api import parse_sse
 from bench.serving.corpus import exact_prompt
 from bench.serving.protocol_smoke import PATH, ProtocolError, read_response
-from codex_mlx import cli
+from alloy import cli
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -158,7 +158,7 @@ class CoreSuiteTests(unittest.TestCase):
 
     def test_studio_config_and_mcp_invariants(self):
         import tomllib
-        from codex_mlx import mcp_server, studio
+        from alloy import mcp_server, studio
 
         manifest = json.loads((ROOT / "locks/manifest.json").read_text())
 

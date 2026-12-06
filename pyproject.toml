@@ -17,9 +17,8 @@ Repository = "https://github.com/xdanny/alloy"
 Issues = "https://github.com/xdanny/alloy/issues"
 
 [project.scripts]
-alloy = "codex_mlx.cli:main"
-codex-mlx = "codex_mlx.cli:main"
+alloy = "alloy.cli:main"
 
 [tool.uv.build-backend]
-module-name = "codex_mlx"
+module-name = "alloy"
 module-root = ""

@@ -24,7 +24,7 @@ def fetch(entry: dict, target: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
     print(f"Downloading {entry['slug']} ({entry['repo']} @ {entry['revision'][:12]}) -> {target}", flush=True)
     snapshot_download(repo_id=entry["repo"], revision=entry["revision"], local_dir=str(target), max_workers=8)
-    (target / ".codex-mlx-bench-snapshot.json").write_text(
+    (target / ".alloy-snapshot.json").write_text(
         json.dumps({"repo": entry["repo"], "revision": entry["revision"]}, indent=2) + "\n"
     )
 
