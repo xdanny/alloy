@@ -280,6 +280,7 @@ nonisolated struct ConfigurePlan: Sendable, Equatable {
     var writes: [PlannedWrite]
     var syncedClients: [String]
     var warnings: [String]
+    var previewHash: String?
 
     init(json: JSONValue) {
         client = json["client"]?.string ?? ""
@@ -287,6 +288,7 @@ nonisolated struct ConfigurePlan: Sendable, Equatable {
         writes = (json["writes"]?.array ?? []).map(PlannedWrite.init(json:))
         syncedClients = json["synced_clients"]?.stringArray ?? []
         warnings = json["warnings"]?.stringArray ?? []
+        previewHash = json["preview_hash"]?.string
     }
 
     var changedCount: Int { writes.filter(\.changed).count }

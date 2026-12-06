@@ -57,7 +57,7 @@ nonisolated enum BridgeRunner {
     }
 
     static func configure(repo: String, client: String, model: String?, thinking: String?, context: Int?,
-                          baseURL: String, makeDefault: Bool, t3: Bool, dryRun: Bool) async throws -> ConfigurePlan {
+                          baseURL: String, makeDefault: Bool, t3: Bool, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["configure", client, "--base-url", baseURL, "--json"]
         if let model, !model.isEmpty { args += ["--model", model] }
         if let thinking { args += ["--thinking", thinking] }
@@ -65,29 +65,33 @@ nonisolated enum BridgeRunner {
         if makeDefault { args.append("--make-default") }
         if t3 { args.append("--t3") }
         if dryRun { args.append("--dry-run") }
+        if let expectedHash { args += ["--expected-hash", expectedHash] }
         return ConfigurePlan(json: try await call(repo: repo, args))
     }
 
-    static func configureT3(repo: String, driver: String = "pi", enabled: Bool = true, dryRun: Bool) async throws -> ConfigurePlan {
+    static func configureT3(repo: String, driver: String = "pi", enabled: Bool = true, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["configure", "t3", "--driver", driver, "--json"]
         if !enabled { args.append("--disable") }
         if dryRun { args.append("--dry-run") }
+        if let expectedHash { args += ["--expected-hash", expectedHash] }
         return ConfigurePlan(json: try await call(repo: repo, args))
     }
 
-    static func syncClients(repo: String, clients: [String]? = nil, baseURL: String, dryRun: Bool) async throws -> ConfigurePlan {
+    static func syncClients(repo: String, clients: [String]? = nil, baseURL: String, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["sync", "--base-url", baseURL, "--json"]
         if let clients, !clients.isEmpty {
             args.append("--clients")
             args.append(contentsOf: clients)
         }
         if dryRun { args.append("--dry-run") }
+        if let expectedHash { args += ["--expected-hash", expectedHash] }
         return ConfigurePlan(json: try await call(repo: repo, args))
     }
 
-    static func configureMCP(repo: String, client: String, baseURL: String, dryRun: Bool) async throws -> ConfigurePlan {
+    static func configureMCP(repo: String, client: String, baseURL: String, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["configure-mcp", client, "--base-url", baseURL, "--json"]
         if dryRun { args.append("--dry-run") }
+        if let expectedHash { args += ["--expected-hash", expectedHash] }
         return ConfigurePlan(json: try await call(repo: repo, args))
     }
 

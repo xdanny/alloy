@@ -73,6 +73,77 @@ nonisolated struct HarnessRunSnapshot: Sendable, Equatable {
     var exitCode: Int32?
     var terminalError: String?
     var finished = false
+    var sessionID: String? = nil
+}
+
+nonisolated struct HarnessSessionConfig: Sendable, Equatable {
+    let sessionDirectory: String
+    let sessionID: String?
+    let isResume: Bool
+}
+
+nonisolated final class HarnessSessionHandle: @unchecked Sendable {
+    let harness: ChatHarness
+    let modelID: String
+    let workingDirectory: String?
+    let endpointGeneration: Int
+    let sessionDirectory: String
+
+    private struct State {
+        var sessionID: String
+        var cleanedUp: Bool
+        var turnCount = 0
+    }
+
+    private let state: Mutex<State>
+
+    var sessionID: String { state.withLock { $0.sessionID } }
+    var turnCount: Int { state.withLock { $0.turnCount } }
+
+    init(harness: ChatHarness, modelID: String, workingDirectory: String?, endpointGeneration: Int) {
+        self.harness = harness
+        self.modelID = modelID
+        self.workingDirectory = workingDirectory
+        self.endpointGeneration = endpointGeneration
+        let id = UUID().uuidString.lowercased()
+        sessionDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alloy-harness-session-\(id)", isDirectory: true).path
+        let created = mkdir(sessionDirectory, 0o700) == 0
+        // Pi and Claude can accept a caller-assigned ID. Codex and OpenCode assign their own.
+        state = Mutex(State(sessionID: harness == .pi || harness == .claude ? id : "", cleanedUp: !created))
+    }
+
+    func nextConfig() -> HarnessSessionConfig {
+        state.withLock {
+            HarnessSessionConfig(
+                sessionDirectory: sessionDirectory, sessionID: $0.sessionID.isEmpty ? nil : $0.sessionID,
+                isResume: $0.turnCount > 0
+            )
+        }
+    }
+
+    func recordCompletedTurn(snapshotSessionID: String?) {
+        state.withLock {
+            guard !$0.cleanedUp else { return }
+            if let snapshotSessionID, !snapshotSessionID.isEmpty { $0.sessionID = snapshotSessionID }
+            $0.turnCount += 1
+        }
+    }
+
+    func matches(harness: ChatHarness, modelID: String, workingDirectory: String?, endpointGeneration: Int) -> Bool {
+        self.harness == harness && self.modelID == modelID && self.workingDirectory == workingDirectory
+            && self.endpointGeneration == endpointGeneration && state.withLock { !$0.cleanedUp }
+    }
+
+    func cleanup() {
+        state.withLock {
+            guard !$0.cleanedUp else { return }
+            try? FileManager.default.removeItem(atPath: sessionDirectory)
+            $0.cleanedUp = true
+        }
+    }
+
+    deinit { cleanup() }
 }
 
 nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
@@ -84,18 +155,24 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
     let runDirectory: String
     let filesToWrite: [String: Data]
     let promptStdin: Data
+    var sessionDirectory: String? = nil
 
     /// The caller supplies a unique, uncreated run directory. A missing working directory selects its private work folder.
     static func build(
         harness: ChatHarness, executable: String, model: ModelEntry, baseURL: URL, apiKey: String?,
         prompt: String, workingDirectory: String? = nil, runDirectory: String, thinkingLevel: String? = nil,
-        opencodeCacheDirectory: String? = nil,
+        opencodeCacheDirectory: String? = nil, session: HarnessSessionConfig? = nil,
         baseEnvironment: [String: String]
     ) throws -> HarnessLaunchPlan {
         guard executable.hasPrefix("/"), runDirectory.hasPrefix("/"),
               workingDirectory?.hasPrefix("/") ?? true,
-              opencodeCacheDirectory?.hasPrefix("/") ?? true else {
+              opencodeCacheDirectory?.hasPrefix("/") ?? true,
+              session.map({ $0.sessionDirectory.hasPrefix("/") && !$0.sessionDirectory.utf8.contains(0) }) ?? true else {
             throw HarnessRunError.invalid("The executable and harness directories must use absolute paths.")
+        }
+        let sessionID = session?.sessionID.flatMap { $0.isEmpty ? nil : $0 }
+        if let sessionID, sessionID.hasPrefix("-") || sessionID.contains("/") || sessionID.utf8.contains(0) {
+            throw HarnessRunError.invalid("Invalid harness session ID.")
         }
 
         guard var url = URLComponents(url: baseURL, resolvingAgainstBaseURL: true),
@@ -112,8 +189,10 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
         let apiURL = rootURL + "/v1"
 
         let run = URL(fileURLWithPath: runDirectory, isDirectory: true).standardizedFileURL
+        let sessionRoot = session.map { URL(fileURLWithPath: $0.sessionDirectory, isDirectory: true).standardizedFileURL }
+        let resume = session?.isResume == true
         let work = run.appendingPathComponent("work").path
-        let cwd = workingDirectory ?? work
+        let cwd = workingDirectory ?? sessionRoot?.appendingPathComponent("work").path ?? work
         let key = apiKey.flatMap { $0.isEmpty ? nil : $0 } ?? "omlx-local"
         var environment = baseEnvironment.filter { name, _ in
             name == "PATH" || name == "LANG" || name == "USER" || name.hasPrefix("LC_")
@@ -136,8 +215,15 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
             throw HarnessRunError.invalid("Direct chat does not launch a CLI.")
         case .pi:
             let agent = run.appendingPathComponent("pi").path
-            arguments = [
-                "--agent-dir", agent, "--print", "--mode", "json", "--no-session", "--offline",
+            arguments = ["--agent-dir", agent, "--print", "--mode", "json"]
+            if let sessionRoot {
+                arguments += ["--session-dir", sessionRoot.appendingPathComponent("pi-sessions").path]
+                if let sessionID { arguments += ["--session-id", sessionID] }
+            } else {
+                arguments.append("--no-session")
+            }
+            arguments += [
+                "--offline",
                 "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
                 "--no-themes", "--no-context-files", "--tools", "read,grep,find,ls",
                 "--provider", "omlx", "--model", model.id,
@@ -152,11 +238,15 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
             ])])])
             files[agent + "/models.json"] = try JSONEncoder().encode(config)
         case .codex:
-            environment["CODEX_HOME"] = run.appendingPathComponent("codex").path
-            arguments = [
-                "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-                "--skip-git-repo-check", "--color", "never", "--sandbox", "read-only", "-C", cwd, "-m", model.id,
-                "-c", #"approval_policy="never""#, "-c", #"web_search="disabled""#,
+            environment["CODEX_HOME"] = (sessionRoot ?? run).appendingPathComponent("codex").path
+            arguments = resume ? ["exec", "resume", "--json"] : ["exec", "--json"]
+            if sessionRoot == nil { arguments.append("--ephemeral") }
+            arguments += ["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check"]
+            if !resume { arguments += ["--color", "never", "--sandbox", "read-only", "-C", cwd] }
+            arguments += ["-m", model.id, "-c", #"approval_policy="never""#]
+            if resume { arguments += ["-c", #"sandbox_mode="read-only""#] }
+            arguments += [
+                "-c", #"web_search="disabled""#,
                 "-c", #"shell_environment_policy.inherit="none""#, "-c", #"model_provider="omlx""#,
                 "-c", #"model_providers.omlx.name="oMLX""#,
                 "-c", "model_providers.omlx.base_url=\(JSONValue(apiURL).compactString)",
@@ -167,8 +257,13 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
             if let context = model.contextWindow, context > 0 {
                 arguments += ["-c", "model_context_window=\(context)"]
             }
+            if resume { arguments.append(sessionID ?? "--last") }
             arguments.append("-")
         case .opencode:
+            if let sessionRoot {
+                environment["XDG_DATA_HOME"] = sessionRoot.appendingPathComponent("xdg/data").path
+                environment["XDG_STATE_HOME"] = sessionRoot.appendingPathComponent("xdg/state").path
+            }
             if let cacheDir = opencodeCacheDirectory {
                 environment["XDG_CACHE_HOME"] = cacheDir
             }
@@ -176,6 +271,7 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
                 "run", "--pure", "--format", "json", "--thinking", "--title", "Alloy harness test",
                 "--dir", cwd, "--model", "omlx/" + model.id,
             ]
+            if resume { arguments += sessionID.map { ["--session", $0] } ?? ["--continue"] }
             let config: JSONValue = .object([
                 "enabled_providers": .array(["omlx"]), "share": "disabled", "autoupdate": false,
                 "mcp": .object([:]), "lsp": false, "formatter": false,
@@ -199,11 +295,23 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
         case .claude:
             arguments = [
                 "--bare", "--print", "--verbose", "--input-format", "text", "--output-format", "stream-json",
-                "--include-partial-messages", "--no-session-persistence", "--strict-mcp-config", "--no-chrome",
+                "--include-partial-messages",
+            ]
+            if sessionRoot == nil { arguments.append("--no-session-persistence") }
+            arguments += [
+                "--strict-mcp-config", "--no-chrome",
                 "--model", model.id, "--permission-mode", "dontAsk",
                 "--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
             ]
-            environment["CLAUDE_CONFIG_DIR"] = run.appendingPathComponent("claude").path
+            environment["CLAUDE_CONFIG_DIR"] = (sessionRoot ?? run).appendingPathComponent("claude").path
+            if let sessionRoot {
+                environment["HOME"] = sessionRoot.appendingPathComponent("home").path
+                if resume {
+                    arguments += sessionID.map { ["--resume", $0] } ?? ["--continue"]
+                } else if let sessionID, UUID(uuidString: sessionID) != nil {
+                    arguments += ["--session-id", sessionID]
+                }
+            }
             environment["ANTHROPIC_BASE_URL"] = rootURL
             environment["ANTHROPIC_API_KEY"] = key
             for name in [
@@ -218,7 +326,7 @@ nonisolated struct HarnessLaunchPlan: Sendable, Equatable {
         return HarnessLaunchPlan(
             harness: harness, executable: executable, arguments: arguments, environment: environment,
             workingDirectory: harness == .opencode ? work : cwd, runDirectory: run.path,
-            filesToWrite: files, promptStdin: Data(prompt.utf8)
+            filesToWrite: files, promptStdin: Data(prompt.utf8), sessionDirectory: sessionRoot?.path
         )
     }
 }
@@ -323,6 +431,7 @@ nonisolated struct HarnessEventReducer: Sendable {
     private var finalUsage: ChatUsage?
     private var diagnostics: [String] = []
     private var terminalError: String?
+    private var sessionID: String?
     private var fallbackText = ""
     private var piMessage = 0
     private var piMessageEnded = false
@@ -363,11 +472,23 @@ nonisolated struct HarnessEventReducer: Sendable {
         }
         switch harness {
         case .direct: break
-        case .pi: reducePi(type, event)
-        case .codex: reduceCodex(type, event)
-        case .opencode: reduceOpenCode(type, event)
-        case .claude: reduceClaude(type, event)
+        case .pi:
+            recordSessionID(event["session_id"], event["sessionId"], sessionID == nil ? event["id"] : nil)
+            reducePi(type, event)
+        case .codex:
+            recordSessionID(type == "thread.started" ? event["thread_id"] : nil, event["session_id"])
+            reduceCodex(type, event)
+        case .opencode:
+            recordSessionID(event["sessionID"], event["part"]?["sessionID"])
+            reduceOpenCode(type, event)
+        case .claude:
+            recordSessionID(event["session_id"])
+            reduceClaude(type, event)
         }
+    }
+
+    private mutating func recordSessionID(_ values: JSONValue?...) {
+        if let id = values.lazy.compactMap({ $0?.string }).first(where: { !$0.isEmpty }) { sessionID = id }
     }
 
     func snapshot(
@@ -404,7 +525,7 @@ nonisolated struct HarnessEventReducer: Sendable {
             content: content.isEmpty ? fallbackText : content, reasoning: reasoning,
             toolCalls: toolOrder.compactMap { tools[$0] }, usage: finalUsage ?? totalUsage,
             elapsed: elapsed, firstOutput: firstOutput, stderrTail: stderrTail, diagnostics: diagnostics,
-            exitCode: exitCode, terminalError: error, finished: finished
+            exitCode: exitCode, terminalError: error, finished: finished, sessionID: sessionID
         )
     }
 
@@ -889,6 +1010,9 @@ nonisolated private final class HarnessProcessController: Sendable {
             guard plan.harness.isCLI, plan.runDirectory.hasPrefix("/"), !plan.runDirectory.utf8.contains(0) else {
                 throw HarnessRunError.invalid("A CLI plan requires a private run directory.")
             }
+            if let sessionDirectory = plan.sessionDirectory {
+                try prepareSession(sessionDirectory, runDirectory: plan.runDirectory)
+            }
             // Exclusive creation prevents reuse of an existing directory or following a symlink.
             try checked(mkdir(plan.runDirectory, 0o700) == 0 ? 0 : errno, "Create harness run directory")
             defer { try? FileManager.default.removeItem(atPath: plan.runDirectory) }
@@ -902,6 +1026,41 @@ nonisolated private final class HarnessProcessController: Sendable {
 
     private func checkCancellation() throws {
         if isCancelled { throw HarnessRunError.invalid("Harness run cancelled.") }
+    }
+
+    private func prepareSession(_ path: String, runDirectory: String) throws {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else {
+            throw HarnessRunError.invalid("A harness session requires an absolute directory path.")
+        }
+        let session = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        let parent = session.deletingLastPathComponent().resolvingSymlinksInPath()
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let root = parent.appendingPathComponent(session.lastPathComponent, isDirectory: true)
+        let runURL = URL(fileURLWithPath: runDirectory, isDirectory: true).standardizedFileURL
+        let run = runURL.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(runURL.lastPathComponent, isDirectory: true)
+        guard parent.path == temp.path, root.path != run.path, !run.path.hasPrefix(root.path + "/"),
+              !root.path.hasPrefix(run.path + "/") else {
+            throw HarnessRunError.invalid("A harness session requires its own temporary directory.")
+        }
+
+        try checkPrivateDirectory(root.path)
+        for directory in ["pi-sessions", "codex", "xdg", "xdg/data", "xdg/state", "claude", "home", "work"] {
+            let child = root.appendingPathComponent(directory).path
+            if mkdir(child, 0o700) != 0, errno != EEXIST {
+                throw HarnessRunError.system("Create harness session directory", errno)
+            }
+            try checkPrivateDirectory(child)
+        }
+    }
+
+    private func checkPrivateDirectory(_ path: String) throws {
+        var attributes = stat()
+        try checked(lstat(path, &attributes) == 0 ? 0 : errno, "Inspect harness session directory")
+        guard attributes.st_mode & S_IFMT == S_IFDIR,
+              attributes.st_mode & 0o777 == 0o700, attributes.st_uid == geteuid() else {
+            throw HarnessRunError.invalid("A harness session directory must be private and owned by the current user.")
+        }
     }
 
     private func prepare(_ plan: HarnessLaunchPlan) throws {
@@ -1204,6 +1363,7 @@ nonisolated private struct HarnessRedactor {
         }
         safe.terminalError = safe.terminalError.map { scrub($0) }
         safe.diagnostics = safe.diagnostics.map { String(scrub($0).prefix(4096)) }
+        if let id = safe.sessionID, scrub(id) != id { safe.sessionID = nil }
         return safe
     }
 }

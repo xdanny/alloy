@@ -288,6 +288,7 @@ def _sync_cmd(args: argparse.Namespace) -> None:
         clients=args.clients or None,
         base_url=args.base_url,
         dry_run=args.dry_run,
+        expected_hash=args.expected_hash,
     )
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -465,6 +466,7 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     sync.add_argument("--clients", nargs="*", choices=("pi", "opencode", "codex-profile", "t3"), default=None)
     sync.add_argument("--base-url", default=_base_url())
     sync.add_argument("--dry-run", action="store_true")
+    sync.add_argument("--expected-hash", help="Require the configuration and catalog from this preview hash.")
     sync.add_argument("--json", action="store_true")
     sync.set_defaults(run=_sync_cmd)
 

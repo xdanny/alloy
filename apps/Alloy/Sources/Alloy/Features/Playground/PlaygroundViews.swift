@@ -72,6 +72,36 @@ final class PlaygroundModel {
     private var lastSnapshot: SendSnapshot?
     private var lastPreset: TestPreset?
 
+    fileprivate let comparison = HarnessCompareModel()
+    private var activeHarnessSession: HarnessSessionHandle?
+
+    var activeSessionTurnCount: Int { activeHarnessSession?.turnCount ?? 0 }
+    private var chatCLIRunning = false
+    var hasActiveCLIRun: Bool { chatCLIRunning || isStopping || comparison.hasActiveCLIRun }
+    fileprivate var chatBusy: Bool { isStreaming || isStopping || isLoadingModel || isPreflighting }
+
+    fileprivate func visibleSessionTurns(app: AppModel) -> Int {
+        guard let id = app.selectedModel?.id,
+              activeHarnessSession?.matches(harness: selectedHarness, modelID: id, workingDirectory: harnessWorkingDirectory,
+                                            endpointGeneration: app.endpointGeneration) == true else { return 0 }
+        return activeSessionTurnCount
+    }
+
+    fileprivate func resetHarnessSession() {
+        activeHarnessSession?.cleanup()
+        activeHarnessSession = nil
+    }
+
+    func stopAndWait() async {
+        let chat = activeTask
+        let compare = comparison.task
+        stop()
+        await chat?.value
+        await stopWaitTask?.value
+        await compare?.value
+        resetHarnessSession()
+    }
+
     var harnessWorkspaceLabel: String {
         guard let dir = harnessWorkingDirectory, !dir.isEmpty else { return "Scratch" }
         return URL(fileURLWithPath: dir).lastPathComponent
@@ -94,18 +124,20 @@ final class PlaygroundModel {
     }
 
     func chooseWorkspaceFolder() {
+        if let folder = Self.pickWorkspace(current: harnessWorkingDirectory) { harnessWorkingDirectory = folder }
+    }
+
+    fileprivate static func pickWorkspace(current: String?) -> String? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Use Folder"
         panel.message = "Select a read-only workspace folder for in-chat harness tests."
-        if let current = harnessWorkingDirectory, !current.isEmpty {
+        if let current, !current.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: current)
         }
-        if panel.runModal() == .OK, let url = panel.url {
-            harnessWorkingDirectory = url.path
-        }
+        return panel.runModal() == .OK ? panel.url?.path : nil
     }
 
     func handleEndpointChange() {
@@ -120,6 +152,9 @@ final class PlaygroundModel {
     func newChat(app: AppModel? = nil) {
         let previous = entries
         let prevSnapshot = lastSnapshot
+        let startGen = app?.endpointGeneration
+        let preservedSession: HarnessSessionHandle? = (!chatCLIRunning && !isStopping) ? activeHarnessSession : nil
+        if preservedSession != nil { activeHarnessSession = nil }
         stop()
         entries.removeAll()
         lastRawRequest = ""
@@ -127,15 +162,18 @@ final class PlaygroundModel {
         lastPreset = nil
         composerError = nil
         if !previous.isEmpty, let app {
-            app.toasts.show("Started new chat", kind: .info, actionTitle: "Undo", duration: .seconds(6)) { [weak self] in
-                guard let self, self.entries.isEmpty, !self.isStreaming, !self.isLoadingModel else { return }
+            app.toasts.show("Started new chat", kind: .info, actionTitle: "Undo", duration: .seconds(6)) { [weak self, weak app] in
+                guard let self, self.entries.isEmpty, !self.chatBusy,
+                      startGen == nil || app?.endpointGeneration == startGen else { return }
                 self.entries = previous.map { var e = $0; e.isStreaming = false; return e }
                 self.lastSnapshot = prevSnapshot
+                if let preservedSession { self.activeHarnessSession = preservedSession }
             }
         }
     }
 
     func stop() {
+        comparison.stop()
         if isStopping && stopWaitTask != nil { return }
         let wasPendingPrompt = isLoadingModel || isPreflighting
         let pendingPrompt = pendingColdLoadPrompt
@@ -147,7 +185,6 @@ final class PlaygroundModel {
 
         let streamingEntry = entries.last(where: \.isStreaming)
         let cancelledEntryID = streamingEntry?.id
-        let wasRunningCLI = isStreaming && (streamingEntry?.harness.isCLI == true)
         runningTask?.cancel()
 
         isPreflighting = false
@@ -157,11 +194,13 @@ final class PlaygroundModel {
             draftText = pendingPrompt
         }
 
-        if wasRunningCLI, let runningTask {
+        if chatCLIRunning, let runningTask {
             isStopping = true
-            stopWaitTask?.cancel()
+            let cancelledSession = activeHarnessSession
+            activeHarnessSession = nil
             stopWaitTask = Task { [weak self] in
                 await runningTask.value
+                cancelledSession?.cleanup()
                 guard let self else { return }
                 self.isStopping = false
                 self.isStreaming = false
@@ -171,6 +210,7 @@ final class PlaygroundModel {
                 }
             }
         } else {
+            resetHarnessSession()
             isStreaming = false
             isStopping = false
             if let cancelledEntryID, let idx = entries.firstIndex(where: { $0.id == cancelledEntryID }) {
@@ -181,7 +221,7 @@ final class PlaygroundModel {
 
     func send(app: AppModel) {
         let prompt = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !isStreaming, !isPreflighting, !isLoadingModel, !isStopping else { return }
+        guard !prompt.isEmpty, !chatBusy, !comparison.isRunning else { return }
         guard let targetModel = app.selectedModel else {
             composerError = "Select a model in the sidebar first."
             return
@@ -206,7 +246,7 @@ final class PlaygroundModel {
     }
 
     func rerunLast(app: AppModel) {
-        guard !isStreaming, !isPreflighting, !isLoadingModel, !isStopping else { return }
+        guard !chatBusy, !comparison.isRunning else { return }
         if let preset = lastPreset {
             runPreset(preset, app: app)
             return
@@ -225,30 +265,46 @@ final class PlaygroundModel {
             overrides: snapshot.overrides,
             rawKwargs: snapshot.rawKwargs
         )
-        let replaceID = entries.last?.role == "assistant" ? entries.last?.id : nil
-        dispatch(snapshot: refreshed, app: app, replacingEntryID: replaceID, appendUserTurn: replaceID == nil && entries.last?.role != "user")
+        var replaceID = entries.last?.role == "assistant" ? entries.last?.id : nil
+        var appendUser = replaceID == nil && entries.last?.role != "user"
+        if refreshed.harness.isCLI {
+            let turns = activeHarnessSession?.turnCount ?? 0
+            if turns <= 1 {
+                // Turn 0 (failed) or turn 1: reset isolated session so retry replays turn 1 cleanly from scratch.
+                resetHarnessSession()
+            } else {
+                // Multi-turn CLI session: expose retry as a visible follow-up turn so transcript matches real session state.
+                replaceID = nil
+                appendUser = true
+            }
+        }
+        dispatch(snapshot: refreshed, app: app, replacingEntryID: replaceID, appendUserTurn: appendUser)
     }
 
     /// Runs a built-in Direct API preset without mutating the user's manual composer settings.
     func runPreset(_ preset: TestPreset, app: AppModel) {
-        guard !isStreaming, !isPreflighting, !isLoadingModel, !isStopping else { return }
+        guard !chatBusy, !comparison.isRunning else { return }
         guard let targetModel = app.selectedModel else {
             app.toasts.show("Select a model in the sidebar first.", kind: .warning)
             return
         }
         let previous = entries
         let prevSnapshot = lastSnapshot
+        let startGen = app.endpointGeneration
+        let preservedSession: HarnessSessionHandle? = (!chatCLIRunning && !isStopping) ? activeHarnessSession : nil
+        if preservedSession != nil { activeHarnessSession = nil }
         stop()
         entries.removeAll()
         lastPreset = preset
         composerError = nil
         if !previous.isEmpty {
-            app.toasts.show("Running sample check", kind: .info, actionTitle: "Restore chat", duration: .seconds(6)) { [weak self] in
-                guard let self else { return }
+            app.toasts.show("Running sample check", kind: .info, actionTitle: "Restore chat", duration: .seconds(6)) { [weak self, weak app] in
+                guard let self, app?.endpointGeneration == startGen else { return }
                 self.stop()
                 self.entries = previous.map { var e = $0; e.isStreaming = false; return e }
                 self.lastSnapshot = prevSnapshot
                 self.lastPreset = nil
+                if let preservedSession { self.activeHarnessSession = preservedSession }
             }
         }
 
@@ -272,6 +328,11 @@ final class PlaygroundModel {
     private func dispatch(snapshot: SendSnapshot, app: AppModel, replacingEntryID: UUID?, appendUserTurn: Bool = true) {
         let endpointGen = app.endpointGeneration
         let targetID = snapshot.model.id
+        if let session = activeHarnessSession,
+           !session.matches(harness: snapshot.harness, modelID: targetID, workingDirectory: snapshot.workingDirectory,
+                            endpointGeneration: endpointGen) {
+            resetHarnessSession()
+        }
         let wsLabel = snapshot.workingDirectory.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Scratch"
 
         func launchLoaded(resolvedExecutable: String?) {
@@ -419,16 +480,15 @@ final class PlaygroundModel {
         requestGeneration &+= 1
         let gen = requestGeneration
         isStreaming = true
+        chatCLIRunning = true
         liveTTFT = nil
         liveTPS = nil
 
-        let runDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("alloy-harness-\(UUID().uuidString)", isDirectory: true).path
-        let thinkingLevel: String? = switch snapshot.thinking {
-        case .effort(let level): level
-        case .off: "off"
-        case .serverDefault: nil
-        }
+        let session = activeHarnessSession ?? HarnessSessionHandle(
+            harness: snapshot.harness, modelID: snapshot.model.id,
+            workingDirectory: snapshot.workingDirectory, endpointGeneration: endpointGen
+        )
+        activeHarnessSession = session
 
         let replyEntry = ChatEntry(
             role: "assistant",
@@ -450,6 +510,7 @@ final class PlaygroundModel {
 
         activeTask = Task { [weak self] in
             defer {
+                self?.chatCLIRunning = false
                 if let self, self.requestGeneration == gen {
                     self.isStreaming = false
                     self.isStopping = false
@@ -458,31 +519,25 @@ final class PlaygroundModel {
             let baseEnv = await ShellEnvironment.shared.environment()
             guard let self, !Task.isCancelled, self.requestGeneration == gen, app.endpointGeneration == endpointGen else { return }
             do {
-                var openCodeCache: String?
-                if snapshot.harness == .opencode,
-                   let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-                    .appendingPathComponent("Alloy/opencode-cache", isDirectory: true) {
-                    if (try? FileManager.default.createDirectory(at: cacheURL, withIntermediateDirectories: true)) != nil {
-                        openCodeCache = cacheURL.path
-                    }
-                }
-                let plan = try HarnessLaunchPlan.build(
-                    harness: snapshot.harness,
-                    executable: executable,
-                    model: snapshot.model,
-                    baseURL: baseURL,
-                    apiKey: apiKey,
-                    prompt: snapshot.prompt,
-                    workingDirectory: snapshot.workingDirectory,
-                    runDirectory: runDir,
-                    thinkingLevel: thinkingLevel,
-                    opencodeCacheDirectory: openCodeCache,
-                    baseEnvironment: baseEnv
+                let plan = try HarnessLaunchPlan.playground(
+                    harness: snapshot.harness, executable: executable, model: snapshot.model, baseURL: baseURL,
+                    apiKey: apiKey, prompt: snapshot.prompt, workingDirectory: snapshot.workingDirectory,
+                    thinking: snapshot.thinking, baseEnvironment: baseEnv, session: session.nextConfig()
                 )
                 self.lastRawRequest = ([plan.executable] + plan.arguments).joined(separator: " ")
                 let finalSnap = await HarnessRunner.run(plan: plan) { [weak self] snap in
                     await MainActor.run {
                         self?.applyHarnessSnapshot(snap, entryID: entryID, generation: gen)
+                    }
+                }
+                if !Task.isCancelled, self.requestGeneration == gen, app.endpointGeneration == endpointGen {
+                    if finalSnap.terminalError == nil, (finalSnap.exitCode ?? 0) == 0 {
+                        self.withMutation(keyPath: \.activeHarnessSession) {
+                            session.recordCompletedTurn(snapshotSessionID: finalSnap.sessionID)
+                        }
+                    } else if session.turnCount == 0, self.activeHarnessSession === session {
+                        // Discard failed first-turn session state so Claude never strands a reused --session-id.
+                        self.resetHarnessSession()
                     }
                 }
                 self.applyHarnessSnapshot(finalSnap, entryID: entryID, generation: gen)
@@ -674,6 +729,124 @@ final class PlaygroundModel {
     }
 }
 
+private extension HarnessLaunchPlan {
+    static func playground(
+        harness: ChatHarness, executable: String, model: ModelEntry, baseURL: URL, apiKey: String?,
+        prompt: String, workingDirectory: String?, thinking: ThinkingChoice,
+        baseEnvironment: [String: String], session: HarnessSessionConfig? = nil
+    ) throws -> HarnessLaunchPlan {
+        let runDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alloy-harness-\(UUID().uuidString)", isDirectory: true).path
+        let thinkingLevel: String? = switch thinking {
+        case .effort(let level): level
+        case .off: "off"
+        case .serverDefault: nil
+        }
+
+        var cache: String?
+        if harness == .opencode,
+           let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Alloy/opencode-cache", isDirectory: true),
+           (try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)) != nil {
+            cache = url.path
+        }
+        return try build(harness: harness, executable: executable, model: model, baseURL: baseURL, apiKey: apiKey,
+                         prompt: prompt, workingDirectory: workingDirectory, runDirectory: runDir,
+                         thinkingLevel: thinkingLevel, opencodeCacheDirectory: cache,
+                         session: session, baseEnvironment: baseEnvironment)
+    }
+}
+
+// MARK: - Single-turn harness comparison
+
+@Observable
+private final class HarnessCompareRow: Identifiable {
+    enum Status: String { case queued = "Queued", running = "Running", done = "Done", failed = "Failed", stopped = "Stopped" }
+
+    let harness: ChatHarness
+    var status = Status.queued
+    var snapshot = HarnessRunSnapshot()
+    var directTools: [ChatToolCall] = []
+    init(_ harness: ChatHarness) { self.harness = harness }
+}
+
+@Observable
+private final class HarnessCompareModel {
+    private(set) var rows: [HarnessCompareRow] = []
+    private(set) var task: Task<Void, Never>?
+    private(set) var isStopping = false
+    var isRunning: Bool { task != nil }
+    var hasActiveCLIRun: Bool { rows.contains { $0.harness.isCLI && $0.status == .running } }
+
+    func stop() {
+        guard let task else { return }
+        isStopping = true
+        task.cancel()
+    }
+
+    func clear() {
+        guard !isRunning else { return }
+        rows = []
+    }
+
+    func run(app: AppModel, prompt: String, selection: Set<ChatHarness>, workspace: String?) {
+        guard !isRunning, !app.playground.chatBusy, let model = app.selectedModel, model.loaded,
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let installed = app.playground.installedHarnesses
+        rows = ChatHarness.allCases.filter { selection.contains($0) && (!$0.isCLI || installed[$0] != nil) }
+            .map(HarnessCompareRow.init)
+        guard !rows.isEmpty else { return }
+        let client = app.client
+        let url = app.settings.rootURL
+        let key = app.settings.apiKey
+        task = Task {
+            defer {
+                for row in rows where row.status == .queued { row.status = .stopped }
+                isStopping = false
+                task = nil
+            }
+            for row in rows {
+                guard !Task.isCancelled else { break }
+                row.status = .running
+                let start = ContinuousClock.now
+                do {
+                    if let executable = installed[row.harness] {
+                        let env = await ShellEnvironment.shared.environment()
+                        try Task.checkCancellation()
+                        let plan = try HarnessLaunchPlan.playground(
+                            harness: row.harness, executable: executable, model: model, baseURL: url, apiKey: key,
+                            prompt: prompt, workingDirectory: workspace, thinking: .serverDefault, baseEnvironment: env
+                        )
+                        row.snapshot = await HarnessRunner.run(plan: plan) { snapshot in
+                            await MainActor.run { row.snapshot = snapshot }
+                        }
+                    } else {
+                        let spec = ChatSpec(endpoint: .chat, model: model.id, turns: [ChatTurn(role: "user", content: prompt)])
+                        let result = try await ChatRunner.run(client: client, spec: spec) { delta, timing in
+                            row.snapshot.firstOutput = timing.ttft
+                            row.snapshot.elapsed = timing.elapsed
+                            switch delta {
+                            case .content(let text): row.snapshot.content += text
+                            case .reasoning(let text): row.snapshot.reasoning += text
+                            default: break
+                            }
+                        }
+                        row.directTools = result.outcome.toolCalls
+                        row.snapshot.elapsed = result.totalSeconds
+                        row.snapshot.terminalError = result.outcome.errors.first
+                    }
+                    row.status = row.snapshot.terminalError == nil && (row.snapshot.exitCode ?? 0) == 0 ? .done : .failed
+                } catch {
+                    row.snapshot.terminalError = error.localizedDescription
+                    row.status = .failed
+                }
+                if row.snapshot.elapsed == 0 { row.snapshot.elapsed = (ContinuousClock.now - start).seconds }
+                if Task.isCancelled { row.status = .stopped }
+            }
+        }
+    }
+}
+
 // MARK: - BenchmarkModel (Lives cleanly inside DiagnosticsSheet)
 
 @Observable
@@ -780,6 +953,7 @@ final class BenchmarkModel {
 
 struct PlaygroundView: View {
     @Environment(AppModel.self) private var app
+    @State private var showComparison = false
     @State private var showOptions = false
     @State private var autoFollow = true
     @State private var userInteractingScroll = false
@@ -830,6 +1004,17 @@ struct PlaygroundView: View {
                 }
 
                 Menu {
+                    Button("Compare Harnesses…") {
+                        showComparison = true
+                    }
+                    .accessibilityIdentifier(AccessibilityID.chatCompareHarnesses)
+                    .disabled(pm.chatBusy || pm.comparison.isRunning)
+
+                    if pm.visibleSessionTurns(app: app) > 0 {
+                        Button("Reset Session") { pm.resetHarnessSession() }
+                            .disabled(pm.chatBusy)
+                    }
+                    Divider()
                     Menu("Run Sample (Direct API)") {
                         ForEach(TestPresets.all) { preset in
                             Button(preset.title) { pm.runPreset(preset, app: app) }
@@ -985,6 +1170,9 @@ struct PlaygroundView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.chatScreen)
         .onAppear { pm.probeHarnessesIfNeeded() }
+        .sheet(isPresented: $showComparison, onDismiss: { pm.comparison.stop() }) {
+            HarnessCompareSheet(pm: pm)
+        }
     }
 
     private func scheduleScroll(proxy: ScrollViewProxy, immediate: Bool = false) {
@@ -1005,6 +1193,286 @@ struct PlaygroundView: View {
                 proxy.scrollTo("__bottom__", anchor: .bottom)
             }
         }
+    }
+}
+
+// MARK: - Harness comparison sheet
+
+private struct HarnessCompareSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    let pm: PlaygroundModel
+    @State private var prompt: String
+    @State private var workspace: String?
+    @State private var selection = Set(ChatHarness.allCases)
+    @State private var expanded: ChatHarness?
+
+    init(pm: PlaygroundModel) {
+        self.pm = pm
+        let draft = pm.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        _prompt = State(initialValue: draft.isEmpty
+            ? pm.entries.last(where: { $0.role == "user" })?.content ?? "Reply with a single short sentence explaining what you see."
+            : draft)
+        _workspace = State(initialValue: pm.harnessWorkingDirectory)
+    }
+
+    private var compare: HarnessCompareModel { pm.comparison }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            HStack(spacing: Space.s) {
+                Text("Compare Harnesses").font(.title2.weight(.semibold))
+                if let model = app.selectedModel {
+                    Text(model.alias).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                    if !model.loaded {
+                        Text("Not loaded").font(.caption).foregroundStyle(Palette.text3)
+                        Button(app.telemetry.busyModels.contains(model.id) ? "Loading…" : "Load") { app.load(model.id) }
+                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                            .disabled(!app.phase.isRunning || app.telemetry.busyModels.contains(model.id))
+                    }
+                } else {
+                    Text("No model selected").font(.caption).foregroundStyle(Palette.text2)
+                }
+                Spacer()
+                Button(compare.isRunning ? "Stop and Close" : "Done") { dismiss() }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .keyboardShortcut(.cancelAction)
+            }
+            if let id = app.selectedModel?.id, let error = app.telemetry.loadErrors[id] {
+                StatusLine(kind: .bad, text: error)
+            }
+
+            HStack {
+                Text("Prompt").font(.callout.weight(.medium))
+                Spacer()
+                Button("Read-only tool probe") {
+                    prompt = "List the files in this workspace and name the largest one in one sentence."
+                    selection.remove(.direct)
+                }
+                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                .disabled(compare.isRunning)
+            }
+            TextField("Comparison prompt", text: $prompt, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(2, reservesSpace: true)
+                .padding(Space.m)
+                .insetCodeWell(fallbackRadius: Radius.field)
+                .disabled(compare.isRunning)
+                .accessibilityIdentifier(AccessibilityID.comparePromptField)
+
+            controls
+            Hairline()
+            if compare.rows.isEmpty {
+                VStack(spacing: Space.xs) {
+                    Spacer()
+                    Text("Runs selected harnesses sequentially against \(app.selectedModel?.alias ?? "the active model") in an isolated read-only sandbox.")
+                        .font(.callout)
+                        .foregroundStyle(Palette.text2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                resultColumns("Runner", "Protocol", "First output", "Total", "Tools", "Status")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Palette.text2)
+                    .padding(.horizontal, Space.s)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(compare.rows) { row in
+                            resultRow(row)
+                            Hairline()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(Space.xl)
+        .frame(width: 760, height: 560, alignment: .topLeading)
+        .background(Palette.surface)
+        .foregroundStyle(Palette.text)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.compareSheet)
+        .onChange(of: prompt) { if !compare.isRunning { compare.clear() } }
+        .onChange(of: workspace) { if !compare.isRunning { compare.clear() } }
+        .onChange(of: selection) { if !compare.isRunning { compare.clear() } }
+        .onChange(of: app.selectedModel?.id) { compare.clear(); dismiss() }
+        .onChange(of: app.endpointGeneration) { compare.clear(); dismiss() }
+        .onDisappear { compare.stop() }
+    }
+
+    private var controls: some View {
+        HStack(spacing: Space.xs) {
+            ForEach(ChatHarness.allCases) { harness in
+                let installed = !harness.isCLI || pm.installedHarnesses[harness] != nil
+                let selected = installed && selection.contains(harness)
+                Button {
+                    if selected { selection.remove(harness) } else { selection.insert(harness) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: selected ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(selected ? Palette.text : Palette.text3)
+                        Text(harness.label)
+                            .font(.caption.weight(selected ? .medium : .regular))
+                            .foregroundStyle(selected ? Palette.text : installed ? Palette.text2 : Palette.text3)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(selected ? Palette.cardElevated : Palette.fill.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? Palette.text3.opacity(0.55) : Palette.hairline.opacity(0.75), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .disabled(!installed || compare.isRunning)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(installed ? harness.protocolLabel : "Install: " + (harness.installHint ?? harness.label))
+            }
+            Spacer(minLength: Space.s)
+            Menu {
+                Button("Scratch") { workspace = nil }
+                Button("Choose Read-Only Folder…") {
+                    if let path = PlaygroundModel.pickWorkspace(current: workspace) { workspace = path }
+                }
+            } label: {
+                let name = workspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Scratch"
+                (Text(Image(systemName: "folder")) + Text(" ") + Text(name) + Text(" ") + Text(Image(systemName: "chevron.down")))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Palette.text2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Palette.fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(maxWidth: 150)
+            .help(workspace ?? "Isolated scratch folder")
+            .disabled(compare.isRunning)
+
+            Button(compare.isStopping ? "Stopping…" : compare.isRunning ? "Stop" : "Run Comparison") {
+                if compare.isRunning {
+                    compare.stop()
+                } else {
+                    expanded = nil
+                    compare.run(app: app, prompt: prompt, selection: selection, workspace: workspace)
+                }
+            }
+            .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+            .disabled(compare.isRunning ? compare.isStopping : !canRun)
+            .accessibilityIdentifier(AccessibilityID.compareRunButton)
+        }
+    }
+
+    private var canRun: Bool {
+        app.phase.isRunning && app.selectedModel?.loaded == true && !pm.chatBusy
+            && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && selection.contains { !$0.isCLI || pm.installedHarnesses[$0] != nil }
+    }
+
+    private func resultColumns(_ runner: String, _ wire: String, _ first: String, _ total: String,
+                               _ tools: String, _ status: String) -> some View {
+        HStack(spacing: Space.s) {
+            Text(runner).frame(width: 90, alignment: .leading)
+            Text(wire).frame(maxWidth: .infinity, alignment: .leading)
+            Text(first).frame(width: 66, alignment: .trailing)
+            Text(total).frame(width: 66, alignment: .trailing)
+            Text(tools).frame(width: 42, alignment: .trailing)
+            Text(status).frame(width: 72, alignment: .trailing)
+        }
+    }
+
+    @ViewBuilder
+    private func resultRow(_ row: HarnessCompareRow) -> some View {
+        let snap = row.snapshot
+        let isExpanded = expanded == row.harness
+        let statusTint: Color = switch row.status {
+        case .done: Palette.live
+        case .failed: Palette.Status.bad
+        case .running: Palette.compute
+        case .queued, .stopped: Palette.text3
+        }
+        Button {
+            expanded = isExpanded ? nil : row.harness
+        } label: {
+            HStack(spacing: Space.s) {
+                HStack(spacing: 5) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(row.status == .queued ? Palette.text3.opacity(0.4) : Palette.text3)
+                        .frame(width: 10)
+                    Text(row.harness.label)
+                        .fontWeight(.medium)
+                        .foregroundStyle(Palette.text)
+                }
+                .frame(width: 90, alignment: .leading)
+                Text(row.harness.protocolLabel)
+                    .foregroundStyle(Palette.text2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(seconds(snap.firstOutput))
+                    .foregroundStyle(Palette.text2)
+                    .frame(width: 66, alignment: .trailing)
+                Text(seconds(snap.elapsed > 0 ? snap.elapsed : nil))
+                    .foregroundStyle(Palette.text)
+                    .frame(width: 66, alignment: .trailing)
+                Text(String(snap.toolCalls.count + row.directTools.count))
+                    .foregroundStyle(Palette.text2)
+                    .frame(width: 42, alignment: .trailing)
+                HStack(spacing: 4) {
+                    if row.status == .running {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(row.status.rawValue)
+                        .foregroundStyle(statusTint)
+                }
+                .frame(width: 72, alignment: .trailing)
+            }
+            .font(Typo.monoCaption.monospacedDigit())
+            .padding(Space.s)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(row.status == .queued)
+        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+
+        if isExpanded {
+            VStack(alignment: .leading, spacing: Space.s) {
+                Text(snap.content.isEmpty ? (row.status == .running ? "Waiting for reply…" : "No reply text.") : snap.content)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                if !snap.reasoning.isEmpty {
+                    DisclosureGroup("Thinking") {
+                        Text(snap.reasoning)
+                            .font(Typo.monoCaption)
+                            .foregroundStyle(Palette.text2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Palette.text2)
+                }
+                ForEach(snap.toolCalls) { tool in HarnessToolCard(tool: tool) }
+                ForEach(row.directTools, id: \.id) { tool in
+                    Text("\(tool.name) · Requested").font(Typo.monoCaption)
+                }
+                if row.status == .failed {
+                    Text(snap.terminalError ?? "Process exited with code \(snap.exitCode ?? 0)")
+                        .foregroundStyle(Palette.Status.bad)
+                    let diagnostics = (snap.diagnostics + [snap.stderrTail]).filter { !$0.isEmpty }.joined(separator: "\n")
+                    if !diagnostics.isEmpty {
+                        Text(diagnostics).font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                    }
+                }
+            }
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Space.m)
+            .background(Palette.cardFill)
+        }
+    }
+
+    private func seconds(_ value: Double?) -> String {
+        value.map { String(format: "%.2f s", $0) } ?? "—"
     }
 }
 
@@ -1535,7 +2003,7 @@ private struct FloatingComposer: View {
     var body: some View {
         @Bindable var pm = app.playground
         let model = app.selectedModel
-        let busy = pm.isStreaming || pm.isPreflighting || pm.isLoadingModel || pm.isStopping
+        let busy = pm.chatBusy || pm.comparison.isRunning
         let canSend = !pm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model != nil && !busy
         let coldStart = (model != nil && model?.loaded == false)
 
@@ -1656,7 +2124,11 @@ private struct FloatingComposer: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help("Working directory for \(pm.selectedHarness.label) (read-only tools)")
+                        .help({
+                            let turns = pm.visibleSessionTurns(app: app)
+                            let label = "Working directory for \(pm.selectedHarness.label) (read-only tools)"
+                            return turns > 0 ? "\(label) · \(turns) \(turns == 1 ? "turn" : "turns")" : label
+                        }())
                     }
 
                     Spacer()
@@ -1789,7 +2261,19 @@ private struct RequestOptionsPopover: View {
             }
 
             if pm.selectedHarness.isCLI {
-                Text("Runs \(pm.selectedHarness.label) as a fresh isolated session against your local oMLX server (\(pm.selectedHarness.protocolLabel)) with read-only tools. Your cloud credentials and user configs are never modified.")
+                let turns = pm.visibleSessionTurns(app: app)
+                HStack(spacing: Space.s) {
+                    Text(turns > 0 ? "Continuing session · \(turns) \(turns == 1 ? "turn" : "turns")" : "New isolated session")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Palette.text)
+                    Spacer()
+                    if turns > 0 {
+                        Button("Reset Session") { pm.resetHarnessSession() }
+                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                            .disabled(pm.chatBusy)
+                    }
+                }
+                Text("Runs \(pm.selectedHarness.label) in a private temp session against local oMLX (\(pm.selectedHarness.protocolLabel)) with read-only tools. Your cloud credentials and user configs are never modified.")
                     .font(.caption)
                     .foregroundStyle(Palette.text2)
             } else {

@@ -124,13 +124,17 @@ final class TweaksModel {
                 return
             }
 
+            let reloadDeferred = response["reload_deferred"]?.bool == true
+            var stillDeferred = false
             if (shouldReload || shouldColdLoad) && response["auto_reloaded"]?.bool != true {
-                applyStatus = shouldReload ? "Reloading \(model.alias)…" : "Loading \(model.alias)…"
+                applyStatus = reloadDeferred ? "Waiting for active requests to finish…" : (shouldReload ? "Reloading \(model.alias)…" : "Loading \(model.alias)…")
                 do {
-                    if shouldReload && response["auto_unloaded"]?.bool != true {
-                        _ = try await app.client.unload(targetID)
+                    if reloadDeferred {
+                        try await app.waitForModelUnloaded(targetID, generation: startGen, issueUnload: false)
                         guard app.endpointGeneration == startGen else { return }
-                        try await Task.sleep(for: .milliseconds(600))
+                        applyStatus = "Reloading \(model.alias)…"
+                    } else if shouldReload && response["auto_unloaded"]?.bool != true {
+                        try await app.unloadAndWait(targetID, generation: startGen)
                         guard app.endpointGeneration == startGen else { return }
                     }
                     _ = try await app.client.load(targetID)
@@ -138,20 +142,28 @@ final class TweaksModel {
                     guard app.endpointGeneration == startGen else { return }
                     await t.refreshModels()
                     guard app.endpointGeneration == startGen else { return }
-                    let operation = shouldReload ? "reload" : "load"
-                    app.toasts.show("Saved settings, but \(operation) failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
-                    return
+                    if reloadDeferred {
+                        stillDeferred = true
+                    } else {
+                        let operation = shouldReload ? "reload" : "load"
+                        app.toasts.show("Saved settings, but \(operation) failed: \(error.localizedDescription)", kind: .warning, duration: .seconds(6))
+                        return
+                    }
                 }
             }
 
             guard app.endpointGeneration == startGen else { return }
             await t.refreshModels()
             guard app.endpointGeneration == startGen else { return }
-            app.toasts.show("Applied to \(model.alias): \(diffSummary)", kind: .success)
+            if stillDeferred {
+                app.toasts.show("Saved settings for \(model.alias); reload deferred while active requests finish.", kind: .info)
+            } else {
+                app.toasts.show("Applied to \(model.alias): \(diffSummary)", kind: .success)
+            }
             if affectsHarnessCatalog {
                 app.scheduleHarnessSyncIfNeeded(reason: "updated \(model.alias) metadata")
             }
-            if runSpeedCheckAfter {
+            if runSpeedCheckAfter && !stillDeferred {
                 app.showModelSettings = false
                 app.runSpeedCheck(model: targetID, summary: diffSummary)
             } else if closeAfter && boundModelID == targetID && !isDirty {
@@ -667,6 +679,8 @@ private struct ContextMemorySection: View {
                     }
                 ), in: 0...Double(detents.count - 1), step: 1)
                 .tint(Palette.compute)
+                .accessibilityLabel("Context Window")
+                .accessibilityIdentifier("alloy.tweaks.contextWindow")
                 Text(Fmt.context(ctx))
                     .font(Typo.monoSmall.weight(.semibold).monospacedDigit())
                     .foregroundStyle(Palette.text)
@@ -924,6 +938,8 @@ private struct ChangeBar: View {
         .padding(.vertical, Space.m)
         .frame(maxWidth: 740)
         .chromeGlass(RoundedRectangle(cornerRadius: Radius.bar, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("alloy.tweaks.changeBar")
     }
 }
 

@@ -62,6 +62,7 @@ struct AlloyApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var app: AppModel?
+    private var terminationPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // `swift run` launches a bare executable; make it a regular foreground app with a Dock icon.
@@ -72,6 +73,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationPending { return .terminateLater }
+        guard let app, app.needsAsyncShutdown else { return .terminateNow }
+        terminationPending = true
+        Task { @MainActor in
+            defer { sender.reply(toApplicationShouldTerminate: true) }
+            await app.shutdownAsync(timeout: .seconds(3.5))
+        }
+        return .terminateLater
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         app?.shutdown()

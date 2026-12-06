@@ -195,6 +195,171 @@ struct HarnessRunnerTests {
         }
     }
 
+    @Test(arguments: [ChatHarness.pi, .codex, .opencode, .claude])
+    func sessionLaunchPlans(_ harness: ChatHarness) throws {
+        let directory = "/private/tmp/Alloy Session"
+        let id = "eaf91835-3054-4c45-b39b-4e4b39676822"
+        let first = try Self.build(harness, session: HarnessSessionConfig(
+            sessionDirectory: directory, sessionID: id, isResume: false
+        ))
+        let resumed = try Self.build(harness, session: HarnessSessionConfig(
+            sessionDirectory: directory, sessionID: id, isResume: true
+        ))
+        let fallback = try Self.build(harness, session: HarnessSessionConfig(
+            sessionDirectory: directory, sessionID: "", isResume: true
+        ))
+        let ephemeral = try Self.build(harness)
+        #expect(ephemeral.sessionDirectory == nil)
+
+        for plan in [first, resumed, fallback] {
+            #expect(plan.sessionDirectory == directory)
+            #expect(plan.runDirectory == Self.runDirectory)
+            #expect(plan.promptStdin == Data(Self.prompt.utf8))
+            #expect(plan.environment["OMLX_API_KEY"] == Self.apiKey)
+            #expect(!plan.arguments.contains { $0.contains(Self.apiKey) || $0.contains(Self.prompt) })
+            #expect(plan.filesToWrite.keys.allSatisfy { $0.hasPrefix(Self.runDirectory + "/") })
+            #expect(!plan.filesToWrite.values.contains { String(decoding: $0, as: UTF8.self).contains(Self.apiKey) })
+            #expect(!plan.environment.values.contains { $0.hasPrefix("/Users/example/") })
+        }
+
+        switch harness {
+        case .pi:
+            let args = ["--session-dir", directory + "/pi-sessions", "--session-id", id]
+            var expected = ephemeral.arguments
+            let index = try #require(expected.firstIndex(of: "--no-session"))
+            expected.replaceSubrange(index...index, with: args)
+            #expect(first.arguments == expected)
+            #expect(resumed.arguments == expected)
+            #expect(!fallback.arguments.contains("--session-id"))
+            #expect(fallback.arguments.contains(directory + "/pi-sessions"))
+            #expect(first.environment == ephemeral.environment)
+        case .codex:
+            #expect(first.arguments == ephemeral.arguments.filter { $0 != "--ephemeral" })
+            #expect(resumed.arguments == [
+                "exec", "resume", "--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+                "-m", "qwen4-fixture", "-c", #"approval_policy="never""#, "-c", #"sandbox_mode="read-only""#,
+                "-c", #"web_search="disabled""#, "-c", #"shell_environment_policy.inherit="none""#,
+                "-c", #"model_provider="omlx""#, "-c", #"model_providers.omlx.name="oMLX""#,
+                "-c", #"model_providers.omlx.base_url="http://127.0.0.1:8000/prefix/v1""#,
+                "-c", #"model_providers.omlx.env_key="OMLX_API_KEY""#,
+                "-c", #"model_providers.omlx.wire_api="responses""#,
+                "-c", "model_providers.omlx.requires_openai_auth=false",
+                "-c", "model_context_window=32768", id, "-",
+            ])
+            #expect(fallback.arguments.suffix(2) == ["--last", "-"])
+            #expect(resumed.workingDirectory == Self.project)
+            #expect(first.environment["CODEX_HOME"] == directory + "/codex")
+            #expect(resumed.environment == first.environment)
+        case .opencode:
+            #expect(first.arguments == ephemeral.arguments)
+            #expect(resumed.arguments == first.arguments + ["--session", id])
+            #expect(fallback.arguments == first.arguments + ["--continue"])
+            #expect(first.environment["XDG_DATA_HOME"] == directory + "/xdg/data")
+            #expect(first.environment["XDG_STATE_HOME"] == directory + "/xdg/state")
+            #expect(first.environment["XDG_CACHE_HOME"] == ephemeral.environment["XDG_CACHE_HOME"])
+            #expect(first.environment["OPENCODE_CONFIG_CONTENT"] == ephemeral.environment["OPENCODE_CONFIG_CONTENT"])
+            #expect(resumed.environment == first.environment)
+            let cached = try Self.build(harness, cache: "/private/tmp/AlloyCache", session: HarnessSessionConfig(
+                sessionDirectory: directory, sessionID: id, isResume: true
+            ))
+            #expect(cached.environment["XDG_CACHE_HOME"] == "/private/tmp/AlloyCache")
+        case .claude:
+            let shared = ephemeral.arguments.filter { $0 != "--no-session-persistence" }
+            #expect(first.arguments == shared + ["--session-id", id])
+            #expect(resumed.arguments == shared + ["--resume", id])
+            #expect(fallback.arguments == shared + ["--continue"])
+            #expect(first.environment["CLAUDE_CONFIG_DIR"] == directory + "/claude")
+            #expect(first.environment["HOME"] == directory + "/home")
+            #expect(resumed.environment == first.environment)
+            let invalidUUID = try Self.build(harness, session: HarnessSessionConfig(
+                sessionDirectory: directory, sessionID: "not-a-uuid", isResume: false
+            ))
+            #expect(invalidUUID.arguments == shared)
+        case .direct:
+            Issue.record("Direct does not launch a CLI")
+        }
+    }
+
+    @Test func sessionPlanValidatesPathsAndUsesStableWorkspace() throws {
+        let relative = HarnessSessionConfig(sessionDirectory: "relative-session", sessionID: nil, isResume: false)
+        #expect(throws: (any Error).self) { try Self.build(.pi, session: relative) }
+        let directory = "/private/tmp/Alloy Session"
+        let invalidID = HarnessSessionConfig(sessionDirectory: directory, sessionID: "--last", isResume: true)
+        #expect(throws: (any Error).self) { try Self.build(.codex, session: invalidID) }
+        let session = HarnessSessionConfig(sessionDirectory: directory, sessionID: nil, isResume: false)
+        let workspace = directory + "/work"
+        for harness in [ChatHarness.pi, .codex, .claude] {
+            #expect(try Self.build(harness, cwd: nil, session: session).workingDirectory == workspace)
+        }
+        let openCode = try Self.build(.opencode, cwd: nil, session: session)
+        #expect(openCode.workingDirectory == Self.runDirectory + "/work")
+        #expect(openCode.arguments.contains(workspace))
+    }
+
+    @Test func extractsSessionIDsFromJSONL() {
+        let fixtures: [(ChatHarness, String)] = [
+            (.pi, #"{"type":"session_start","session_id":"fixture-session"}"#),
+            (.pi, #"{"type":"agent_start","sessionId":"fixture-session"}"#),
+            (.pi, #"{"type":"session","id":"fixture-session"}"#),
+            (.codex, #"{"type":"thread.started","thread_id":"fixture-session"}"#),
+            (.codex, #"{"type":"turn.started","session_id":"fixture-session"}"#),
+            (.opencode, #"{"type":"step_start","sessionID":"fixture-session"}"#),
+            (.opencode, #"{"type":"step_start","part":{"sessionID":"fixture-session"}}"#),
+            (.claude, #"{"type":"system","subtype":"init","session_id":"fixture-session"}"#),
+        ]
+        for (harness, event) in fixtures {
+            var reducer = HarnessEventReducer(harness: harness)
+            #expect(reducer.snapshot().sessionID == nil)
+            Self.consume(&reducer, [event, #"{"type":"ignored"}"#])
+            #expect(reducer.snapshot().sessionID == "fixture-session", "\(harness.label) \(event)")
+        }
+    }
+
+    @Test func sessionHandleLifecycle() throws {
+        let handle = HarnessSessionHandle(harness: .pi, modelID: Self.model.id, workingDirectory: Self.project,
+                                          endpointGeneration: 4)
+        defer { handle.cleanup() }
+        let first = handle.nextConfig()
+        let root = URL(fileURLWithPath: first.sessionDirectory, isDirectory: true)
+        #expect(root.deletingLastPathComponent().path == FileManager.default.temporaryDirectory.path)
+        #expect(root.lastPathComponent.hasPrefix("alloy-harness-session-"))
+        let permissions = try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int
+        #expect(permissions == 0o700)
+        #expect(!first.isResume)
+        #expect(handle.turnCount == 0)
+        #expect(first.sessionID == handle.sessionID)
+        #expect(UUID(uuidString: handle.sessionID) != nil)
+        #expect(handle.matches(harness: .pi, modelID: Self.model.id, workingDirectory: Self.project, endpointGeneration: 4))
+        #expect(!handle.matches(harness: .claude, modelID: Self.model.id, workingDirectory: Self.project, endpointGeneration: 4))
+        #expect(!handle.matches(harness: .pi, modelID: "different", workingDirectory: Self.project, endpointGeneration: 4))
+        #expect(!handle.matches(harness: .pi, modelID: Self.model.id, workingDirectory: nil, endpointGeneration: 4))
+        #expect(!handle.matches(harness: .pi, modelID: Self.model.id, workingDirectory: Self.project, endpointGeneration: 5))
+
+        handle.recordCompletedTurn(snapshotSessionID: "reported-id")
+        #expect(handle.nextConfig() == HarnessSessionConfig(
+            sessionDirectory: first.sessionDirectory, sessionID: "reported-id", isResume: true
+        ))
+        handle.recordCompletedTurn(snapshotSessionID: nil)
+        #expect(handle.sessionID == "reported-id")
+        #expect(handle.turnCount == 2)
+        handle.cleanup()
+        handle.cleanup()
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+        #expect(!handle.matches(harness: .pi, modelID: Self.model.id, workingDirectory: Self.project, endpointGeneration: 4))
+        handle.recordCompletedTurn(snapshotSessionID: "late")
+        #expect(handle.turnCount == 2)
+
+        var codex: HarnessSessionHandle? = HarnessSessionHandle(
+            harness: .codex, modelID: Self.model.id, workingDirectory: nil, endpointGeneration: 4
+        )
+        let unassigned = try #require(codex?.nextConfig())
+        #expect(unassigned.sessionID == nil)
+        #expect(unassigned.sessionDirectory != root.path)
+        #expect(FileManager.default.fileExists(atPath: unassigned.sessionDirectory))
+        codex = nil
+        #expect(!FileManager.default.fileExists(atPath: unassigned.sessionDirectory))
+    }
+
     @Test(arguments: ["file:///tmp/server", "http://user:password@localhost", "http://localhost?token=hidden", "https://localhost/#token"])
     func rejectsUnsupportedBaseURL(_ url: String) throws {
         let baseURL = try #require(URL(string: url))
@@ -457,15 +622,71 @@ struct HarnessRunnerTests {
         let plan = Self.fixturePlan(run: run, script: #"""
             use JSON::PP 'encode_json';
             my $key = $ENV{OMLX_API_KEY};
+            print encode_json({type => "thread.started", thread_id => $key}), "\n";
             print encode_json({type => "turn.failed", error => {message => "Rejected $key"}}), "\n";
             print STDERR "Auth $key\n";
             """#)
         let result = await HarnessRunner.run(plan: plan)
         #expect(result.finished)
         #expect(result.exitCode == 0)
+        #expect(result.sessionID == nil)
         #expect(result.terminalError == "Rejected [redacted]")
         #expect(result.diagnostics == ["Rejected [redacted]"])
         #expect(result.stderrTail == "Auth [redacted]\n")
+        #expect(!FileManager.default.fileExists(atPath: run))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func subprocessKeepsPrivateSessionAcrossRuns() async throws {
+        let handle = HarnessSessionHandle(harness: .codex, modelID: Self.model.id, workingDirectory: nil,
+                                          endpointGeneration: 0)
+        defer { handle.cleanup() }
+        let root = handle.sessionDirectory
+        let marker = root + "/codex/marker"
+        let script = #"""
+            my $root = $ENV{CODEX_HOME} . "/..";
+            for my $dir (qw(pi-sessions codex xdg xdg/data xdg/state claude home work)) {
+                my @mode = lstat("$root/$dir");
+                die "session directory $dir missing or not private" unless -d _ && ($mode[2] & 0777) == 0700;
+            }
+            my $marker = "$ENV{CODEX_HOME}/marker";
+            my $mode = -e $marker ? "resumed" : "created";
+            open(my $file, '>>', $marker) or die $!;
+            print $file "$mode\n";
+            close $file;
+            print '{"type":"thread.started","thread_id":"fixture-thread"}', "\n";
+            """#
+        for expected in ["created\n", "created\nresumed\n"] {
+            let run = Self.freshRunDirectory()
+            let result = await HarnessRunner.run(plan: Self.fixturePlan(run: run, script: script, sessionDirectory: root))
+            #expect(result.terminalError == nil, "\(result.stderrTail)")
+            #expect(result.sessionID == "fixture-thread")
+            #expect(!FileManager.default.fileExists(atPath: run))
+            #expect(try String(contentsOfFile: marker, encoding: .utf8) == expected)
+        }
+        handle.cleanup()
+        #expect(!FileManager.default.fileExists(atPath: root))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func subprocessRejectsOverlappingPathsAndSymlinkedSessionStorage() async throws {
+        let handle = HarnessSessionHandle(harness: .codex, modelID: Self.model.id, workingDirectory: nil,
+                                          endpointGeneration: 0)
+        defer { handle.cleanup() }
+        let root = handle.sessionDirectory
+        let overlapping = await HarnessRunner.run(plan: Self.fixturePlan(run: root, script: "", sessionDirectory: root))
+        #expect(overlapping.terminalError?.contains("requires its own temporary directory") == true)
+        #expect(FileManager.default.fileExists(atPath: root))
+
+        let target = Self.freshRunDirectory()
+        try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(atPath: target) }
+        try FileManager.default.createSymbolicLink(atPath: root + "/xdg", withDestinationPath: target)
+        let run = Self.freshRunDirectory()
+        let symlinked = await HarnessRunner.run(plan: Self.fixturePlan(run: run, script: "", sessionDirectory: root))
+        #expect(symlinked.terminalError?.contains("must be private and owned") == true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: target).isEmpty)
         #expect(!FileManager.default.fileExists(atPath: run))
     }
 
@@ -596,12 +817,13 @@ struct HarnessRunnerTests {
     private static func build(
         _ harness: ChatHarness, model: ModelEntry = model, key: String? = apiKey,
         url: URL = URL(string: "http://127.0.0.1:8000/prefix/v1/")!,
-        thinking: String? = "high", cwd: String? = project
+        thinking: String? = "high", cwd: String? = project,
+        cache: String? = nil, session: HarnessSessionConfig? = nil
     ) throws -> HarnessLaunchPlan {
         try HarnessLaunchPlan.build(
             harness: harness, executable: "/opt/homebrew/bin/" + harness.rawValue, model: model,
             baseURL: url, apiKey: key, prompt: prompt, workingDirectory: cwd,
-            runDirectory: runDirectory, thinkingLevel: thinking,
+            runDirectory: runDirectory, thinkingLevel: thinking, opencodeCacheDirectory: cache, session: session,
             baseEnvironment: [
                 "PATH": "/opt/homebrew/bin:/bin", "USER": "example", "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8",
                 "HOME": "/Users/example", "TMPDIR": "/Users/example/tmp", "XDG_CONFIG_HOME": "/Users/example/config",
@@ -652,9 +874,69 @@ struct HarnessRunnerTests {
         }
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["ALLOY_LIVE_MULTITURN_TEST"] == "1"),
+          .timeLimit(.minutes(10)))
+    func liveMultiTurnAndToolCallAgainstLocalOMLX() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let baseURL = try #require(URL(string: environment["OMLX_BASE_URL"] ?? "http://127.0.0.1:8000"))
+        let modelID = environment["ALLOY_LIVE_MODEL"] ?? "inkling-2-mini-oq4e-mtp"
+        let apiKey = environment["OMLX_API_KEY"]
+        let models = try await OMLXClient(baseURL: baseURL, apiKey: apiKey).models()
+        let model = try #require(models.first { $0.id == modelID }, "Model \(modelID) not found on \(baseURL)")
+        let baseEnv = await ShellEnvironment.shared.environment()
+        let workspace = URL(fileURLWithPath: Self.freshRunDirectory(), isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false,
+                                                 attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let filename = "verification-token.txt"
+        let file = workspace.appendingPathComponent(filename)
+        for harness in [ChatHarness.pi, .codex, .opencode, .claude] {
+            guard let exe = await HarnessRunner.resolveExecutable(for: harness) else {
+                Issue.record("Missing executable for \(harness.label)")
+                continue
+            }
+            let recallToken = "RECALL_\(UUID().uuidString)"
+            let fileToken = "FILE_\(UUID().uuidString)"
+            try fileToken.write(to: file, atomically: true, encoding: .utf8)
+            let handle = HarnessSessionHandle(harness: harness, modelID: model.id, workingDirectory: workspace.path,
+                                              endpointGeneration: 0)
+            defer { handle.cleanup() }
+
+            func run(_ prompt: String) async throws -> HarnessRunSnapshot {
+                let plan = try HarnessLaunchPlan.build(
+                    harness: harness, executable: exe, model: model, baseURL: baseURL, apiKey: apiKey,
+                    prompt: prompt, workingDirectory: workspace.path, runDirectory: Self.freshRunDirectory(),
+                    thinkingLevel: "off", session: handle.nextConfig(), baseEnvironment: baseEnv
+                )
+                return await HarnessRunner.run(plan: plan)
+            }
+
+            let first = try await run("Remember this token for my next message: \(recallToken). Reply only with ACK.")
+            let firstContext = "\(harness.label) turn 1: \(first.terminalError ?? "") \(first.stderrTail.prefix(400))"
+            #expect(first.exitCode == 0 && first.terminalError == nil, "\(firstContext)")
+            guard first.exitCode == 0, first.terminalError == nil else { continue }
+            #expect(first.content.contains("ACK"), "\(harness.label) did not acknowledge turn 1")
+            handle.recordCompletedTurn(snapshotSessionID: first.sessionID)
+
+            let second = try await run("""
+                Retrieve the token I asked you to remember in my previous message. Use a read-only tool now to read
+                \(filename) in the current directory. Reply with the remembered token and the file's contents.
+                """)
+            let secondContext = "\(harness.label) turn 2: \(second.terminalError ?? "") \(second.stderrTail.prefix(400))"
+            #expect(second.exitCode == 0 && second.terminalError == nil, "\(secondContext)")
+            #expect(second.content.contains(recallToken), "\(harness.label) did not recall turn 1")
+            #expect(second.content.contains(fileToken), "\(harness.label) did not return the file token")
+            #expect(second.toolCalls.contains {
+                $0.status == .completed && $0.arguments.contains(filename) && $0.output?.contains(fileToken) == true
+            }, "\(harness.label) did not finish a file-read tool call")
+            #expect(try String(contentsOf: file, encoding: .utf8) == fileToken)
+        }
+    }
+
     private static func fixturePlan(
         run: String, prompt: String = "", script: String,
-        executable: String = "/usr/bin/perl", files: [String: Data] = [:]
+        executable: String = "/usr/bin/perl", files: [String: Data] = [:], sessionDirectory: String? = nil
     ) -> HarnessLaunchPlan {
         HarnessLaunchPlan(
             harness: .codex, executable: executable, arguments: ["-e", script],
@@ -662,10 +944,10 @@ struct HarnessRunnerTests {
                 "PATH": "/usr/bin:/bin", "HOME": run + "/home", "TMPDIR": run + "/tmp",
                 "XDG_CONFIG_HOME": run + "/xdg/config", "XDG_DATA_HOME": run + "/xdg/data",
                 "XDG_CACHE_HOME": run + "/xdg/cache", "XDG_STATE_HOME": run + "/xdg/state",
-                "CODEX_HOME": run + "/codex", "OMLX_API_KEY": apiKey,
+                "CODEX_HOME": (sessionDirectory ?? run) + "/codex", "OMLX_API_KEY": apiKey,
             ],
             workingDirectory: run + "/work", runDirectory: run,
-            filesToWrite: files, promptStdin: Data(prompt.utf8)
+            filesToWrite: files, promptStdin: Data(prompt.utf8), sessionDirectory: sessionDirectory
         )
     }
 }

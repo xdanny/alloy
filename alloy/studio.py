@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import fcntl
+import hashlib
 import importlib
 import inspect
 import json
@@ -183,8 +185,7 @@ def compute_hardware_serve_defaults() -> dict[str, Any]:
     }
 
 
-def _atomic_write_with_backup(path: Path, content: str, *, dry_run: bool) -> dict[str, Any]:
-    before = path.read_text(encoding="utf-8") if path.is_file() else None
+def _atomic_write_with_backup(path: Path, before: str | None, content: str, *, dry_run: bool) -> dict[str, Any]:
     pre_backup = Path(f"{path}.pre-alloy.bak")
     rolling_backup = Path(f"{path}.alloy.bak")
     backup: str | None = None
@@ -215,6 +216,96 @@ def _atomic_write_with_backup(path: Path, content: str, *, dry_run: bool) -> dic
         "pre_backup": str(pre_backup) if pre_backup.exists() else None,
         "changed": before != content,
     }
+
+
+class ConfigurationPreviewChanged(ValueError):
+    def __init__(self) -> None:
+        super().__init__("Configuration or catalog changed since preview — review changes again.")
+
+
+def _config_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+class _ConfigurationPlan:
+    def __init__(self, *, dry_run: bool, expected_hash: str | None) -> None:
+        self.dry_run = dry_run
+        self.expected_hash = None if dry_run else expected_hash
+        self.snapshots: dict[Path, tuple[Path, str | None]] = {}
+        self.writes: dict[Path, str] = {}
+        self.managed_ids: list[tuple[str, list[str], Path]] = []
+
+    def read(self, path: Path) -> str | None:
+        if path not in self.snapshots:
+            canonical_path = path.resolve()
+            try:
+                raw = _config_bytes(canonical_path)
+                self.snapshots[path] = (canonical_path, raw.decode("utf-8") if raw is not None else None)
+            except UnicodeDecodeError as exc:
+                if self.expected_hash is not None:
+                    raise ConfigurationPreviewChanged() from exc
+                raise
+        return self.snapshots[path][1]
+
+    def read_json(self, path: Path) -> dict[str, Any]:
+        before = self.read(path)
+        if before is None:
+            return {}
+        try:
+            data = json.loads(before)
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected a JSON object in {path}")
+            return data
+        except ValueError as exc:
+            if self.expected_hash is not None:
+                raise ConfigurationPreviewChanged() from exc
+            raise
+
+    def write(self, path: Path, content: str) -> None:
+        self.read(path)
+        self.writes[path] = content
+
+    def finish(self, result: dict[str, Any]) -> dict[str, Any]:
+        # Use the same snapshots for generating, previewing and validating the writes.
+        entries = [
+            (str(self.snapshots[path][0]), self.snapshots[path][1], content)
+            for path, content in self.writes.items()
+        ]
+        entries.sort(key=lambda entry: entry[0])
+        preview_hash = hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+        lock_file = None
+        try:
+            if not self.dry_run:
+                state_key = hashlib.sha256(str(_sync_state_path().resolve()).encode("utf-8")).hexdigest()[:12]
+                lock_path = Path(tempfile.gettempdir()) / f"alloy-config-{state_key}.lock"
+                lock_file = lock_path.open("a+")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if self.expected_hash is not None:
+                if preview_hash != self.expected_hash:
+                    raise ConfigurationPreviewChanged()
+                for path in self.writes:
+                    canonical_path, before = self.snapshots[path]
+                    expected_bytes = before.encode("utf-8") if before is not None else None
+                    if path.resolve() != canonical_path or _config_bytes(canonical_path) != expected_bytes:
+                        raise ConfigurationPreviewChanged()
+            writes = [
+                _atomic_write_with_backup(path, self.snapshots[path][1], content, dry_run=self.dry_run)
+                for path, content in self.writes.items()
+            ]
+            if not self.dry_run:
+                for client, models, path in self.managed_ids:
+                    _record_managed_ids(client, models, target_path=path)
+            return {**result, "dry_run": self.dry_run, "preview_hash": preview_hash, "writes": writes}
+        finally:
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_file.close()
 
 
 NON_CHAT_MODEL_TYPES = {
@@ -644,24 +735,25 @@ def configure_t3(
     driver: str = "pi",
     enabled: bool = True,
     dry_run: bool = False,
+    expected_hash: str | None = None,
+    _plan: _ConfigurationPlan | None = None,
 ) -> dict[str, Any]:
     """Safely enable or disable a provider instance (default `pi`) in ~/.t3/userdata/settings.json."""
     t3_settings = Path(os.getenv("T3_SETTINGS_PATH", "~/.t3/userdata/settings.json")).expanduser()
-    existing_t3 = _read_json(t3_settings) if t3_settings.is_file() else {}
-    updated_t3 = json.loads(json.dumps(existing_t3))
+    plan = _plan or _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
+    updated_t3 = plan.read_json(t3_settings)
     # Preserve existing fields (such as usageAccess, customModels) on providerInstances[driver]
     existing_inst = dict(updated_t3.get("providerInstances", {}).get(driver, {}))
     existing_inst["driver"] = driver
     existing_inst["enabled"] = bool(enabled)
     updated_t3.setdefault("providerInstances", {})[driver] = existing_inst
-    write_info = _atomic_write_with_backup(t3_settings, json.dumps(updated_t3, indent=2) + "\n", dry_run=dry_run)
-    return {
+    plan.write(t3_settings, json.dumps(updated_t3, indent=2) + "\n")
+    result = {
         "client": "t3",
         "driver": driver,
         "enabled": bool(enabled),
-        "dry_run": dry_run,
-        "writes": [write_info],
     }
+    return result if _plan is not None else plan.finish(result)
 
 
 def configure_pi(
@@ -674,14 +766,16 @@ def configure_pi(
     make_default: bool = False,
     dry_run: bool = False,
     discovered_models: list[dict[str, Any]] | None = None,
+    expected_hash: str | None = None,
+    _plan: _ConfigurationPlan | None = None,
 ) -> dict[str, Any]:
     """Safely sync live local oMLX models into ~/.pi/agent/{models,settings}.json without clobbering user entries."""
     agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
     _, openai_url, _ = _normalize_urls(base_url)
+    plan = _plan or _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
 
     models_path = agent_dir / "models.json"
-    existing_models = _read_json(models_path) if models_path.is_file() else {}
-    updated_models = json.loads(json.dumps(existing_models))
+    updated_models = plan.read_json(models_path)
     existing_omlx = updated_models.get("providers", {}).get("omlx", {})
     existing_list = [m for m in existing_omlx.get("models", []) if isinstance(m, dict) and "id" in m]
 
@@ -717,7 +811,7 @@ def configure_pi(
     updated_models.setdefault("providers", {})["omlx"] = omlx_provider
 
     settings_path = agent_dir / "settings.json"
-    existing_settings = _read_json(settings_path) if settings_path.is_file() else {}
+    existing_settings = plan.read_json(settings_path)
     updated_settings = json.loads(json.dumps(existing_settings))
     effective_model = model or (next(iter(target_infos), None))
     if effective_model and (make_default or not existing_settings.get("defaultModel")):
@@ -729,19 +823,15 @@ def configure_pi(
     elif model is not None and existing_settings.get("defaultProvider") == "omlx":
         updated_settings["defaultThinkingLevel"] = thinking
 
-    writes = [
-        _atomic_write_with_backup(models_path, json.dumps(updated_models, indent=2) + "\n", dry_run=dry_run),
-        _atomic_write_with_backup(settings_path, json.dumps(updated_settings, indent=2) + "\n", dry_run=dry_run),
-    ]
+    plan.write(models_path, json.dumps(updated_models, indent=2) + "\n")
+    plan.write(settings_path, json.dumps(updated_settings, indent=2) + "\n")
 
     if configure_t3:
-        t3_res = globals()["configure_t3"](driver="pi", enabled=True, dry_run=dry_run)
-        writes.extend(t3_res["writes"])
+        globals()["configure_t3"](driver="pi", enabled=True, _plan=plan)
 
-    if not dry_run:
-        _record_managed_ids("pi", list(target_infos.keys()), target_path=models_path)
+    plan.managed_ids.append(("pi", list(target_infos), models_path))
 
-    return {
+    result = {
         "client": "pi",
         "agent_dir": str(agent_dir),
         "model": effective_model,
@@ -749,9 +839,8 @@ def configure_pi(
         "configure_t3": configure_t3,
         "make_default": make_default,
         "managed_models": sorted(target_infos.keys()),
-        "dry_run": dry_run,
-        "writes": writes,
     }
+    return result if _plan is not None else plan.finish(result)
 
 
 def configure_opencode(
@@ -763,13 +852,15 @@ def configure_opencode(
     make_default: bool = False,
     dry_run: bool = False,
     discovered_models: list[dict[str, Any]] | None = None,
+    expected_hash: str | None = None,
+    _plan: _ConfigurationPlan | None = None,
 ) -> dict[str, Any]:
     """Safely sync provider.omlx in ~/.config/opencode/opencode.json without clobbering user entries or defaults."""
     config_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
     _, openai_url, _ = _normalize_urls(base_url)
 
-    existing = _read_json(config_path) if config_path.is_file() else {}
-    updated = json.loads(json.dumps(existing))
+    plan = _plan or _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
+    updated = plan.read_json(config_path)
     updated.setdefault("provider", {})
 
     if discovered_models is None:
@@ -808,17 +899,15 @@ def configure_opencode(
     if make_default and model:
         updated["model"] = f"omlx/{model}"
 
-    write_info = _atomic_write_with_backup(config_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run)
-    if not dry_run:
-        _record_managed_ids("opencode", list(target_infos.keys()), target_path=config_path)
-    return {
+    plan.write(config_path, json.dumps(updated, indent=2) + "\n")
+    plan.managed_ids.append(("opencode", list(target_infos), config_path))
+    result = {
         "client": "opencode",
         "model": model,
         "make_default": make_default,
         "managed_models": sorted(target_infos.keys()),
-        "dry_run": dry_run,
-        "writes": [write_info],
     }
+    return result if _plan is not None else plan.finish(result)
 
 
 def configure_codex_profile(
@@ -830,23 +919,24 @@ def configure_codex_profile(
     base_url: str = "http://127.0.0.1:8000",
     dry_run: bool = False,
     discovered_models: list[dict[str, Any]] | None = None,
+    expected_hash: str | None = None,
+    _plan: _ConfigurationPlan | None = None,
 ) -> dict[str, Any]:
     """Write self-contained ~/.codex/omlx.config.toml + live model catalog JSON without touching config.toml."""
-    import hashlib
-
     _, openai_url, _ = _normalize_urls(base_url)
     codex_home = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
     profile_path = codex_home / "omlx.config.toml"
     endpoint_hash = hashlib.sha256(openai_url.encode("utf-8")).hexdigest()[:12]
     catalog_path = codex_home / f"omlx-codex-models-{endpoint_hash}.json"
+    plan = _plan or _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
 
     # Preserve existing selected model & reasoning effort if doing a catalog-only sync (model=None)
     existing_model: str | None = None
     existing_effort: str | None = None
     extra_lines: list[str] = []
-    if profile_path.is_file():
+    if (before := plan.read(profile_path)) is not None:
         in_owned_table = False
-        for line in profile_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in before.splitlines():
             stripped = line.strip()
             if stripped.startswith("["):
                 in_owned_table = stripped == "[model_providers.omlx]"
@@ -913,13 +1003,10 @@ def configure_codex_profile(
                 "Codex 0.174+ requires removing it before `codex --profile omlx` will start."
             )
 
-    writes = [
-        _atomic_write_with_backup(catalog_path, catalog_text, dry_run=dry_run),
-        _atomic_write_with_backup(profile_path, profile_text, dry_run=dry_run),
-    ]
-    if not dry_run:
-        _record_managed_ids("codex-profile", list(target_infos.keys()), target_path=profile_path)
-    return {
+    plan.write(catalog_path, catalog_text)
+    plan.write(profile_path, profile_text)
+    plan.managed_ids.append(("codex-profile", list(target_infos), profile_path))
+    result = {
         "client": "codex-profile",
         "model": effective_model,
         "profile_path": str(profile_path),
@@ -927,9 +1014,31 @@ def configure_codex_profile(
         "launch_command": f"OMLX_API_KEY=omlx codex --profile omlx -m {effective_model}",
         "legacy_warning": legacy_warning,
         "managed_models": sorted(target_infos.keys()),
-        "dry_run": dry_run,
-        "writes": writes,
     }
+    return result if _plan is not None else plan.finish(result)
+
+
+def configure_client(
+    manifest: dict[str, Any],
+    *,
+    client: str,
+    model: str | None = None,
+    thinking: str = "high",
+    context_window: int | None = None,
+    base_url: str = "http://127.0.0.1:8000",
+    make_default: bool = False,
+    t3: bool = False,
+    dry_run: bool = False,
+    expected_hash: str | None = None,
+) -> dict[str, Any]:
+    options = dict(model=model, base_url=base_url, dry_run=dry_run, expected_hash=expected_hash)
+    if client == "pi":
+        return configure_pi(manifest, thinking=thinking, make_default=make_default, configure_t3=t3, **options)
+    if client == "opencode":
+        return configure_opencode(manifest, context_window=context_window, make_default=make_default, **options)
+    if client == "codex-profile":
+        return configure_codex_profile(manifest, thinking=thinking, context_window=context_window, **options)
+    raise ValueError(f"Unknown configuration client: {client}")
 
 
 def sync_clients(
@@ -938,6 +1047,7 @@ def sync_clients(
     clients: list[str] | None = None,
     base_url: str = "http://127.0.0.1:8000",
     dry_run: bool = False,
+    expected_hash: str | None = None,
 ) -> dict[str, Any]:
     """Sync live local models across already-configured harnesses without changing defaults or cloud configs."""
     discovery = discover_local_models(base_url, manifest=manifest)
@@ -975,77 +1085,71 @@ def sync_clients(
     else:
         targets = [("codex-profile" if c == "codex" else c) for c in clients]
 
-    writes: list[dict[str, Any]] = []
+    plan = _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
     synced: list[str] = []
     skipped: list[str] = []
     warnings: list[str] = []
 
     for target in dict.fromkeys(targets):
         if target == "pi":
-            res = configure_pi(
+            configure_pi(
                 manifest,
                 model=None,
                 base_url=base_url,
                 configure_t3=False,
                 make_default=False,
-                dry_run=dry_run,
                 discovered_models=discovered,
+                _plan=plan,
             )
-            writes.extend(res["writes"])
             synced.append("pi")
             if pi_settings_path.is_file():
                 try:
-                    ps = _read_json(pi_settings_path)
+                    ps = plan.read_json(pi_settings_path)
                     if ps.get("defaultProvider") == "omlx" and ps.get("defaultModel") and ps["defaultModel"] not in live_ids:
                         warnings.append(f"Pi default model omlx/{ps['defaultModel']} is no longer on disk.")
                 except (OSError, ValueError):
                     pass
         elif target == "opencode":
-            res = configure_opencode(
+            configure_opencode(
                 manifest,
                 model=None,
                 base_url=base_url,
                 make_default=False,
-                dry_run=dry_run,
                 discovered_models=discovered,
+                _plan=plan,
             )
-            writes.extend(res["writes"])
             synced.append("opencode")
             if oc_path.is_file():
                 try:
-                    oc = _read_json(oc_path)
+                    oc = plan.read_json(oc_path)
                     default_m = str(oc.get("model") or "")
                     if default_m.startswith("omlx/") and default_m.removeprefix("omlx/") not in live_ids:
                         warnings.append(f"OpenCode default model {default_m} is no longer on disk.")
                 except (OSError, ValueError):
                     pass
         elif target == "codex-profile":
-            res = configure_codex_profile(
+            configure_codex_profile(
                 manifest,
                 model=None,
                 base_url=base_url,
-                dry_run=dry_run,
                 discovered_models=discovered,
+                _plan=plan,
             )
-            writes.extend(res["writes"])
             synced.append("codex-profile")
         elif target == "t3":
-            res = configure_t3(driver="pi", enabled=True, dry_run=dry_run)
-            writes.extend(res["writes"])
+            configure_t3(driver="pi", enabled=True, _plan=plan)
             synced.append("t3")
         else:
             skipped.append(target)
 
-    return {
+    return plan.finish({
         "client": "sync",
         "source": discovery["source"],
         "discovered_models": [m["id"] for m in discovered],
         "synced_clients": synced,
         "skipped_clients": skipped,
         "warnings": warnings,
-        "dry_run": dry_run,
-        "writes": writes,
-    }
+    })
 
 
 def _collect_info(manifest: dict[str, Any], *, probe_runtime: bool) -> dict[str, Any]:
@@ -1827,15 +1931,16 @@ def configure_mcp(
     client: str,
     base_url: str = "http://127.0.0.1:8000",
     dry_run: bool = False,
+    expected_hash: str | None = None,
 ) -> dict[str, Any]:
     """Safely upsert ONLY the `alloy` MCP server entry in OpenCode, Claude Code, or Codex CLI."""
     root_url, _, _ = _normalize_urls(base_url)
     repo_str = str(ROOT)
+    plan = _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
 
     if client == "opencode":
         config_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
-        existing = _read_json(config_path) if config_path.is_file() else {}
-        updated = json.loads(json.dumps(existing))
+        updated = plan.read_json(config_path)
         updated.setdefault("mcp", {})
         # OpenCode documented local MCP schema: type="local", command=[...], environment={...}
         updated["mcp"]["alloy"] = {
@@ -1844,13 +1949,12 @@ def configure_mcp(
             "environment": {"OMLX_BASE_URL": root_url},
             "enabled": True,
         }
-        write_info = _atomic_write_with_backup(config_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run)
-        return {"client": "opencode-mcp", "dry_run": dry_run, "writes": [write_info]}
+        plan.write(config_path, json.dumps(updated, indent=2) + "\n")
+        return plan.finish({"client": "opencode-mcp"})
 
     if client == "claude":
         config_path = Path(os.getenv("CLAUDE_CONFIG_PATH", "~/.claude.json")).expanduser()
-        existing = _read_json(config_path) if config_path.is_file() else {}
-        updated = json.loads(json.dumps(existing))
+        updated = plan.read_json(config_path)
         updated.setdefault("mcpServers", {})
         updated["mcpServers"]["alloy"] = {
             "type": "stdio",
@@ -1858,18 +1962,23 @@ def configure_mcp(
             "args": ["run", "--directory", repo_str, "alloy", "mcp"],
             "env": {"OMLX_BASE_URL": root_url},
         }
-        write_info = _atomic_write_with_backup(config_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run)
-        return {"client": "claude-mcp", "dry_run": dry_run, "writes": [write_info]}
+        plan.write(config_path, json.dumps(updated, indent=2) + "\n")
+        return plan.finish({"client": "claude-mcp"})
 
     if client == "codex":
         import tomllib
 
         codex_home = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
         config_path = codex_home / "config.toml"
-        before = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+        before = plan.read(config_path) or ""
         if before.strip():
             # Verify input TOML parses cleanly before touching it
-            tomllib.loads(before)
+            try:
+                tomllib.loads(before)
+            except tomllib.TOMLDecodeError as exc:
+                if plan.expected_hash is not None:
+                    raise ConfigurationPreviewChanged() from exc
+                raise
 
         # Line-by-line TOML section filter: removes ONLY [mcp_servers.alloy] and [mcp_servers.alloy.env]
         # (including quoted/indented forms), never touching other tables or top-level keys like `model`.
@@ -1905,8 +2014,8 @@ def configure_mcp(
         # Validate resulting TOML before ever writing to disk!
         parsed_after = tomllib.loads(after)
         assert "alloy" in parsed_after.get("mcp_servers", {}), "Updated TOML missing mcp_servers.alloy"
-        write_info = _atomic_write_with_backup(config_path, after, dry_run=dry_run)
-        return {"client": "codex-mcp", "dry_run": dry_run, "writes": [write_info]}
+        plan.write(config_path, after)
+        return plan.finish({"client": "codex-mcp"})
 
     raise ValueError(f"Auto MCP registration is not supported for client: {client}")
 
@@ -2040,41 +2149,25 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     cfg.add_argument("--make-default", action="store_true")
     cfg.add_argument("--t3", action="store_true")
     cfg.add_argument("--dry-run", action="store_true")
+    cfg.add_argument("--expected-hash")
     cfg.add_argument("--json", action="store_true", default=True)
 
     def _run_cfg(a: argparse.Namespace) -> None:
         if a.client == "t3":
-            res = configure_t3(driver=a.driver, enabled=not a.disable, dry_run=a.dry_run)
+            res = configure_t3(driver=a.driver, enabled=not a.disable, dry_run=a.dry_run, expected_hash=a.expected_hash)
         else:
-            model_slug = ALIASES.get(a.model, a.model) if a.model else None
-            if a.client == "pi":
-                res = configure_pi(
-                    manifest,
-                    model=model_slug,
-                    thinking=a.thinking,
-                    base_url=a.base_url,
-                    configure_t3=a.t3,
-                    make_default=a.make_default,
-                    dry_run=a.dry_run,
-                )
-            elif a.client == "codex-profile":
-                res = configure_codex_profile(
-                    manifest,
-                    model=model_slug,
-                    thinking=a.thinking,
-                    context_window=a.context,
-                    base_url=a.base_url,
-                    dry_run=a.dry_run,
-                )
-            else:
-                res = configure_opencode(
-                    manifest,
-                    model=model_slug,
-                    context_window=a.context,
-                    base_url=a.base_url,
-                    make_default=a.make_default,
-                    dry_run=a.dry_run,
-                )
+            res = configure_client(
+                manifest,
+                client=a.client,
+                model=ALIASES.get(a.model, a.model) if a.model else None,
+                thinking=a.thinking,
+                context_window=a.context,
+                base_url=a.base_url,
+                make_default=a.make_default,
+                t3=a.t3,
+                dry_run=a.dry_run,
+                expected_hash=a.expected_hash,
+            )
         _emit(_envelope_ok(res))
 
     cfg.set_defaults(studio_run=_run_cfg)
@@ -2083,17 +2176,21 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     sync.add_argument("--clients", nargs="*", default=None)
     sync.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
     sync.add_argument("--dry-run", action="store_true")
+    sync.add_argument("--expected-hash")
     sync.add_argument("--json", action="store_true", default=True)
     sync.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
-        sync_clients(manifest, clients=a.clients or None, base_url=a.base_url, dry_run=a.dry_run)
+        sync_clients(manifest, clients=a.clients or None, base_url=a.base_url, dry_run=a.dry_run, expected_hash=a.expected_hash)
     )))
 
     mcp_cfg = sc.add_parser("configure-mcp", help="Safely register Alloy MCP in OpenCode, Claude Code, or Codex CLI")
     mcp_cfg.add_argument("client", choices=("opencode", "claude", "codex"))
     mcp_cfg.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
     mcp_cfg.add_argument("--dry-run", action="store_true")
+    mcp_cfg.add_argument("--expected-hash")
     mcp_cfg.add_argument("--json", action="store_true", default=True)
-    mcp_cfg.set_defaults(studio_run=lambda a: _emit(_envelope_ok(configure_mcp(client=a.client, base_url=a.base_url, dry_run=a.dry_run))))
+    mcp_cfg.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
+        configure_mcp(client=a.client, base_url=a.base_url, dry_run=a.dry_run, expected_hash=a.expected_hash)
+    )))
 
     mcp_ver = sc.add_parser("verify-mcp", help="Verify Alloy stdio MCP server handshake and alloy_status tool")
     mcp_ver.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
