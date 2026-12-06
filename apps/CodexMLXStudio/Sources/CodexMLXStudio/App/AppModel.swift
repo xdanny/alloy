@@ -162,6 +162,7 @@ final class AppModel {
 
     func startServer(profile: ServerProfile? = nil, guardGB: Double? = nil) {
         let profile = profile ?? settings.serverProfile
+        guard !phase.isStarting else { return }
         if telemetry.reachable {
             toasts.show("oMLX is already running on :\(settings.port) — attached.", kind: .info)
             return

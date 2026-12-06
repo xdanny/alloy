@@ -12,7 +12,7 @@ struct ServeView: View {
         let model = app.selectedModel
 
         Group {
-            if !app.phase.isRunning && !app.phase.isStarting {
+            if !app.phase.isRunning {
                 ServerOfflineEmptyState()
             } else if let model {
                 ScrollView {
@@ -40,11 +40,19 @@ struct ServeView: View {
                 }
                 .softTopScrollEdge()
                 .accessibilityIdentifier(AccessibilityID.modelsScreen)
+            } else if !t.hasLoadedModels {
+                VStack(spacing: Space.m) {
+                    ProgressView().controlSize(.regular)
+                    Text("Loading model library…")
+                        .font(.callout)
+                        .foregroundStyle(Palette.text2)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 EmptyState(
                     symbol: "cube",
                     title: "No models in your library",
-                    message: "Search and mount an Apple Silicon MLX model from Hugging Face."
+                    message: "Search and download an Apple Silicon MLX model from Hugging Face."
                 ) {
                     Button("Discover models…") { app.showModelBrowser = true }
                         .buttonStyle(AlloyPrimaryButtonStyle())
@@ -782,38 +790,56 @@ struct ServerOfflineEmptyState: View {
 
     var body: some View {
         VStack(spacing: Space.l) {
-            if case .failed(let message, _) = app.phase {
-                Banner(tint: Palette.Status.bad, symbol: "xmark.octagon.fill") {
-                    HStack(alignment: .top) {
-                        Text(message).font(Typo.monoCaption).textSelection(.enabled)
-                        Spacer()
-                        OpenLogWindowButton()
-                            .buttonStyle(.bordered).controlSize(.small)
+            if case .starting(let since) = app.phase {
+                VStack(spacing: Space.m) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text("Starting oMLX…")
+                        .font(.title3.weight(.semibold))
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let elapsed = max(0, Int(ctx.date.timeIntervalSince(since)))
+                        Text("\(app.currentProfileLabel) · :\(String(app.settings.port)) · \(elapsed)s")
+                            .font(Typo.monoCaption.monospacedDigit())
+                            .foregroundStyle(Palette.text2)
                     }
-                }
-                .frame(maxWidth: 560)
-            }
-
-            EmptyState(
-                symbol: "bolt.horizontal.circle",
-                title: "oMLX isn't running",
-                message: "Ready to start local MLX serving on :\(app.settings.port) with \(app.settings.serverProfile.menuTitle)."
-            ) {
-                Menu {
-                    ForEach(ServerProfile.allCases) { p in
-                        Button(p.menuTitle) { app.startServer(profile: p) }
+                    HStack(spacing: Space.s) {
+                        Button("Cancel") { app.stopServer() }
+                            .buttonStyle(AlloySecondaryButtonStyle(tint: Palette.Status.bad))
+                        Button("View Logs") { app.showDiagnostics = true }
+                            .buttonStyle(AlloySecondaryButtonStyle())
                     }
-                } label: {
-                    Label("Start Server", systemImage: "play.fill")
-                } primaryAction: {
-                    app.startServer()
+                    .padding(.top, Space.xs)
                 }
-                .buttonStyle(AlloyPrimaryButtonStyle())
+            } else {
+                if case .failed(let message, _) = app.phase {
+                    Banner(tint: Palette.Status.bad, symbol: "xmark.octagon.fill") {
+                        HStack(alignment: .top) {
+                            Text(message).font(Typo.monoCaption).textSelection(.enabled)
+                            Spacer()
+                            OpenLogWindowButton()
+                                .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                        }
+                    }
+                    .frame(maxWidth: 560)
+                }
 
-                Button("Check :\(app.settings.port)") {
-                    Task { await app.telemetry.refreshNow() }
+                EmptyState(
+                    symbol: "bolt.horizontal.circle",
+                    title: "oMLX isn't running",
+                    message: "Ready to start local MLX serving on :\(String(app.settings.port)) with \(app.settings.serverProfile.menuTitle)."
+                ) {
+                    Button {
+                        app.startServer()
+                    } label: {
+                        Label("Start Server", systemImage: "play.fill")
+                    }
+                    .buttonStyle(AlloyPrimaryButtonStyle())
+
+                    Button("Check :\(String(app.settings.port))") {
+                        Task { await app.telemetry.refreshNow() }
+                    }
+                    .buttonStyle(AlloySecondaryButtonStyle())
                 }
-                .buttonStyle(AlloySecondaryButtonStyle())
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
