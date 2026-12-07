@@ -326,7 +326,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "alloy_speed_check",
-        "description": "Run a deterministic prefill + decode speed check on a local model and return TTFT, prefill tok/s, and decode tok/s.",
+        "description": "Run a greedy prefill + decode speed check on a local model and return TTFT, prefill tok/s, and decode tok/s.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -361,6 +361,7 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string"},
                 "limit": {"type": "integer", "default": 10},
                 "mlx_only": {"type": "boolean", "default": True},
+                "fit_my_mac": {"type": "boolean", "default": True},
             },
             "required": ["query"],
         },
@@ -376,7 +377,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "alloy_quick_test",
-        "description": "Send a quick prompt to a local oMLX model and return response, TTFT, and decode tok/s.",
+        "description": "Send a quick prompt to a local oMLX model and return response content, token usage, and total latency.",
         "inputSchema": {
             "type": "object",
             "properties": {

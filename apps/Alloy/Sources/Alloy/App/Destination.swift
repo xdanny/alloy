@@ -25,7 +25,7 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .serve: "Choose a model, load with suggested settings, or set the server default"
         case .playground: "Test the selected model with chat, prompts, and rendered-prompt inspection"
-        case .connect: "Connect T3 Code, Pi, Codex, OpenCode, Claude Code, and Alloy MCP tools"
+        case .connect: "Connect Pi, Codex, OpenCode, Claude Code, and Alloy MCP tools"
         }
     }
 

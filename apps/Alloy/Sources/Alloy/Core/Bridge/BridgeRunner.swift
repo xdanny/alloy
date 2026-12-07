@@ -56,6 +56,11 @@ nonisolated enum BridgeRunner {
         return order.compactMap { dict[$0].map(ClientStatus.init(json:)) }
     }
 
+    static func checkUpdates(repo: String) async throws -> [String: ClientUpdateInfo] {
+        let json = try await call(repo: repo, ["check-updates", "--json"], timeout: 12)
+        return (json["updates"]?.object ?? [:]).mapValues(ClientUpdateInfo.init(json:))
+    }
+
     static func configure(repo: String, client: String, model: String?, thinking: String?, context: Int?,
                           baseURL: String, makeDefault: Bool, t3: Bool, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["configure", client, "--base-url", baseURL, "--json"]
@@ -77,12 +82,14 @@ nonisolated enum BridgeRunner {
         return ConfigurePlan(json: try await call(repo: repo, args))
     }
 
-    static func syncClients(repo: String, clients: [String]? = nil, baseURL: String, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
+    static func syncClients(repo: String, clients: [String]? = nil, model: String? = nil, baseURL: String, dryRun: Bool,
+                            expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["sync", "--base-url", baseURL, "--json"]
-        if let clients, !clients.isEmpty {
+        if let clients {
             args.append("--clients")
             args.append(contentsOf: clients)
         }
+        if let model, !model.isEmpty { args += ["--model", model] }
         if dryRun { args.append("--dry-run") }
         if let expectedHash { args += ["--expected-hash", expectedHash] }
         return ConfigurePlan(json: try await call(repo: repo, args))

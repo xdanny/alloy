@@ -44,6 +44,8 @@ nonisolated enum AccessibilityID {
     // Connect Screen + MCP Tool Explorer (ConnectView)
     static let connectScreen            = "alloy.connect.screen"
     static let connectRefreshButton     = "alloy.connect.refresh"
+    static let connectOnboardSelectedButton = "alloy.connect.cta.onboardSelected"
+    static func connectSelectToggle(_ client: String) -> String { "alloy.connect.select.\(client)" }
     static let connectThinkingPicker    = "alloy.connect.thinkingPicker"
     static let connectConfigureButton   = "alloy.connect.cta.configure"
     static let connectTestEndpointBtn   = "alloy.connect.cta.testEndpoint"

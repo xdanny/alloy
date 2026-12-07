@@ -6,7 +6,7 @@
 //   3. Accessibility tree exposes key Alloy controls (AccessibilityID / titles / buttons) with zero layout overflow outside window bounds.
 //   4. Command Palette (⌘K) opens, accepts arrow navigation, and dismisses cleanly on Escape.
 //   5. HF Discover sheet (⌘⇧A) opens, focuses search field, lists recommended models (including installed Show in Models), and dismisses cleanly.
-//   6. Connect screen switches across all 5 harnesses (T3 Code, Pi, Codex, OpenCode, Claude Code) and preserves server default model isolation.
+//   6. Connect screen switches across all 4 harnesses (Pi, Codex, OpenCode, Claude Code) and preserves server default model isolation.
 //   7. No crashes or hung windows across the entire walkthrough.
 //   8. Chat executor selection, palette dismissal, and staged model-setting discard.
 //   9. Primary controls fit at the minimum window width across all three screens.
@@ -265,7 +265,7 @@ step("3. Chat screen (⌘2) syncs window title to 'Chat', renders starter cards,
     try assertTrue(ids.contains("alloy.chat.composer.options"), "Chat executor / options selector not found")
 }
 
-step("4. Connect screen (⌘3) syncs window title to 'Connect', exposes all 5 harnesses & expandable MCP card without overflow") {
+step("4. Connect screen (⌘3) syncs window title to 'Connect', exposes all 4 harnesses & expandable MCP card without overflow") {
     sendKey("3")
     Thread.sleep(forTimeInterval: 1.5)
     let win = try mainWindow()
@@ -274,9 +274,12 @@ step("4. Connect screen (⌘3) syncs window title to 'Connect', exposes all 5 ha
     try assertTrue(title == "Connect" || title.hasPrefix("Connect – "), "Expected window title starting with 'Connect', got '\(title)'")
     var nodes = walkAX(win)
     var ids = Set(nodes.map(\.id))
-    for tab in ["t3", "pi", "codex", "opencode", "claude"] {
-        try assertTrue(ids.contains("alloy.connect.client.\(tab)"), "Missing Connect client tile for \(tab)")
-    }
+    let harnesses = ["pi", "codex", "opencode", "claude"]
+    let rowIDs = Set(harnesses.map { "alloy.connect.client.\($0)" })
+    try assertTrue(ids.filter { $0.hasPrefix("alloy.connect.client.") } == rowIDs, "Expected exactly four harness rows")
+    let checkboxIDs = Set(harnesses.dropLast().map { "alloy.connect.select.\($0)" })
+    try assertTrue(ids.filter { $0.hasPrefix("alloy.connect.select.") } == checkboxIDs, "Expected Pi, Codex, and OpenCode checkboxes")
+    try assertTrue(ids.contains("alloy.connect.cta.onboardSelected"), "Missing selected harness review button")
     try assertTrue(ids.contains("alloy.connect.mcp.card") || ids.contains("alloy.connect.mcp.inspectToggle"), "Missing Alloy MCP card")
     if !ids.contains("alloy.connect.mcp.verify"),
        let toggle = nodes.first(where: { $0.id == "alloy.connect.mcp.inspectToggle" }) {
@@ -500,7 +503,7 @@ step("13. Primary controls fit in Models, Chat, and Connect at minimum width") {
     let screens = [
         ("1", "Models", [["alloy.models.cta.settings"], ["alloy.models.cta.primary", "alloy.models.cta.chat"]]),
         ("2", "Chat", [["alloy.chat.composer.input"], ["alloy.chat.executor.menu", "alloy.chat.composer.options"], ["alloy.chat.composer.send"]]),
-        ("3", "Connect", [["alloy.connect.client.t3"], ["alloy.connect.client.claude"], ["alloy.connect.refresh"]]),
+        ("3", "Connect", [["alloy.connect.client.pi"], ["alloy.connect.client.claude"], ["alloy.connect.cta.onboardSelected"], ["alloy.connect.refresh"]]),
     ]
     for (shortcut, screen, controls) in screens {
         sendKey(shortcut)
@@ -510,6 +513,10 @@ step("13. Primary controls fit in Models, Chat, and Connect at minimum width") {
             }
             guard let frame = control.frame, let bounds = axFrame(win) else {
                 throw TestFailure(description: "Missing frame for \(screen) control \(control.id)")
+            }
+            if screen == "Connect" {
+                try assertTrue(frame.minY >= bounds.minY && frame.maxY <= bounds.minY + narrowSize.height,
+                               "Connect control \(control.id) exceeds the requested 640-point height")
             }
             try assertTrue(frame.minY < bounds.maxY && frame.maxY > bounds.minY,
                            "\(screen) control \(control.id) is outside the visible window height")
