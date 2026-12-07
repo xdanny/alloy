@@ -64,7 +64,7 @@ Alloy provisions a 256-bit API key with the `alloy_` prefix for unconfigured loo
 
 | Command | Coverage |
 |---|---|
-| `swift test --package-path apps/Alloy` | 55 tests in two suites covering navigation, Open oMLX target selection, accessibility IDs, connection and auth, model metadata, onboarding, and isolated harness sessions. Set `ALLOY_LIVE_MULTITURN_TEST=1` to exercise all four installed CLIs against live oMLX. |
+| `swift test --package-path apps/Alloy` | 56 tests in two suites covering navigation, Open oMLX target selection, accessibility IDs, connection and auth, oMLX model interface compatibility, onboarding, and isolated harness sessions. Set `ALLOY_LIVE_MULTITURN_TEST=1` to exercise all four installed CLIs against live oMLX. |
 | `swift scripts/ui_e2e_test.swift` | Nine live macOS Accessibility steps covering launch, both screens, sidebar actions, keyboard navigation, Settings, server default isolation, and minimum window geometry. Requires Accessibility access (exit 77 when unavailable) and a running oMLX server with a model in its catalog. Use `ALLOY_UI_TEST_APP` to point to a staged build and `ALLOY_UI_TEST_OMLX_URL` to match a nondefault endpoint. |
 | `uv run python -m unittest discover -s tests -v` | 36 tests covering serving, auth, harness integration and configuration, and all 13 stdio MCP tools. |
 | `uv run python scripts/export_results.py --check` | Verifies the published benchmark results. |

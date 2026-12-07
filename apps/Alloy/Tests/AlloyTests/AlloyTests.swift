@@ -545,6 +545,40 @@ struct AlloyTests {
         #expect(ServerSupervisor.parseFlagPath("--base-path", from: ["omlx", "serve", "--port", "8000"]) == nil)
         #expect(ServerSupervisor.processArguments(pid: getpid())?.isEmpty == false)
     }
+
+    @Test("oMLX model interface filters helpers/virtual/non-chat models, keeps distributed, and respects forced offload RAM")
+    func omlxModelInterfaceCompatibility() throws {
+        let helper = ModelEntry(json: .object(["id": "dflash-draft", "is_helper": true, "model_path": "/models/draft"]))
+        let virtualTool = ModelEntry(json: .object(["id": "markitdown", "virtual": true, "model_path": "builtin://markitdown"]))
+        let embedder = ModelEntry(json: .object(["id": "bge-m3", "model_type": "embedding", "model_path": "/models/bge"]))
+        let distributed = ModelEntry(json: .object([
+            "id": "org/cluster-model", "display_name": "Cluster Model",
+            "distributed": true, "model_path": "/remote/only",
+        ]))
+        let forcedEngram = ModelEntry(json: .object([
+            "id": "deepseek-v41",
+            "display_name": "DeepSeek V4.1",
+            "model_path": "/models/ds",
+            "estimated_size": .number(Double(60 * 1_073_741_824)),
+            "deepseek_v41_engram_ssd_offload_supported": true,
+            "deepseek_v41_engram_ssd_offload_forced": true,
+            "deepseek_v41_engram_resident_bytes": .number(Double(60 * 1_073_741_824)),
+            "deepseek_v41_engram_mmap_bytes": .number(Double(24 * 1_073_741_824)),
+        ]))
+
+        var trashed: [String: String] = [:]
+        let visible = TelemetryStore.filterVisibleModels(
+            [helper, virtualTool, embedder, distributed, forcedEngram],
+            checkLocalDisk: true,
+            trashedPaths: &trashed,
+            fileExists: { $0 == "/models/ds" || $0 == "/models/draft" || $0 == "/models/bge" }
+        )
+        #expect(visible.map(\.id) == ["org/cluster-model", "deepseek-v41"])
+        #expect(distributed.alias == "Cluster Model")
+        #expect(forcedEngram.engramSSD)
+        #expect(forcedEngram.estimatedRamBytes == Int64(24) * 1_073_741_824)
+        #expect(forcedEngram.diskFootprintBytes == Int64(60) * 1_073_741_824)
+    }
 }
 
 private final class OMLXTargetFileManager: FileManager, @unchecked Sendable {

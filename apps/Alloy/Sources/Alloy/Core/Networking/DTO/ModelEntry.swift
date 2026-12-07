@@ -13,6 +13,10 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
     var pinned: Bool
     var isDefault: Bool
     var isHidden: Bool
+    var isHelper: Bool
+    var isVirtual: Bool
+    var isFavorite: Bool
+    var distributed: Bool
     var engineType: String?
     var modelType: String?
     var configModelType: String?
@@ -23,8 +27,13 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
     var dflashCompatible: Bool
     var dflashReason: String
     var pleSupported: Bool
+    var pleForced: Bool
     var pleResidentBytes: Int64
     var pleMmapBytes: Int64
+    var engramSupported: Bool
+    var engramForced: Bool
+    var engramResidentBytes: Int64
+    var engramMmapBytes: Int64
     var a8PrefillSupported: Bool
     var thinkingModes: [String]
     var reasoningEffortOptions: [String]
@@ -44,6 +53,10 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
         pinned = json["pinned"]?.bool ?? false
         isDefault = json["is_default"]?.bool ?? false
         isHidden = json["is_hidden"]?.bool ?? false
+        isHelper = json["is_helper"]?.bool ?? false
+        isVirtual = json["virtual"]?.bool ?? false
+        isFavorite = json["is_favorite"]?.bool ?? false
+        distributed = json["distributed"]?.bool ?? false
         engineType = json["engine_type"]?.string
         modelType = json["model_type"]?.string
         configModelType = json["config_model_type"]?.string
@@ -54,8 +67,13 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
         dflashCompatible = json["dflash_compatible"]?.bool ?? false
         dflashReason = json["dflash_compatibility_reason"]?.string ?? ""
         pleSupported = json["qwen4_ple_ssd_offload_supported"]?.bool ?? false
+        pleForced = json["qwen4_ple_ssd_offload_forced"]?.bool ?? false
         pleResidentBytes = json["qwen4_ple_resident_bytes"]?.int64 ?? 0
         pleMmapBytes = json["qwen4_ple_mmap_bytes"]?.int64 ?? 0
+        engramSupported = json["deepseek_v41_engram_ssd_offload_supported"]?.bool ?? false
+        engramForced = json["deepseek_v41_engram_ssd_offload_forced"]?.bool ?? false
+        engramResidentBytes = json["deepseek_v41_engram_resident_bytes"]?.int64 ?? 0
+        engramMmapBytes = json["deepseek_v41_engram_mmap_bytes"]?.int64 ?? 0
         a8PrefillSupported = json["a8_prefill_supported"]?.bool ?? false
         thinkingModes = json["thinking_modes"]?.stringArray ?? []
         let efforts = json["reasoning_effort_options"]?.stringArray ?? []
@@ -84,8 +102,22 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
     var dflashDraftWindowSize: Int? { setting("dflash_draft_window_size")?.int }
     var mtpDepth: Int? { setting("mtp_fixed_depth")?.int }
     var mtpAdaptiveMaxDepth: Int? { setting("mtp_adaptive_max_depth")?.int }
-    var pleSSD: Bool { setting("qwen4_ple_ssd_offload")?.bool ?? false }
+    var pleSSD: Bool { pleForced || (setting("qwen4_ple_ssd_offload")?.bool ?? false) }
+    var engramSSD: Bool { engramForced || (setting("deepseek_v41_engram_ssd_offload")?.bool ?? false) }
     var kvCompressed: Bool { setting("turboquant_kv_enabled")?.bool ?? false }
+
+    /// Matches alloy/studio.py non-chat filter so helper drafters, virtual tools, and embedding/audio models stay out of chat/harness lists.
+    static let nonChatModelTypes: Set<String> = [
+        "embedding", "embeddings", "rerank", "reranker", "audio", "tts", "asr", "whisper", "speech",
+    ]
+
+    var isChatSelectable: Bool {
+        guard !isHidden, !isHelper, !isVirtual else { return false }
+        if modelPath.hasPrefix("builtin://") { return false }
+        let mtype = (modelType ?? engineType ?? "").lowercased()
+        if Self.nonChatModelTypes.contains(mtype) { return false }
+        return true
+    }
     var kvScheme: String? { setting("turboquant_kv_scheme")?.string }
     var trustRemoteCode: Bool { setting("trust_remote_code")?.bool ?? false }
     var draftModel: String? { setting("dflash_draft_model")?.string }
@@ -126,33 +158,38 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
         return "Off"
     }
 
-    /// Estimated unified RAM footprint for the active PLE mode (uses actualSize when loaded,
-    /// pleMmapBytes when PLE SSD offload is active, otherwise estimatedSize).
+    /// Estimated unified RAM footprint for the active PLE/Engram mode (uses actualSize when loaded,
+    /// mmapBytes when SSD offload is active or server-forced, otherwise residentBytes/estimatedSize).
     var estimatedRamBytes: Int64 {
         if loaded && actualSize > 0 { return actualSize }
         if pleSupported && pleSSD && pleMmapBytes > 0 { return pleMmapBytes }
         if pleSupported && !pleSSD && pleResidentBytes > 0 { return pleResidentBytes }
+        if engramSupported && engramSSD && engramMmapBytes > 0 { return engramMmapBytes }
+        if engramSupported && !engramSSD && engramResidentBytes > 0 { return engramResidentBytes }
         return estimatedSize
     }
 
-    /// Disk/checkpoint size on SSD (useful when PLE SSD offload splits RAM vs disk).
+    /// Disk/checkpoint size on SSD (useful when PLE/Engram SSD offload splits RAM vs disk).
     var diskFootprintBytes: Int64 {
-        max(estimatedSize, pleResidentBytes)
+        max(estimatedSize, pleResidentBytes, engramResidentBytes)
     }
 
-    /// Size shown in the sidebar & header: live RAM when loaded, PLE-aware RAM estimate otherwise.
+    /// Size shown in the sidebar & header: live RAM when loaded, PLE/Engram-aware RAM estimate otherwise.
     var displaySize: String {
         if loaded && actualSize > 0 {
             return "\(Fmt.gibString(actualSize, decimals: 1)) GiB"
         }
         let ram = estimatedRamBytes
         guard ram > 0 else { return "—" }
-        let decimals = (pleSupported && pleSSD) ? 1 : 0
+        let decimals = ((pleSupported && pleSSD) || (engramSupported && engramSSD)) ? 1 : 0
         return "~\(Fmt.gibString(ram, decimals: decimals)) GiB"
     }
 
-    /// Short alias (e.g. `qwen4-6bit`) when known; otherwise the slug.
-    var alias: String { ModelAliases.alias(for: id) }
+    /// Short alias (e.g. `qwen4-6bit`) when known; otherwise oMLX's display_name or raw id.
+    var alias: String {
+        if let short = ModelAliases.reverse[id] { return short }
+        return displayName.isEmpty ? id : displayName
+    }
 
     /// Speculative decoding badge text: `DFlash2·Q4`, `DFlash2`, `MTP·d2`, `MTP·auto`, or nil.
     var speculativeBadge: String? {

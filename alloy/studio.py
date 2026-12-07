@@ -734,7 +734,7 @@ def discover_local_models(
         for m in raw_models:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
-            if m.get("is_hidden") or m.get("is_helper"):
+            if m.get("is_hidden") or m.get("is_helper") or m.get("virtual") or str(m.get("model_path") or "").startswith("builtin://"):
                 continue
             mtype = str(m.get("model_type") or m.get("engine_type") or "").lower()
             if mtype in NON_CHAT_MODEL_TYPES:

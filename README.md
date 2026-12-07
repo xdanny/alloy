@@ -219,7 +219,7 @@ alloy configure --model-profile 64gb
 alloy bench --full
 alloy bench --full --track coding --thinking on --max-tokens 16384
 
-# Verify the repo (36 Python tests, 55 Swift tests including 1 opt-in, results check, 9 live AX steps)
+# Verify the repo (36 Python tests, 56 Swift tests including 1 opt-in, results check, 9 live AX steps)
 uv run python -m unittest discover -s tests -v
 (cd apps/Alloy && swift test)
 uv run python scripts/export_results.py --check

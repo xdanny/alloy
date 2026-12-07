@@ -271,11 +271,11 @@ final class TelemetryStore {
             trashedPaths.removeValue(forKey: id)
         }
         return list.filter { m in
-            guard !m.isHidden else { return false }
+            guard m.isChatSelectable else { return false }
             if let trashedPath = trashedPaths[m.id], !fileExists(trashedPath) {
                 return false
             }
-            if checkLocalDisk, !m.modelPath.isEmpty, !fileExists(m.modelPath) {
+            if checkLocalDisk, !m.distributed, m.modelPath.hasPrefix("/"), !fileExists(m.modelPath) {
                 return false
             }
             return true
