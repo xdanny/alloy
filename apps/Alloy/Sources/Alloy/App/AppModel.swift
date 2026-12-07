@@ -195,7 +195,7 @@ final class AppModel {
         return settings.memoryLimitDisplayLabel
     }
 
-    func startServer(guardGB: Double? = nil, basePathOverride: String? = nil) {
+    func startServer(guardGB: Double? = nil, basePathOverride: String? = nil, modelDirOverride: String? = nil) {
         guard !phase.isStarting else { return }
         if telemetry.reachable {
             toasts.show("oMLX is already running on :\(String(settings.port)) — attached.", kind: .info)
@@ -236,7 +236,7 @@ final class AppModel {
             let config = LaunchConfig(
                 omlxBin: omlxBin,
                 basePath: basePath,
-                modelDir: modelsLibraryDir,
+                modelDir: modelDirOverride ?? modelsLibraryDir,
                 cacheDir: cacheDir,
                 host: "127.0.0.1",
                 port: targetPort,
@@ -553,21 +553,26 @@ final class AppModel {
 
         let connectedPID: Int32?
         let resolvedBasePath: String
+        let resolvedModelDir: String?
         if let childPID = telemetry.childPID {
             connectedPID = childPID
-            resolvedBasePath = await supervisor.config?.basePath
+            let cfg = await supervisor.config
+            resolvedBasePath = cfg?.basePath
                 ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+            resolvedModelDir = cfg?.modelDir
         } else {
             connectedPID = (try? await client.health())?.pid
             guard generation == endpointGeneration else { return }
-            let procPath: String? = if let pid = connectedPID {
-                await Task.detached { ServerSupervisor.processBasePath(pid: pid) }.value
-            } else {
-                nil
+            guard let pid = connectedPID,
+                  let argv = await Task.detached(operation: { ServerSupervisor.processArguments(pid: pid) }).value else {
+                guard generation == endpointGeneration else { return }
+                toasts.show("Couldn't inspect the running oMLX process. Enter an API key in Settings (⌘,) or restart oMLX manually.", kind: .warning, duration: .seconds(5))
+                return
             }
             guard generation == endpointGeneration else { return }
-            resolvedBasePath = procPath
+            resolvedBasePath = ServerSupervisor.parseFlagPath("--base-path", from: argv)
                 ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+            resolvedModelDir = ServerSupervisor.parseFlagPath("--model-dir", from: argv)
         }
 
         guard LaunchConfig.canEnableLoopbackAdminAuth(basePath: resolvedBasePath, host: host, environment: env) else {
@@ -589,7 +594,7 @@ final class AppModel {
                 guard generation == endpointGeneration, stopped else { return }
                 await telemetry.refreshNow()
                 guard generation == endpointGeneration, !telemetry.reachable else { return }
-                startServer(basePathOverride: resolvedBasePath)
+                startServer(basePathOverride: resolvedBasePath, modelDirOverride: resolvedModelDir)
             }
         }
 

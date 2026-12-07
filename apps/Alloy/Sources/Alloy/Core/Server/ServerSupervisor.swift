@@ -310,35 +310,51 @@ actor ServerSupervisor {
         return await Self.waitForExit(pid: pid, timeout: 3)
     }
 
-    /// Extracts `--base-path` from a running local oMLX process's command line (or nil if default).
-    nonisolated static func processBasePath(pid: Int32) -> String? {
+    /// Reads the exact NUL-delimited `argv` array of a local process via `KERN_PROCARGS2`,
+    /// preserving spaces in paths without spawning `ps`.
+    nonisolated static func processArguments(pid: Int32) -> [String]? {
         guard pid > 1 else { return nil }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-p", String(pid), "-o", "args="]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0, !output.isEmpty else { return nil }
-            return parseBasePath(fromCommandLine: output)
-        } catch {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
             return nil
         }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        return parseKernProcArgs2(Data(buffer.prefix(size)))
     }
 
-    nonisolated static func parseBasePath(fromCommandLine cmd: String) -> String? {
-        let tokens = cmd.split(whereSeparator: \.isWhitespace).map(String.init)
-        for (idx, tok) in tokens.enumerated() {
-            if tok == "--base-path", tokens.indices.contains(idx + 1) {
-                return (tokens[idx + 1] as NSString).expandingTildeInPath
-            }
-            if tok.hasPrefix("--base-path=") {
-                let raw = String(tok.dropFirst("--base-path=".count))
+    nonisolated static func parseKernProcArgs2(_ data: Data) -> [String]? {
+        let intSize = MemoryLayout<Int32>.size
+        guard data.count > intSize else { return nil }
+        let argc = data.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0, argc < 4096 else { return nil }
+        var idx = intSize
+        // Skip exec_path (NUL-terminated) and trailing NUL padding before argv[0].
+        while idx < data.count && data[idx] != 0 { idx += 1 }
+        while idx < data.count && data[idx] == 0 { idx += 1 }
+        var args: [String] = []
+        args.reserveCapacity(Int(argc))
+        while idx < data.count && args.count < Int(argc) {
+            let start = idx
+            while idx < data.count && data[idx] != 0 { idx += 1 }
+            let arg = String(decoding: data[start..<idx], as: UTF8.self)
+            args.append(arg)
+            if idx < data.count { idx += 1 }
+        }
+        return args.count == Int(argc) ? args : nil
+    }
+
+    nonisolated static func parseFlagPath(_ flag: String, from arguments: [String]) -> String? {
+        let prefix = "\(flag)="
+        for (idx, tok) in arguments.enumerated() {
+            if tok == flag, arguments.indices.contains(idx + 1) {
+                let raw = arguments[idx + 1]
+                if !raw.isEmpty { return (raw as NSString).expandingTildeInPath }
+            } else if tok.hasPrefix(prefix) {
+                let raw = String(tok.dropFirst(prefix.count))
                 if !raw.isEmpty { return (raw as NSString).expandingTildeInPath }
             }
         }

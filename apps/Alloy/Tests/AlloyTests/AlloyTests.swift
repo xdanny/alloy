@@ -557,9 +557,11 @@ struct AlloyTests {
         let revokedKeyed = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
         #expect(((revokedKeyed?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
 
-        // Parsing --base-path from live process command lines
-        #expect(ServerSupervisor.parseBasePath(fromCommandLine: "/opt/homebrew/bin/omlx serve --base-path /tmp/custom-omlx --port 8000") == "/tmp/custom-omlx")
-        #expect(ServerSupervisor.parseBasePath(fromCommandLine: "omlx serve --base-path=/tmp/eq-omlx") == "/tmp/eq-omlx")
-        #expect(ServerSupervisor.parseBasePath(fromCommandLine: "omlx serve --port 8000") == nil)
+        // Parsing NUL-delimited argv (preserving spaces in --base-path and --model-dir)
+        let spacedArgv = ["/opt/homebrew/bin/omlx", "serve", "--base-path", "/tmp/Application Support/oMLX", "--model-dir=/tmp/My Models", "--port", "8000"]
+        #expect(ServerSupervisor.parseFlagPath("--base-path", from: spacedArgv) == "/tmp/Application Support/oMLX")
+        #expect(ServerSupervisor.parseFlagPath("--model-dir", from: spacedArgv) == "/tmp/My Models")
+        #expect(ServerSupervisor.parseFlagPath("--base-path", from: ["omlx", "serve", "--port", "8000"]) == nil)
+        #expect(ServerSupervisor.processArguments(pid: getpid())?.isEmpty == false)
     }
 }
