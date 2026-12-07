@@ -528,6 +528,47 @@ final class AppModel {
         }
     }
 
+    var canEnableLoopbackAdminAuth: Bool {
+        guard (settings.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return LaunchConfig.canEnableLoopbackAdminAuth(
+            basePath: "\(NSHomeDirectory())/.omlx",
+            host: settings.host,
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
+
+    func enableLoopbackAdminAuthAndRestart() async {
+        let generation = endpointGeneration
+        let basePath = "\(NSHomeDirectory())/.omlx"
+        let host = settings.host
+        let env = await ShellEnvironment.shared.environment()
+        guard generation == endpointGeneration else { return }
+        _ = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(basePath: basePath, host: host, environment: env)
+
+        if telemetry.childPID != nil {
+            restartServer()
+        } else {
+            let restartedBrew = await Task.detached { ServerSupervisor.restartHomebrewOMLXIfLoaded() }.value
+            guard generation == endpointGeneration else { return }
+            if !restartedBrew, let health = try? await client.health(), let pid = health.pid {
+                _ = await supervisor.stopExternal(pid: pid)
+                guard generation == endpointGeneration else { return }
+                startServer()
+            }
+        }
+
+        // Wait up to 12 seconds for restarted oMLX to answer /admin/api/models cleanly
+        for _ in 0..<24 {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard generation == endpointGeneration else { return }
+            await telemetry.refreshNow()
+            if telemetry.hasLoadedModels {
+                toasts.show("Enabled local oMLX admin access", kind: .success)
+                return
+            }
+        }
+    }
+
     func load(_ id: String) {
         loadModel(id)
     }

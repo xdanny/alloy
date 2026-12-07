@@ -53,6 +53,72 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         }
         return env
     }
+
+    static func isLoopbackHost(_ host: String) -> Bool {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+    }
+
+    static func canEnableLoopbackAdminAuth(basePath: String, host: String, environment: [String: String]) -> Bool {
+        guard isLoopbackHost(host) else { return false }
+        if let envKey = environment["OMLX_API_KEY"], !envKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        let settingsURL = URL(fileURLWithPath: basePath, isDirectory: true).appendingPathComponent("settings.json")
+        guard FileManager.default.fileExists(atPath: settingsURL.path) else { return true }
+        guard let data = try? Data(contentsOf: settingsURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        guard let existing = root["auth"] else { return true }
+        guard let auth = existing as? [String: Any] else { return false }
+        if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
+            return false
+        }
+        return (auth["skip_api_key_verification"] as? Bool) != true
+    }
+
+    /// Fresh oMLX installs default to `api_key: null` and `skip_api_key_verification: false`,
+    /// which returns HTTP 401 on every `/admin/api/*` call even on loopback. Enable loopback
+    /// verification skip ONLY when binding to localhost and zero API keys are configured.
+    @discardableResult
+    static func ensureLoopbackAdminAuthIfUnconfigured(basePath: String, host: String, environment: [String: String]) -> Bool {
+        guard canEnableLoopbackAdminAuth(basePath: basePath, host: host, environment: environment) else {
+            return false
+        }
+        let fm = FileManager.default
+        let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
+        let settingsURL = baseURL.appendingPathComponent("settings.json")
+        var root: [String: Any] = [:]
+        if fm.fileExists(atPath: settingsURL.path) {
+            guard let data = try? Data(contentsOf: settingsURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return false
+            }
+            root = obj
+        }
+        var auth = (root["auth"] as? [String: Any]) ?? [:]
+        auth["skip_api_key_verification"] = true
+        root["auth"] = auth
+        do {
+            try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
+            let encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+            var out = encoded
+            out.append(0x0A)
+            try out.write(to: settingsURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func ensureLoopbackAdminAuthIfUnconfigured() -> Bool {
+        Self.ensureLoopbackAdminAuthIfUnconfigured(basePath: basePath, host: host, environment: environment)
+    }
 }
 
 nonisolated enum SupervisorExit: Sendable, Equatable {
@@ -119,6 +185,9 @@ actor ServerSupervisor {
         }
         guard FileManager.default.isExecutableFile(atPath: config.omlxBin) else {
             throw OMLXError.invalidResponse("oMLX binary not found at \(config.omlxBin). Run `alloy setup --no-download` first.")
+        }
+        if config.ensureLoopbackAdminAuthIfUnconfigured() {
+            onOutput("[alloy] enabled loopback admin access in \(config.basePath)/settings.json (no API key configured)\n", false)
         }
         launchGeneration &+= 1
         let gen = launchGeneration
@@ -194,6 +263,39 @@ actor ServerSupervisor {
         if await Self.waitForExit(pid: pid, timeout: 10) { return true }
         kill(pid, SIGKILL)
         return await Self.waitForExit(pid: pid, timeout: 3)
+    }
+
+    /// Detects whether Homebrew's `omlx` LaunchAgent is loaded and restarts it cleanly if so.
+    nonisolated static func restartHomebrewOMLXIfLoaded() -> Bool {
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        check.arguments = ["list", "homebrew.mxcl.omlx"]
+        check.standardOutput = FileHandle.nullDevice
+        check.standardError = FileHandle.nullDevice
+        do {
+            try check.run()
+            check.waitUntilExit()
+        } catch {
+            return false
+        }
+        guard check.terminationStatus == 0 else { return false }
+
+        let brewPaths = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        guard let brew = brewPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return false
+        }
+        let restart = Process()
+        restart.executableURL = URL(fileURLWithPath: brew)
+        restart.arguments = ["services", "restart", "omlx"]
+        restart.standardOutput = FileHandle.nullDevice
+        restart.standardError = FileHandle.nullDevice
+        do {
+            try restart.run()
+            restart.waitUntilExit()
+            return restart.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     /// Synchronous best-effort SIGTERM used from `applicationWillTerminate`.

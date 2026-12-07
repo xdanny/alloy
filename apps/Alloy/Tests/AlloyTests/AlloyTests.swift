@@ -498,4 +498,45 @@ struct AlloyTests {
         #expect(ModelEntry.pythonFiles(in: "") == [])
         #expect(ModelEntry.pythonFiles(in: tmp.appendingPathComponent("missing").path) == [])
     }
+
+    @Test("LaunchConfig enables loopback admin auth only when unconfigured on localhost")
+    func loopbackAdminAuthBootstrapping() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alloy-auth-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func makeConfig(host: String = "127.0.0.1", env: [String: String] = [:]) -> LaunchConfig {
+            LaunchConfig(
+                omlxBin: "/usr/bin/true", basePath: tmp.path, modelDir: tmp.path, cacheDir: tmp.path,
+                host: host, port: 8000, guardGB: 48, hotCacheMaxSize: "4GB", ssdCacheMaxSize: "64GB",
+                environment: env
+            )
+        }
+
+        // Non-loopback host never modifies settings.json
+        #expect(!makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured())
+        let settingsURL = tmp.appendingPathComponent("settings.json")
+        #expect(!FileManager.default.fileExists(atPath: settingsURL.path))
+
+        // OMLX_API_KEY env var never bypasses auth
+        #expect(!makeConfig(env: ["OMLX_API_KEY": "secret"]).ensureLoopbackAdminAuthIfUnconfigured())
+        #expect(!FileManager.default.fileExists(atPath: settingsURL.path))
+
+        // Existing explicit api_key is never touched
+        let keyed = #"{"auth":{"api_key":"real-key","skip_api_key_verification":false},"server":{"port":8000}}"#
+        try Data(keyed.utf8).write(to: settingsURL)
+        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+
+        // Fresh unconfigured loopback settings.json gets skip_api_key_verification=true while preserving sibling keys
+        let fresh = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"port":8000}}"#
+        try Data(fresh.utf8).write(to: settingsURL)
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let updated = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        let auth = updated?["auth"] as? [String: Any]
+        let server = updated?["server"] as? [String: Any]
+        #expect((auth?["skip_api_key_verification"] as? Bool) == true)
+        #expect((server?["port"] as? Int) == 8000)
+        // Idempotent second call
+        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+    }
 }

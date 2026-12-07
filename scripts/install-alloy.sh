@@ -114,6 +114,7 @@ fi
 
 echo "3/4 Preparing shared model library at ~/.omlx/models..."
 mkdir -p "$HOME/.omlx/models" "$HOME/.omlx/drafts"
+"$RUNTIME_DIR/.venv/bin/python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$HOME/.omlx" || true
 
 echo "4/4 Building Alloy.app and installing to /Applications..."
 ALLOY_RUNTIME_REPO="$RUNTIME_DIR" "$REPO_DIR/apps/Alloy/scripts/build-app.sh" --rebuild --install

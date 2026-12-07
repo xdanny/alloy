@@ -16,16 +16,61 @@ struct ServeView: View {
                 ServerOfflineEmptyState()
             } else if !t.hasLoadedModels {
                 if let error = t.modelsError {
-                    EmptyState(symbol: "exclamationmark.triangle", title: "Couldn't load model library", message: error) {
-                        Button("Retry library scan") {
-                            retryingLibraryScan = true
-                            Task {
-                                defer { retryingLibraryScan = false }
-                                await t.refreshModels()
+                    let isAuth401 = error.contains("401") || error.localizedCaseInsensitiveContains("Admin authentication required")
+                    let canEnableLocal = isAuth401 && app.canEnableLoopbackAdminAuth
+                    let displayMessage: String = if canEnableLocal {
+                        "oMLX is running on \(app.settings.host) with no API key configured and admin verification still on. Enable local loopback access in ~/.omlx/settings.json and restart oMLX, or enter an API key in Settings."
+                    } else if isAuth401 {
+                        "oMLX rejected admin access (HTTP 401). Add your oMLX API key in Settings → Connection (⌘,), then retry.\n\n\(error)"
+                    } else {
+                        error
+                    }
+                    EmptyState(symbol: isAuth401 ? "lock.shield" : "exclamationmark.triangle",
+                               title: isAuth401 ? "oMLX requires admin authentication" : "Couldn't load model library",
+                               message: displayMessage) {
+                        HStack(spacing: Space.s) {
+                            if canEnableLocal {
+                                Button(retryingLibraryScan ? "Enabling & Restarting…" : "Enable Local Access & Restart") {
+                                    retryingLibraryScan = true
+                                    Task {
+                                        defer { retryingLibraryScan = false }
+                                        await app.enableLoopbackAdminAuthAndRestart()
+                                    }
+                                }
+                                .buttonStyle(AlloyPrimaryButtonStyle())
+                                .disabled(retryingLibraryScan)
+                            }
+                            if isAuth401 {
+                                if canEnableLocal {
+                                    SettingsLink { Text("Open Settings…") }
+                                        .buttonStyle(AlloySecondaryButtonStyle())
+                                } else {
+                                    SettingsLink { Text("Open Settings…") }
+                                        .buttonStyle(AlloyPrimaryButtonStyle())
+                                }
+                            }
+                            if isAuth401 {
+                                Button("Retry library scan") {
+                                    retryingLibraryScan = true
+                                    Task {
+                                        defer { retryingLibraryScan = false }
+                                        await t.refreshModels()
+                                    }
+                                }
+                                .buttonStyle(AlloySecondaryButtonStyle())
+                                .disabled(retryingLibraryScan)
+                            } else {
+                                Button("Retry library scan") {
+                                    retryingLibraryScan = true
+                                    Task {
+                                        defer { retryingLibraryScan = false }
+                                        await t.refreshModels()
+                                    }
+                                }
+                                .buttonStyle(AlloyPrimaryButtonStyle())
+                                .disabled(retryingLibraryScan)
                             }
                         }
-                        .buttonStyle(AlloyPrimaryButtonStyle())
-                        .disabled(retryingLibraryScan)
                     }
                 } else {
                     VStack(spacing: Space.m) {

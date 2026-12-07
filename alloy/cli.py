@@ -172,6 +172,52 @@ def _download(args: argparse.Namespace) -> None:
     _exec_script("download.sh", *models, OMLX_PYTHON=sys.executable)
 
 
+def _is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) -> bool:
+    """Enable oMLX loopback admin access only when binding locally with zero API keys configured.
+
+    Fresh oMLX installs default to api_key=None and skip_api_key_verification=False,
+    which causes every /admin/api/* call to return 401 even on 127.0.0.1.
+    Never modifies non-loopback configs, never overwrites an existing API key, and never
+    touches model_settings.json.
+    """
+    if not _is_loopback_host(host) or (env.get("OMLX_API_KEY") or "").strip():
+        return False
+    settings_path = Path(base_path) / "settings.json"
+    data: dict[str, object] = {}
+    if settings_path.exists():
+        try:
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        data = parsed
+    auth = data.get("auth")
+    if auth is None:
+        auth_dict: dict[str, object] = {}
+    elif isinstance(auth, dict):
+        auth_dict = dict(auth)
+    else:
+        return False
+    api_key = auth_dict.get("api_key")
+    sub_keys = auth_dict.get("sub_keys")
+    if (isinstance(api_key, str) and api_key.strip()) or (isinstance(sub_keys, list) and len(sub_keys) > 0):
+        return False
+    if auth_dict.get("skip_api_key_verification") is True:
+        return False
+    auth_dict["skip_api_key_verification"] = True
+    data["auth"] = auth_dict
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = settings_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, settings_path)
+    return True
+
+
 def _serve(args: argparse.Namespace) -> None:
     try:
         conn = socket.create_connection(("127.0.0.1", args.port), timeout=0.5)
@@ -228,6 +274,7 @@ def _serve(args: argparse.Namespace) -> None:
         "--max-concurrent-requests", "4",
         "--sse-keepalive-mode", "chunk",
     ]
+    _ensure_loopback_admin_auth(base_path, args.host, env)
     os.execvpe(cmd[0], cmd, env)
 
 
