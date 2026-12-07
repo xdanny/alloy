@@ -1,24 +1,22 @@
 #!/usr/bin/env bash
-# Clean one-command macOS installer for Alloy.app + alloy CLI + shared model library (~/.omlx/models).
+# Clean one-command Apple Silicon installer for the `alloy` CLI, 13-tool MCP server, and shared ~/.omlx/models setup.
 # Works both from a local git clone (`./scripts/install-alloy.sh`) and piped directly from GitHub:
 #   curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash
 set -euo pipefail
 
 REPO_URL="${ALLOY_REPO_URL:-https://github.com/xdanny/alloy.git}"
 DEFAULT_INSTALL_ROOT="${ALLOY_HOME:-$HOME/.local/share/alloy}"
-OPEN_AFTER=false
 INSTALL_CLI=true
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --open) OPEN_AFTER=true ;;
         --no-cli) INSTALL_CLI=false ;;
         -h|--help)
             cat <<'USAGE'
-Usage: install-alloy.sh [--open] [--no-cli]
+Usage: install-alloy.sh [--no-cli]
 
-Installs Alloy.app into /Applications (or ~/Applications), prepares the Python bridge
-via uv, ensures ~/.omlx/models exists, and optionally installs the `alloy` CLI tool.
+Installs the `alloy` CLI and stdio MCP server via uv, prepares ~/.omlx/models,
+and initializes a loopback API key in ~/.omlx/settings.json if none is configured.
 USAGE
             exit 0
             ;;
@@ -35,12 +33,6 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
     exit 1
 fi
 
-if ! command -v swift >/dev/null 2>&1; then
-    echo "Error: Swift toolchain not found. Install Xcode Command Line Tools first:" >&2
-    echo "  xcode-select --install" >&2
-    exit 1
-fi
-
 if ! command -v uv >/dev/null 2>&1; then
     echo "Installing uv (Python package manager)…"
     curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -52,7 +44,7 @@ SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 REPO_DIR=""
 if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
     CANDIDATE="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd)"
-    if [[ -f "$CANDIDATE/locks/manifest.json" && -f "$CANDIDATE/apps/Alloy/Package.swift" ]]; then
+    if [[ -f "$CANDIDATE/locks/manifest.json" && -f "$CANDIDATE/pyproject.toml" ]]; then
         REPO_DIR="$CANDIDATE"
     fi
 fi
@@ -72,69 +64,30 @@ if [[ -z "$REPO_DIR" ]]; then
     fi
 fi
 
-echo "1/4 Preparing non-TCC runtime home & Python environment..."
-RUNTIME_DIR="$REPO_DIR"
-case "$REPO_DIR" in
-    "$HOME/Documents/"*|"$HOME/Downloads/"*|"$HOME/Desktop/"*)
-        # macOS TCC prompts whenever /Applications/Alloy.app reads inside Documents/Downloads/Desktop.
-        # Mirror runtime assets into ~/.local/share/alloy so Alloy.app launches cleanly with zero folder prompts.
-        RUNTIME_DIR="$DEFAULT_INSTALL_ROOT"
-        mkdir -p "$RUNTIME_DIR"
-        rsync -a --delete \
-            --exclude='__pycache__/' \
-            --exclude='*.pyc' \
-            --include='/bench/***' \
-            --include='/alloy/***' \
-            --include='/locks/***' \
-            --include='/profiles/***' \
-            --include='/scripts/***' \
-            --include='/pyproject.toml' \
-            --include='/uv.lock' \
-            --include='/LICENSE' \
-            --include='/README.md' \
-            --exclude='*' \
-            "$REPO_DIR/" "$RUNTIME_DIR/"
-        ;;
-esac
-(cd "$RUNTIME_DIR" && uv sync)
-# Self-validate the staged runtime with its own interpreter before publishing Alloy.app
-"$RUNTIME_DIR/.venv/bin/python" -c "import bench.serving.api, alloy.studio, alloy.mcp_server"
+echo "1/3 Preparing Python environment..."
+(cd "$REPO_DIR" && uv sync)
+"$REPO_DIR/.venv/bin/python" -c "import bench.serving.api, alloy.cli, alloy.studio, alloy.mcp_server"
 TMP_CFG_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/alloy-cfg-check.XXXXXX")"
 trap 'rm -rf "$TMP_CFG_CHECK"' EXIT
-"$RUNTIME_DIR/.venv/bin/python" "$RUNTIME_DIR/scripts/configure-models.py" \
+"$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/configure-models.py" \
     --offline --base-path "$TMP_CFG_CHECK" --model-profile 64gb --server-profile codex-64gb >/dev/null
 rm -rf "$TMP_CFG_CHECK"
 
 if [[ "$INSTALL_CLI" == true ]]; then
-    echo "2/4 Installing global alloy CLI via uv tool..."
-    if ! uv tool install --force --editable "$RUNTIME_DIR"; then
-        echo "Warning: global alloy CLI install failed (Alloy.app will still work via ${RUNTIME_DIR}/.venv)." >&2
+    echo "2/3 Installing global alloy CLI via uv tool..."
+    if ! uv tool install --force --editable "$REPO_DIR"; then
+        echo "Warning: global alloy CLI install failed (run via: uv --project \"${REPO_DIR}\" run alloy)." >&2
     fi
 else
-    echo "2/4 Skipping global CLI install (--no-cli)."
+    echo "2/3 Skipping global CLI install (--no-cli)."
 fi
 
-echo "3/4 Preparing shared model library at ~/.omlx/models..."
+echo "3/3 Preparing shared model library at ~/.omlx/models..."
 mkdir -p "$HOME/.omlx/models" "$HOME/.omlx/drafts"
-"$RUNTIME_DIR/.venv/bin/python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$HOME/.omlx" || true
-
-echo "4/4 Building Alloy.app and installing to /Applications..."
-ALLOY_RUNTIME_REPO="$RUNTIME_DIR" "$REPO_DIR/apps/Alloy/scripts/build-app.sh" --rebuild --install
-if [[ "$RUNTIME_DIR" != "$REPO_DIR" ]]; then
-    defaults write day.quotie.Alloy repoPath "$RUNTIME_DIR" 2>/dev/null || true
-fi
-
-INSTALLED_APP="/Applications/Alloy.app"
-if [[ ! -d "$INSTALLED_APP" && -d "$HOME/Applications/Alloy.app" ]]; then
-    INSTALLED_APP="$HOME/Applications/Alloy.app"
-fi
+"$REPO_DIR/.venv/bin/python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$HOME/.omlx" || true
 
 echo ""
 echo "Alloy is installed!"
-echo "  App:            ${INSTALLED_APP}  (or open via Spotlight: Alloy)"
 echo "  Model library:  ~/.omlx/models"
-echo "  CLI / MCP:      alloy gui   |   alloy mcp   |   uv --project \"$REPO_DIR\" run alloy"
-
-if [[ "$OPEN_AFTER" == true ]]; then
-    open -a "$INSTALLED_APP"
-fi
+echo "  CLI / MCP:      alloy serve   |   alloy sync --dry-run   |   alloy mcp"
+echo "  macOS GUI:      use upstream oMLX.app (https://github.com/jundot/omlx/releases)"

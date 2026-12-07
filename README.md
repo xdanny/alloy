@@ -1,24 +1,20 @@
 # Alloy
 
-Run local MLX coding models on Apple Silicon and connect them to **Pi**, **Codex CLI**, **OpenCode**, and **Claude Code** (plus **T3 Code** via Pi) without breaking your cloud configs.
+CLI, 13-tool stdio MCP server, safe multi-harness config sync, and coding benchmarks for local MLX models served by [`oMLX`](https://github.com/jundot/omlx) on Apple Silicon.
 
-Alloy ships three pieces that share a default local model library at `~/.omlx/models` (CLI serving honors `OMLX_MODEL_DIR`, and `Alloy.app` uses the library returned by its bridge when available):
+Use upstream **`oMLX.app`** (or `omlx serve`) for model downloads, server settings, and the macOS menu-bar UI. Use **Alloy** alongside it for the coding-harness layer `oMLX` doesn't cover:
 
-- **Alloy.app:** A native macOS app for starting `oMLX`, downloading hardware-fitting MLX models from Hugging Face, inspecting RAM vs. SSD offload, testing prompts directly or through isolated CLI harnesses, and selectively onboarding coding harnesses.
-- **The `alloy` CLI:** Starts `omlx serve` directly with a RAM-scaled memory limit, tunes per-model settings, runs greedy speed checks, checks harness CLI versions, and syncs selected or configured harnesses.
-- **A 13-tool stdio MCP server (`alloy mcp`):** Lets any MCP-capable coding agent inspect, load, tune, benchmark, and sync local models on its own.
-
-![Alloy + T3 Code with Pi Demo](assets/alloy-t3-demo.gif)
-
-*[Watch the full 60fps 1080p demo video (`assets/alloy-t3-demo.mp4`)](assets/alloy-t3-demo.mp4)*
+- **Safe multi-model harness sync (`alloy sync`, `alloy pi`, `alloy codex`):** Discovers live models from `oMLX`, writes **Pi**, **Codex CLI**, **OpenCode**, and **Claude Code** (plus **T3 Code** via Pi) configs with preview hashes and bounded backups, wires Qwen4 thinking-level maps, and checks harness CLI versions against npm without breaking your cloud defaults.
+- **13-tool stdio MCP server (`alloy mcp`):** Lets any MCP-capable coding agent inspect, load, unload, tune, speed-check, search/download, and sync local models directly.
+- **Reproducible coding-harness benchmarks (`alloy bench`):** 3-track serving, LiveCodeBench Lite, and multi-file Codex worktree evaluations plus published M5 Pro 64 GiB results.
 
 ---
 
 ## Install (Apple Silicon macOS)
 
-`Alloy.app` runs on Apple Silicon Macs running macOS 15+. Building from source requires a Swift 6.2+ toolchain and a macOS SDK with macOS 26 APIs (`xcode-select --install` or Xcode). Building the pinned `oMLX` runtime from source also requires Metal toolchain support (`xcrun metal --version`).
+Requires Apple Silicon macOS and `uv` (installed automatically if missing). Building the pinned `oMLX` runtime from source via `alloy setup` also requires Metal toolchain support (`xcrun metal --version`); if you already run upstream `oMLX.app` or Homebrew `omlx`, Alloy attaches directly to it on `http://127.0.0.1:8000`.
 
-Install `/Applications/Alloy.app` (or `~/Applications/Alloy.app`), the Python bridge via `uv`, and the global `alloy` CLI in one command:
+Install the `alloy` CLI and prepare `~/.omlx/models` in one command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash
@@ -29,38 +25,22 @@ Or install from a local clone:
 ```bash
 git clone https://github.com/xdanny/alloy.git
 cd alloy
-./scripts/install-alloy.sh --open
+./scripts/install-alloy.sh
 ```
 
-When run via `curl | bash` or from a clone inside `Documents`, `Downloads`, or `Desktop`, the installer stages the Python bridge into `~/.local/share/alloy` so `/Applications/Alloy.app` launches without macOS folder permission prompts (the staged mirror omits GUI build sources). The installer prepares empty `~/.omlx/models` and `~/.omlx/drafts` folders and installs the global `alloy` CLI on a best-effort basis; on a fresh Mac without an existing `oMLX` server, run `alloy setup --no-download` (or install `omlx` via Homebrew) and download a checkpoint before serving.
-
-To build a drag-to-Applications `.dmg` for sharing (note that `--install` stops and replaces any running local `Alloy.app`, and the `.dmg` strips the machine-specific bridge path so recipients still need a local bridge/runtime):
-
-```bash
-uv run alloy gui --rebuild --install --dmg --build-only
-# Output: apps/Alloy/.build/Alloy.dmg
-```
+The installer syncs the Python environment with `uv`, installs the global `alloy` CLI via `uv tool`, ensures `~/.omlx/models` and `~/.omlx/drafts` exist, and initializes a loopback API key in `~/.omlx/settings.json` if none is configured yet.
 
 ---
 
 ## Start Serving & Connect Harnesses
 
-You can run the full workflow from `Alloy.app` or from the terminal.
-
-### In Alloy.app
-
-1. Open **Alloy** from `/Applications` or Spotlight and click **Start Server**. Alloy attaches to an already-reachable `oMLX` server or launches `omlx serve` directly with an automatic memory limit (`max(8, floor(RAM * 0.75))` GB — `48 GB` on a 64 GB Mac, `27 GB` on a 36 GB Mac — or your custom limit in Settings `⌘,`) while preserving `~/.omlx/model_settings.json`. If an oMLX server on loopback returns HTTP 401, click **Configure Local Key & Restart** in Models, or enter your API key in Settings.
-2. Download a model with **Add Model (`⇧⌘A`)** or click **Load Model** on an installed checkpoint. Loading never overwrites custom model settings; hardware-aware recipes live in **Model Settings → Stage Recommended** and **Speculative Decoding → Use Recommended Decoding**. If a checkpoint requires `trust_remote_code`, Models lists its top-level `.py` files with **Reveal in Finder** and a confirmed **Enable Trust Remote Code & Load** action.
-3. Open **Chat (`⌘2`)** to test prompts directly or run multi-turn isolated sessions through **Pi**, **Codex**, **OpenCode**, or **Claude** against a Scratch or chosen workspace — or use **Compare Harnesses…** in the `•••` menu to run selected executors sequentially on the same prompt.
-4. Open **Connect (`⌘3`)** to inspect all four coding harnesses (**Pi**, **Codex**, **OpenCode**, **Claude Code**) along with installed CLI versions and click-to-copy update pills when behind npm. Check only the harnesses you want to onboard or sync, then click **Review & Onboard Selected (N)…** (or **Review & Sync Selected (N)…**) to inspect one combined diff before writing.
-
-### From the CLI
-
 ```bash
-# 1. Install pinned oMLX + Metal kernels and download a starter model + DFlash2 draft
+# 1. Optional: install pinned oMLX + Metal kernels and download a starter model + DFlash2 draft
+#    (Skip if you already manage models in upstream oMLX.app)
 alloy setup --models qwen4-6bit          # or qwen4-5bit / qwen4 on a 36 GB Mac
 
-# 2. Start oMLX directly (auto RAM guard, preserves ~/.omlx/model_settings.json)
+# 2. Start oMLX directly with an auto RAM guard (preserves ~/.omlx/model_settings.json)
+#    (Skip if oMLX.app is already running)
 alloy serve
 
 # 3. Install Pi, sync local models to Pi, and optionally enable T3 Code's Pi provider
@@ -68,7 +48,7 @@ npm install -g @earendil-works/pi-coding-agent
 alloy pi --model qwen4-6bit --thinking high --configure-t3
 ```
 
-On unconfigured loopback servers, Alloy saves a random API key to `~/.omlx/settings.json` with file mode `0600`. It keeps API key verification enabled and replaces wildcard CORS (`["*"]`) with an empty list. The CLI and MCP use `OMLX_API_KEY` when set and otherwise read the saved key for loopback URLs. Connect updates Pi and OpenCode when their saved key differs. The recovery button tries the saved key before restarting oMLX.
+On unconfigured loopback servers, Alloy saves a random 256-bit API key (`alloy_…`) to `~/.omlx/settings.json` with file mode `0600`. It keeps API key verification enabled and replaces wildcard CORS (`["*"]`) with an empty list. The CLI and MCP use `OMLX_API_KEY` when set and otherwise read the saved key for loopback URLs. Sync updates Pi and OpenCode when their saved key differs.
 
 If you downloaded a different 36 GB checkpoint (`qwen4-5bit` or `qwen4`), pass that alias to `alloy pi --model …`. After reloading T3 Code, pick `Pi → omlx/<installed-slug>` (context window comes from discovered catalog metadata; thinking level comes from Pi's setting or launch choice).
 
@@ -76,11 +56,11 @@ If you downloaded a different 36 GB checkpoint (`qwen4-5bit` or `qwen4`), pass t
 
 ## How Harness Sync Works
 
-Alloy discovers installed checkpoints from live `/admin/api/models` (falling back to scanning `~/.omlx/models`, including nested downloads, saved `model_settings.json`, and tokenizer/template metadata, when the live request fails or returns an auth error):
+Alloy discovers installed chat/VLM checkpoints from live `/admin/api/models` — filtering out hidden, helper, virtual (`builtin://`), and non-chat (`embedding`, `rerank`, `audio`/`asr`/`tts`) entries — and falls back to scanning `~/.omlx/models` (including nested downloads, saved `model_settings.json`, and tokenizer/template metadata) when the live request fails or returns an auth error:
 
 - **Adds models with discovered metadata:** reads available context window, output limit, vision, and reasoning metadata (falling back to family/template heuristics and defaults when fields are absent) so non-reasoning checkpoints avoid Qwen4 thinking flags.
-- **Prunes removed Alloy-managed models:** tracks Alloy-managed IDs in `~/.omlx/alloy-sync-state.json`. Moving a model to Trash hides it immediately in the app (oMLX's live catalog refreshes once idle if another model is loaded) and subsequent syncs prune removed Alloy-managed entries while keeping other providers intact. Sync updates any entry sharing a discovered local ID, and Codex profile sync ensures the profile's selected model stays listed.
-- **Selective or automatic sync with preview hashing:** auto-sync runs only when enabled in Settings with a valid local bridge and loopback endpoint. Implicit `alloy sync` updates already-configured Pi, OpenCode, and Codex profiles; explicit `--clients` can onboard unconfigured harnesses too (including `t3` for T3 Code's Pi bridge). The GUI — and `alloy sync --expected-hash` — re-verify the preview hash under a file lock before writing.
+- **Prunes removed Alloy-managed models:** tracks Alloy-managed IDs in `~/.omlx/alloy-sync-state.json` and prunes removed Alloy-managed entries on sync while keeping your cloud providers intact. Sync updates any entry sharing a discovered local ID, and Codex profile sync ensures the profile's selected model stays listed.
+- **Selective sync with preview hashing:** implicit `alloy sync` updates already-configured Pi, OpenCode, and Codex profiles; explicit `--clients` can onboard unconfigured harnesses too (including `t3` for T3 Code's Pi bridge). Pass `--dry-run --json` to inspect the diff plan and `preview_hash`, then `--expected-hash` to re-verify under a file lock before writing.
 - **Bounded backups & default safety:** existing modified files get one `.pre-alloy.bak` on first edit plus one rolling `.alloy.bak`. Syncing updates model lists without changing existing defaults unless you opt in (Pi populates an unset default when no default exists).
 
 ---
@@ -217,11 +197,9 @@ alloy configure --model-profile 64gb
 alloy bench --full
 alloy bench --full --track coding --thinking on --max-tokens 16384
 
-# Run all automated test suites (36 Python, 60 Swift, results check, 13 live AX steps)
+# Run automated test suite (37 Python tests + benchmark results consistency check)
 uv run python -m unittest discover -s tests -v
-(cd apps/Alloy && swift test)
 uv run python scripts/export_results.py --check
-swift scripts/ui_e2e_test.swift      # uses /Applications/Alloy.app or ALLOY_UI_TEST_APP; skips AX checks if Accessibility is denied
 ```
 
 ---
@@ -239,11 +217,11 @@ swift scripts/ui_e2e_test.swift      # uses /Applications/Alloy.app or ALLOY_UI_
 
 | Symptom | Fix |
 | --- | --- |
-| HTTP 401 from an unconfigured local or Homebrew `oMLX` server | Click **Configure Local Key & Restart** in Models (generates a `0600` loopback API key and narrows wildcard CORS) or enter your API key in Settings (`⌘,`). |
-| Model refuses to load without `trust_remote_code` | Inspect the listed top-level `.py` files via **Reveal in Finder**, then confirm **Enable Trust Remote Code & Load** in Models. |
+| HTTP 401 from an unconfigured local or Homebrew `oMLX` server | Set `OMLX_API_KEY` or run `./scripts/install-alloy.sh` / `alloy serve` (which generates a `0600` loopback API key in `~/.omlx/settings.json` and narrows wildcard CORS), then restart `oMLX`. |
+| Model refuses to load without `trust_remote_code` | Inspect any `.py` files in the model folder under `~/.omlx/models/<slug>`, then enable `trust_remote_code` in `oMLX.app` or via `alloy model tune <slug> --set trust_remote_code=true`. |
 | HTTP 409 mentioning `xgrammar` | Run `alloy setup --no-download` to install `xgrammar` and `tiktoken` in the pinned oMLX venv, then restart (Homebrew/custom servers use their own environment). |
-| HTTP 507 at the memory limit | On supported models, set **Model Settings → PLE Residency → SSD Offload** and apply (or apply Recommended Settings), or raise the **Memory Limit** in Alloy Settings (`⌘,`) and restart the managed server. |
-| Inkling times out in Codex | Enable `thinking_budget_enabled=true` and `thinking_budget_tokens=2048` in Model Settings (or via `alloy model tune`). |
+| HTTP 507 at the memory limit | On supported models, enable SSD PLE offload (`alloy model tune <slug> --set qwen4_ple_ssd_offload=true` or `alloy_apply_suggested_specs`), or raise the memory limit in `oMLX.app` / `alloy serve`. |
+| Inkling times out in Codex | Enable `thinking_budget_enabled=true` and `thinking_budget_tokens=2048` via `alloy model tune inkling --set thinking_budget_enabled=true --set thinking_budget_tokens=2048` or `oMLX.app`. |
 | Qwen3.5 has no MTP head | Run `alloy configure --model qwen3.5` on an idle server to trigger `import-mtplx`. |
 | Unknown model serves a fallback | Run online `alloy configure` (which writes `model_fallback=false` for discovered pinned models) or set `model_fallback: false` in `~/.omlx/settings.json`. |
 

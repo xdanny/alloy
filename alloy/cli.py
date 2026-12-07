@@ -210,7 +210,7 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
             return None
         base.mkdir(parents=True, exist_ok=True)
 
-    # Alloy.app takes the same lock so concurrent starts agree on the key.
+    # Concurrent starts take the same lock so they agree on the key.
     fd = os.open(base, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -463,48 +463,6 @@ def _pi(args: argparse.Namespace) -> None:
         os.execvpe("pi", ["pi", "--model", f"omlx/{args.model}", "--thinking", args.thinking, *args.pi_args], os.environ)
 
 
-def _gui(args: argparse.Namespace) -> None:
-    """Open installed Alloy.app, or build & install when requested."""
-    if platform.system() != "Darwin":
-        raise RuntimeError("Studio GUI requires macOS.")
-    installed_candidates = [
-        Path("/Applications/Alloy.app"),
-        Path.home() / "Applications" / "Alloy.app",
-    ]
-    needs_build = bool(args.rebuild or args.install or args.dmg or args.build_only)
-    if not needs_build:
-        installed = next((p for p in installed_candidates if p.is_dir()), None)
-        if installed is not None:
-            subprocess.run(["open", "-a", str(installed)], check=True)
-            return
-
-    studio_dir = ROOT / "apps" / "Alloy"
-    build_script = studio_dir / "scripts" / "build-app.sh"
-    if not build_script.is_file():
-        raise RuntimeError(
-            f"Alloy.app is not installed and build sources were not found at {build_script}. "
-            "Reinstall with: curl -fsSL https://raw.githubusercontent.com/xdanny/alloy/main/scripts/install-alloy.sh | bash"
-        )
-    cmd = ["/bin/bash", str(build_script)]
-    if args.rebuild:
-        cmd.append("--rebuild")
-    if args.install:
-        cmd.append("--install")
-    if args.dmg:
-        cmd.append("--dmg")
-    subprocess.run(cmd, cwd=str(studio_dir), check=True)
-    app_candidates = [
-        *(installed_candidates if args.install else []),
-        studio_dir / ".build" / "Alloy.app",
-        *installed_candidates,
-    ]
-    app_bundle = next((p for p in app_candidates if p.is_dir()), None)
-    if app_bundle is None:
-        raise RuntimeError("Built .app bundle not found in /Applications or apps/Alloy/.build/")
-    if not args.build_only:
-        subprocess.run(["open", "-a", str(app_bundle)], check=True)
-
-
 def _bench(args: argparse.Namespace) -> None:
     runtime_python = _venv(args.manifest["runtime"]) / "bin" / "python"
     python = str(runtime_python) if os.access(runtime_python, os.X_OK) else sys.executable
@@ -636,13 +594,6 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     bench.add_argument("--codex-timeout", type=float, default=180)
     bench.add_argument("--codex-max-turns", type=int, default=12)
     bench.set_defaults(run=_bench)
-
-    gui = commands.add_parser("gui", help="Build, install, and launch Alloy.app")
-    gui.add_argument("--rebuild", action="store_true", help="Force release rebuild of Alloy.app")
-    gui.add_argument("--install", action="store_true", help="Install Alloy.app into /Applications (or ~/Applications)")
-    gui.add_argument("--dmg", action="store_true", help="Also package a drag-to-Applications Alloy.dmg")
-    gui.add_argument("--build-only", action="store_true", help="Build (and install if requested) without launching")
-    gui.set_defaults(run=_gui)
 
     mcp = commands.add_parser("mcp", help="Run the Alloy stdio MCP server so AI harnesses can control local MLX models")
     mcp.set_defaults(run=lambda _a: run_mcp_stdio())
