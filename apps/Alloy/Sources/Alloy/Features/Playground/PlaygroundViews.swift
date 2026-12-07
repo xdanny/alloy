@@ -847,108 +847,6 @@ private final class HarnessCompareModel {
     }
 }
 
-// MARK: - BenchmarkModel (Lives cleanly inside DiagnosticsSheet)
-
-@Observable
-final class BenchmarkModel {
-    var promptLengths: Set<Int> = [1024, 8192, 32768]
-    var generationLength = 128
-    var batchSizes: Set<Int> = []
-    var contextProfile = "code_python"
-    var warmupMode = "quick"
-    private(set) var isRunning = false
-    private(set) var benchID: String?
-    private(set) var progress: (phase: String, message: String, current: Int, total: Int)?
-    private(set) var results: [BenchResult] = []
-    private(set) var error: String?
-    private var previouslyLoaded: [String] = []
-    private var runGeneration: UInt64 = 0
-    private var task: Task<Void, Never>?
-
-    func requestStart(app: AppModel) {
-        guard let model = app.effectiveSelectedModelID else {
-            app.toasts.show("Select a model first", kind: .warning)
-            return
-        }
-        let active = app.telemetry.activeRequestCount
-        let clientNote = active > 0 ? "\(active) active request(s) will be aborted. " : "Connected clients will stall until it finishes. "
-        app.confirmation = PendingConfirmation(
-            title: "Run oMLX built-in benchmark on \(ModelAliases.alias(for: model))?",
-            message: "\(clientNote)oMLX unloads all models and runs greedy (temperature 0).",
-            actionTitle: "Start Benchmark",
-            destructive: true
-        ) { [weak self] in
-            self?.start(app: app, model: model)
-        }
-    }
-
-    private func start(app: AppModel, model: String) {
-        runGeneration &+= 1
-        let gen = runGeneration
-        previouslyLoaded = app.telemetry.loadedModels.map(\.id)
-        benchID = nil
-        results.removeAll()
-        error = nil
-        isRunning = true
-        let req = BenchmarkRequest(modelID: model, promptLengths: promptLengths.sorted(),
-                                   generationLength: generationLength, batchSizes: batchSizes.sorted(),
-                                   contextProfile: contextProfile, warmupMode: warmupMode)
-        task = Task {
-            defer {
-                if runGeneration == gen {
-                    isRunning = false
-                    progress = nil
-                }
-            }
-            do {
-                let started = try await app.client.benchStart(req)
-                guard let id = started["bench_id"]?.string ?? started["id"]?.string else {
-                    throw OMLXError.invalidResponse("No bench_id returned")
-                }
-                if runGeneration != gen || Task.isCancelled {
-                    try? await app.client.benchCancel(id)
-                    return
-                }
-                benchID = id
-                for try await ev in await app.client.benchStream(id) {
-                    guard runGeneration == gen else { return }
-                    guard let json = try? JSONValue.parse(ev.data) else { continue }
-                    let parsed = BenchEvent(json: json)
-                    switch parsed {
-                    case .progress(let phase, let msg, let cur, let tot): progress = (phase, msg, cur, tot)
-                    case .result(let r): results.append(r)
-                    case .error(let msg): error = msg
-                    default: break
-                    }
-                    if parsed.isTerminal { break }
-                }
-                if runGeneration == gen, self.error == nil, !previouslyLoaded.isEmpty {
-                    let toReload = previouslyLoaded
-                    app.toasts.show("Benchmark finished.", kind: .success, actionTitle: "Reload prior models", duration: .seconds(10)) {
-                        for mid in toReload { app.load(mid) }
-                    }
-                }
-            } catch {
-                if runGeneration == gen && !Task.isCancelled {
-                    self.error = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    func cancel(app: AppModel) {
-        runGeneration &+= 1
-        task?.cancel()
-        task = nil
-        if let id = benchID {
-            benchID = nil
-            Task { try? await app.client.benchCancel(id) }
-        }
-        isRunning = false
-        progress = nil
-    }
-}
-
 // MARK: - Canonical Chat View (Lean Ribbon, Smooth Auto-Scroll, In-Chat Harness Testing)
 
 struct PlaygroundView: View {
@@ -977,7 +875,11 @@ struct PlaygroundView: View {
                                 .fill(model.loaded ? Palette.live : Color.clear)
                                 .overlay(Circle().stroke(model.loaded ? Palette.live : Palette.text3, lineWidth: 1.25))
                                 .frame(width: 7, height: 7)
-                            Text(model.alias).font(.callout.weight(.semibold)).foregroundStyle(Palette.text)
+                            Text(model.alias)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(Palette.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(Palette.text3)
@@ -1002,6 +904,19 @@ struct PlaygroundView: View {
                     .fixedSize()
                     .accessibilityIdentifier(AccessibilityID.chatNewChatButton)
                 }
+
+                Button {
+                    if !pm.entries.isEmpty { app.templates.importFromPlayground(pm.entries) }
+                    app.showTemplateInspector = true
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .frame(width: 26, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Inspect Rendered Prompt…")
+                .accessibilityIdentifier(AccessibilityID.chatInspectPromptButton)
+                .help("Inspect Rendered Prompt")
+                .disabled(model == nil)
 
                 Menu {
                     Button("Compare Harnesses…") {
@@ -1032,14 +947,6 @@ struct PlaygroundView: View {
                     }
                     .disabled(model == nil)
 
-                    Divider()
-                    Button("Inspect Prompt Template…") {
-                        if !pm.entries.isEmpty {
-                            app.templates.importFromPlayground(pm.entries)
-                        }
-                        app.showTemplateInspector = true
-                    }
-                    .disabled(model == nil)
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.callout.weight(.semibold))
@@ -1050,7 +957,7 @@ struct PlaygroundView: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityIdentifier(AccessibilityID.chatRunSampleMenu)
-                .help("Sample checks, Connect shortcuts, and prompt inspector")
+                .help("Compare harnesses, run samples, and open Connect")
             }
             .padding(.horizontal, Space.xl)
             .padding(.vertical, Space.s + 2)
@@ -1058,15 +965,13 @@ struct PlaygroundView: View {
                 Hairline()
             }
 
-            if !app.phase.isRunning {
-                ServerOfflineEmptyState()
-            } else if emptyLibrary {
+            if emptyLibrary && pm.entries.isEmpty {
                 EmptyState(
                     symbol: "cube",
                     title: "Download a model to start chatting",
-                    message: "Add an Apple Silicon MLX model from Hugging Face, then test it directly or through Pi, Codex, OpenCode, and Claude."
+                    message: "Download an Apple Silicon MLX model in oMLX, then select it in the sidebar."
                 ) {
-                    Button("Discover models…") { app.showModelBrowser = true }
+                    Button("Open oMLX") { app.openOMLX() }
                         .buttonStyle(AlloyPrimaryButtonStyle())
                 }
             } else {
@@ -1579,7 +1484,7 @@ private struct ChatMessageRow: View {
     @State private var thinkingAutoFollow = true
     @State private var thinkingUserScrolling = false
     @State private var expandedLongPrompt = false
-    @State private var showDiagnostics = false
+    @State private var showCLIOutput = false
 
     private var attributionLabel: String? {
         guard let mid = entry.modelID else { return nil }
@@ -1758,7 +1663,7 @@ private struct ChatMessageRow: View {
                 }
 
                 if !entry.isStreaming && (!entry.diagnostics.isEmpty || !entry.stderrTail.isEmpty) {
-                    DisclosureGroup("Diagnostics", isExpanded: $showDiagnostics) {
+                    DisclosureGroup("Diagnostics", isExpanded: $showCLIOutput) {
                         VStack(alignment: .leading, spacing: Space.xs) {
                             ForEach(entry.diagnostics, id: \.self) { line in
                                 Text(line).font(Typo.monoCaption).foregroundStyle(Palette.text2).textSelection(.enabled)
@@ -2004,7 +1909,8 @@ private struct FloatingComposer: View {
         @Bindable var pm = app.playground
         let model = app.selectedModel
         let busy = pm.chatBusy || pm.comparison.isRunning
-        let canSend = !pm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model != nil && !busy
+        let canSend = app.phase.isRunning && model != nil && !busy
+            && !pm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let coldStart = (model != nil && model?.loaded == false)
 
         VStack(alignment: .leading, spacing: Space.xs) {
@@ -2124,6 +2030,8 @@ private struct FloatingComposer: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
+                        .accessibilityLabel("Workspace")
+                        .accessibilityIdentifier(AccessibilityID.chatWorkspaceMenu)
                         .help({
                             let turns = pm.visibleSessionTurns(app: app)
                             let label = "Working directory for \(pm.selectedHarness.label) (read-only tools)"
@@ -2337,220 +2245,5 @@ private struct RequestOptionsPopover: View {
                 .overlay(Capsule().strokeBorder(active ? Palette.thinking.opacity(0.55) : Palette.hairline, lineWidth: 0.75))
         }
         .buttonStyle(.plain)
-    }
-}
-
-// MARK: - SpeedCheckView & BenchmarkView (DiagnosticsSheet)
-
-struct SpeedCheckView: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        @Bindable var sc = app.speedCheck
-        let selected = app.effectiveSelectedModelID ?? ""
-        let alias = ModelAliases.alias(for: selected)
-        let baseline = app.experiments.baseline(for: selected)
-        let latest = app.experiments.latest(for: selected)
-        let isLoaded = app.selectedModel?.loaded == true
-        let isLoadingSelected = app.telemetry.busyModels.contains(selected)
-        let matchingResult = sc.result?.model == selected ? sc.result : nil
-        let runningOtherModel = sc.isRunning && sc.model != nil && sc.model != selected
-
-        ScrollView {
-            VStack(alignment: .leading, spacing: Space.l) {
-                Text("Runs real API requests against **\(alias)** with your active serving settings. Never unloads models.")
-                    .font(.callout).foregroundStyle(Palette.text2)
-
-                HStack(spacing: Space.m) {
-                    TactileSegmentedControl(
-                        selection: $sc.sampling,
-                        options: SamplingMode.allCases.map { ($0, $0.label) },
-                        tint: Palette.compute
-                    )
-                    .disabled(sc.isRunning)
-
-                    Stepper("Runs: \(sc.runs)", value: $sc.runs, in: 1...5)
-                        .disabled(sc.isRunning)
-                    Spacer()
-
-                    if sc.isRunning {
-                        Button("Cancel") { sc.cancel() }
-                            .buttonStyle(AlloySecondaryButtonStyle(tint: Palette.Status.bad))
-                    } else if isLoaded {
-                        Button("Run Speed Check") { app.runSpeedCheck(model: selected) }
-                            .buttonStyle(AlloyPrimaryButtonStyle())
-                            .disabled(selected.isEmpty)
-                    } else {
-                        Button {
-                            app.loadAndRunSpeedCheck(model: selected)
-                        } label: {
-                            if isLoadingSelected {
-                                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Loading…") }
-                            } else {
-                                Text("Load & Run Speed Check")
-                            }
-                        }
-                        .buttonStyle(AlloyPrimaryButtonStyle())
-                        .disabled(selected.isEmpty || isLoadingSelected)
-                    }
-                }
-
-                if runningOtherModel, let activeModel = sc.model {
-                    StatusLine(kind: .busy, text: "Speed Check currently running on \(ModelAliases.alias(for: activeModel))…")
-                }
-
-                let showChecklist = (sc.isRunning && sc.model == selected) || (sc.model == selected && sc.steps.contains {
-                    if case .pending = $0.state { return false }
-                    return true
-                })
-                if showChecklist {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(sc.steps.enumerated()), id: \.element.id) { idx, step in
-                            if idx > 0 { Hairline() }
-                            HStack(spacing: Space.s) {
-                                stepIcon(step.state)
-                                Text(step.title).font(.callout)
-                                Spacer()
-                                if let detail = stepDetail(step.state) {
-                                    Text(detail).font(Typo.monoSmall).foregroundStyle(Palette.text2)
-                                }
-                            }
-                            .padding(.horizontal, Space.m)
-                            .padding(.vertical, 9)
-                        }
-                    }
-                    .elevatedCard(radius: Radius.card)
-                }
-
-                if let res = matchingResult {
-                    VStack(alignment: .leading, spacing: Space.s) {
-                        HStack(spacing: Space.xs) {
-                            Text("Latest Run · \(alias)").sectionLabelStyle()
-                            Text("· \(Fmt.dayTime(res.startedAt))")
-                                .font(Typo.monoCaption)
-                                .foregroundStyle(Palette.text3)
-                        }
-                        let ttft = Fmt.durationParts(res.metrics.ttftWarmS)
-                        HStack(spacing: Space.l) {
-                            MetricCell(label: "Decode", value: Fmt.tps(res.metrics.decodeTPSMedian), unit: "tok/s",
-                                       delta: Fmt.delta(res.metrics.decodeTPSMedian, vs: baseline?.metrics.decodeTPSMedian))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            MetricCell(label: "8K Prefill", value: Fmt.tps(res.metrics.prefillTPS8K), unit: "tok/s",
-                                       delta: Fmt.delta(res.metrics.prefillTPS8K, vs: baseline?.metrics.prefillTPS8K))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            MetricCell(label: "Warm TTFT", value: ttft.value, unit: ttft.unit,
-                                       delta: Fmt.delta(res.metrics.ttftWarmS, vs: baseline?.metrics.ttftWarmS), deltaPositiveIsGood: false)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            MetricCell(label: "Peak oMLX RAM", value: res.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB",
-                                       delta: Fmt.delta(res.metrics.ramGiBPeak, vs: baseline?.metrics.ramGiBPeak), deltaPositiveIsGood: false)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .elevatedCard(radius: Radius.card)
-                } else if let latest {
-                    VStack(alignment: .leading, spacing: Space.s) {
-                        let provenance = [Fmt.dayTime(latest.ts), latest.serverProfile, ModelEntry.speculativeSummary(from: latest.settings)]
-                            .compactMap { $0?.isEmpty == false ? $0 : nil }
-                            .joined(separator: " · ")
-                        HStack(spacing: Space.xs) {
-                            Text("Last Recorded · \(alias)").sectionLabelStyle()
-                            Text("· \(provenance)")
-                                .font(Typo.monoCaption)
-                                .foregroundStyle(Palette.text3)
-                        }
-                        let ttft = Fmt.durationParts(latest.metrics.ttftWarmS)
-                        HStack(spacing: Space.l) {
-                            MetricCell(label: "Decode", value: Fmt.tps(latest.metrics.decodeTPSMedian), unit: "tok/s")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            MetricCell(label: "8K Prefill", value: Fmt.tps(latest.metrics.prefillTPS8K), unit: "tok/s")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            MetricCell(label: "Warm TTFT", value: ttft.value, unit: ttft.unit)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            MetricCell(label: "Peak oMLX RAM", value: latest.metrics.ramGiBPeak.map { String(format: "%.1f", $0) } ?? "—", unit: "GiB")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .elevatedCard(radius: Radius.card)
-                }
-            }
-            .padding(Space.xl)
-        }
-    }
-
-    @ViewBuilder
-    private func stepIcon(_ state: SpeedCheckStep.State) -> some View {
-        switch state {
-        case .pending: Image(systemName: "circle").foregroundStyle(Palette.text3)
-        case .running: ProgressView().controlSize(.mini)
-        case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.Status.ok)
-        case .failed: Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.Status.bad)
-        case .skipped: Image(systemName: "minus.circle").foregroundStyle(Palette.text3)
-        }
-    }
-
-    private func stepDetail(_ state: SpeedCheckStep.State) -> String? {
-        switch state {
-        case .done(let s), .failed(let s), .skipped(let s): s
-        default: nil
-        }
-    }
-}
-
-struct BenchmarkView: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        @Bindable var bm = app.benchmark
-        ScrollView {
-            VStack(alignment: .leading, spacing: Space.l) {
-                Banner(tint: Palette.Status.warn) {
-                    Text("oMLX's built-in benchmark **unloads all models**, runs **greedy (temperature 0)**, and stalls connected clients until it finishes.")
-                }
-
-                HStack {
-                    Text("Target: **\(app.selectedModel?.alias ?? "none")**").font(.callout)
-                    Spacer()
-                    Stepper("Gen: \(bm.generationLength)", value: $bm.generationLength, in: 32...1024, step: 32)
-                    if bm.isRunning {
-                        Button("Cancel") { bm.cancel(app: app) }
-                            .buttonStyle(AlloySecondaryButtonStyle(tint: Palette.Status.bad))
-                    } else {
-                        Button("Start Benchmark…") { bm.requestStart(app: app) }
-                            .buttonStyle(AlloyPrimaryButtonStyle())
-                            .disabled(bm.promptLengths.isEmpty || app.selectedModel == nil)
-                    }
-                }
-
-                FlowLayout(spacing: Space.xs, lineSpacing: Space.xs) {
-                    ForEach(BenchConstants.promptLengths, id: \.self) { pp in
-                        ToggleChip(title: BenchConstants.label(pp), isOn: Binding(
-                            get: { bm.promptLengths.contains(pp) },
-                            set: { if $0 { bm.promptLengths.insert(pp) } else { bm.promptLengths.remove(pp) } }
-                        ), disabled: bm.isRunning)
-                    }
-                }
-
-                if let p = bm.progress { StatusLine(kind: .busy, text: "\(p.phase): \(p.message) (\(p.current)/\(p.total))") }
-                if let err = bm.error { StatusLine(kind: .bad, text: err) }
-
-                if !bm.results.isEmpty {
-                    Hairline()
-                    ForEach(bm.results) { r in
-                        HStack {
-                            Text("\(r.testType) · \(BenchConstants.label(r.pp))").font(Typo.monoSmall).frame(width: 120, alignment: .leading)
-                            Text("Prefill \(Fmt.tps(r.processingTPS)) tok/s").font(Typo.monoSmall)
-                            Spacer()
-                            Text("Decode \(Fmt.tps(r.genTPS)) tok/s").font(Typo.monoSmall.weight(.medium))
-                            Text("TTFT \(r.ttftMs.map { Fmt.duration($0 / 1000) } ?? "—")").font(Typo.monoCaption).foregroundStyle(Palette.text2)
-                        }
-                    }
-                }
-            }
-            .padding(Space.xl)
-        }
     }
 }

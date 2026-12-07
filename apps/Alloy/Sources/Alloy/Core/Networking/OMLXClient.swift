@@ -223,18 +223,10 @@ actor OMLXClient {
     @discardableResult
     func restartServer() async throws -> JSONValue { try await send("POST", "/admin/api/server/restart", timeout: 10).0 }
 
-    // MARK: Tokenize & bench
+    // MARK: Tokenize
 
     func tokenize(_ request: TokenizeChatRequest) async throws -> TokenizeResponse {
         TokenizeResponse(json: try await send("POST", "/v1/tokenize", body: request.json, timeout: 60).0)
-    }
-
-    func benchStart(_ request: BenchmarkRequest) async throws -> JSONValue {
-        try await send("POST", "/admin/api/bench/start", body: request.json, timeout: 30).0
-    }
-
-    func benchCancel(_ id: String) async throws {
-        try await send("POST", "/admin/api/bench/\(OMLXPaths.modelComponent(id))/cancel")
     }
 
     // MARK: Hugging Face search & mount

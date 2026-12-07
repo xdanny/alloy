@@ -50,13 +50,6 @@ struct AlloyApp: App {
                 .modifier(ContrastAwareRoot())
         }
 
-        Window("Server Log", id: "log") {
-            LogWindow()
-                .environment(app)
-                .modifier(ContrastAwareRoot())
-        }
-        .defaultSize(width: 900, height: 560)
-        .keyboardShortcut("l", modifiers: [.command, .shift])
     }
 }
 

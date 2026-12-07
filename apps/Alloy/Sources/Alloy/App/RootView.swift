@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct RootView: View {
@@ -13,7 +14,7 @@ struct RootView: View {
                 .navigationSplitViewColumnWidth(min: 236, ideal: 248, max: 280)
         } detail: {
             DetailView()
-                .navigationTitle(navigationTitle)
+                .navigationTitle(app.destination.title)
                 .navigationSubtitle((app.settings.host == "127.0.0.1" && app.settings.port == 8000) ? "" : app.settings.hostPort)
                 .toolbar { MainToolbar() }
         }
@@ -33,17 +34,8 @@ struct RootView: View {
                   primaryButton: c.destructive ? .destructive(Text(c.actionTitle), action: c.action) : .default(Text(c.actionTitle), action: c.action),
                   secondaryButton: .cancel())
         }
-        .sheet(isPresented: $app.showModelBrowser) {
-            HFModelBrowserSheet().environment(app)
-        }
-        .sheet(isPresented: $app.showModelSettings) {
-            ModelSettingsSheet().environment(app)
-        }
         .sheet(isPresented: $app.showTemplateInspector) {
             TemplateInspectorSheet().environment(app)
-        }
-        .sheet(isPresented: $app.showDiagnostics, onDismiss: { app.diagnosticsInitialTab = "speed" }) {
-            DiagnosticsSheet(initialTab: app.diagnosticsInitialTab).environment(app)
         }
         .onAppear {
             app.windowVisible = true
@@ -61,17 +53,7 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in app.windowVisible = false }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in app.windowVisible = true }
     }
-
-    private var navigationTitle: String {
-        switch app.destination {
-        case .serve: "Models"
-        case .playground: "Chat"
-        case .connect: "Connect"
-        }
-    }
 }
-
-// MARK: - Branded Machined Sidebar (Alloy Mark + Top Destination Rail + Structured Model Library + Footer Ring)
 
 private struct Sidebar: View {
     @Environment(AppModel.self) private var app
@@ -86,11 +68,8 @@ private struct Sidebar: View {
         let footerMemory = max(t.modelMemory, loadedSum)
 
         VStack(spacing: 0) {
-            // 1. Top 3 Canonical Destinations (⌘1–⌘3) — starts immediately like native macOS / Linear / OrbStack
             VStack(spacing: 2) {
-                navRow(.serve, title: "Models", symbol: "cube", shortcut: "⌘1")
-                navRow(.playground, title: "Chat", symbol: "text.bubble", shortcut: "⌘2")
-                navRow(.connect, title: "Connect", symbol: "point.3.connected.trianglepath.dotted", shortcut: "⌘3")
+                ForEach(Destination.allCases) { navRow($0) }
             }
             .padding(.horizontal, Space.s)
             .padding(.top, Space.s)
@@ -98,33 +77,12 @@ private struct Sidebar: View {
 
             Hairline().padding(.horizontal, Space.m)
 
-            // 2. Model Library Header with pinned + Discover action (⇧⌘A)
-            HStack(spacing: 6) {
-                Text("Library").sectionLabelStyle()
-                if !t.models.isEmpty {
-                    Text("\(t.loadedModels.count) of \(t.models.count) loaded")
-                        .font(Typo.monoCaption.monospacedDigit())
-                        .foregroundStyle(Palette.text3)
-                }
+            HStack(spacing: Space.s) {
+                Text("Models").sectionLabelStyle()
                 Spacer()
-                Button {
-                    app.showModelBrowser = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(hoveredID == "__add__" ? Palette.text : Palette.text2)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            hoveredID == "__add__" ? Palette.hoverFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(AccessibilityID.sidebarAddModel)
-                .accessibilityLabel("Discover models")
-                .onHover { hoveredID = $0 ? "__add__" : (hoveredID == "__add__" ? nil : hoveredID) }
-                .disabled(!app.phase.isRunning)
-                .help(app.phase.isRunning ? "Discover models on Hugging Face (⇧⌘A)" : "Start the server to discover models")
+                Text("\(t.loadedModels.count) of \(t.models.count) loaded")
+                    .font(Typo.monoCaption.monospacedDigit())
+                    .foregroundStyle(Palette.text2)
             }
             .padding(.leading, Space.s + 10)
             .padding(.trailing, Space.s + 4)
@@ -143,7 +101,6 @@ private struct Sidebar: View {
             Spacer(minLength: Space.s)
             Hairline()
 
-            // 3. Slim single-line memory bar footer (no competing circular ring)
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("oMLX RAM")
@@ -178,109 +135,87 @@ private struct Sidebar: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: app.destination)
     }
 
-    private func sidebarModelRow(_ m: ModelEntry, isSelected: Bool) -> some View {
-        let busy = app.telemetry.busyModels.contains(m.id) || m.isLoading
-        let hovered = hoveredID == m.id
-        let family = ModelMetadataBadge.family(for: m.id)
-        let quant = ModelMetadataBadge.quant(for: m.id)
+    private func sidebarModelRow(_ model: ModelEntry, isSelected: Bool) -> some View {
+        let busy = app.telemetry.busyModels.contains(model.id) || model.isLoading
+        let unavailable = busy || !app.phase.isRunning
+        let action = model.loaded ? "Unload" : "Load"
+        let toggleLoad = { model.loaded ? app.unload(model.id) : app.load(model.id) }
 
-        return Button {
-            app.selectModel(m.id, navigateToModels: app.destination == .serve)
-        } label: {
-            HStack(spacing: 9) {
-                ZStack {
-                    if busy {
-                        ProgressView().controlSize(.mini).scaleEffect(0.72)
-                    } else if m.loaded {
-                        Circle()
-                            .fill(Palette.live)
-                            .frame(width: 7, height: 7)
-                    } else {
-                        Circle()
-                            .stroke(Palette.text3, lineWidth: 1.25)
-                            .frame(width: 7, height: 7)
-                    }
-                }
-                .frame(width: 16, height: 16, alignment: .center)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(m.alias)
+        return HStack(spacing: 6) {
+            Button {
+                app.selectModel(model.id)
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(model.loaded ? Palette.live : Palette.text3)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.alias)
                             .font(.callout.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Palette.text : Palette.text.opacity(0.88))
+                            .foregroundStyle(Palette.text)
                             .lineLimit(1)
-                            .layoutPriority(1)
-                        Spacer(minLength: 4)
-                        Text(m.displaySize)
+                            .truncationMode(.middle)
+                        Text(model.isDefault ? "\(model.displaySize) · Default" : model.displaySize)
                             .font(Typo.monoCaption.monospacedDigit())
-                            .foregroundStyle(m.loaded ? Palette.text : Palette.text2)
-                            .fixedSize()
-                    }
-                    HStack(spacing: 5) {
-                        if let family, !m.alias.localizedCaseInsensitiveContains(family) {
-                            Text(family)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(Palette.text2)
-                        }
-                        Text(quant)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Palette.text3)
-                        if m.isDefault {
-                            Text("· Default")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Palette.text3)
-                        }
-                        Spacer(minLength: 0)
+                            .foregroundStyle(Palette.text2)
+                            .lineLimit(1)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                isSelected
-                    ? Palette.fill
-                    : (hovered ? Palette.hoverFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(AccessibilityID.sidebarModelRow(model.id))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .help(model.id)
+
+            Button(action: toggleLoad) {
+                Group {
+                    if busy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text(action).font(.caption.weight(.medium))
+                    }
+                }
+                .frame(width: 52, height: 22)
+                .background(Palette.fill, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(busy ? "Changing load state for \(model.alias)" : "\(action) \(model.alias)")
+            .accessibilityIdentifier(AccessibilityID.sidebarModelAction(model.id))
+            .disabled(unavailable)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(AccessibilityID.sidebarModelRow(m.id))
-        .onHover { hoveredID = $0 ? m.id : (hoveredID == m.id ? nil : hoveredID) }
+        .padding(.horizontal, 8)
+        .background(
+            isSelected ? Palette.fill : (hoveredID == model.id ? Palette.hoverFill : Color.clear),
+            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        )
+        .onHover { hoveredID = $0 ? model.id : (hoveredID == model.id ? nil : hoveredID) }
         .contextMenu {
-            Button("Show in Models") { app.selectModel(m.id, navigateToModels: true) }
+            Button("\(action) Model", action: toggleLoad)
+                .disabled(unavailable)
             Button("Open in Chat") {
-                app.selectModel(m.id, navigateToModels: false)
+                app.selectModel(model.id)
                 app.open(.playground)
             }
-            Button("Connect Client…") {
-                app.selectModel(m.id, navigateToModels: false)
+            Button("Open in Connect") {
+                app.selectModel(model.id)
                 app.open(.connect)
             }
-            Divider()
-            if m.loaded {
-                Button("Unload Model", role: .destructive) { app.unload(m.id) }
-            } else {
-                Button("Load Model") { app.load(m.id) }
+            if !model.isDefault {
+                Button("Set as Server Default") { app.setDefault(model.id) }
+                    .disabled(!app.phase.isRunning)
             }
-            if !m.isDefault {
-                Button("Set as Server Default") { app.setDefault(m.id) }
-            }
-            Button("Model Settings…") { app.openModelSettings(for: m.id) }
-            if !m.modelPath.isEmpty {
-                Divider()
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: m.modelPath)
-                }
-            }
-            Divider()
-            Button("Move to Trash…", role: .destructive) {
-                app.requestDeleteModel(m)
+            if !model.modelPath.isEmpty {
+                Button("Reveal in Finder") { app.revealInFinder(model.modelPath) }
             }
         }
     }
 
-    private func navRow(_ dest: Destination, title: String, symbol: String, shortcut: String) -> some View {
+    private func navRow(_ dest: Destination) -> some View {
         let active = app.destination == dest
         let hoverKey = "__nav_\(dest.rawValue)"
         let hovered = hoveredID == hoverKey
@@ -288,19 +223,17 @@ private struct Sidebar: View {
             app.open(dest)
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: symbol)
+                Image(systemName: dest.symbol)
                     .font(.callout.weight(active ? .semibold : .regular))
                     .foregroundStyle(active ? Palette.text : Palette.text2)
                     .frame(width: 16, alignment: .center)
-                Text(title)
+                Text(dest.title)
                     .font(.callout.weight(active ? .semibold : .medium))
                     .foregroundStyle(active ? Palette.text : Palette.text2)
                 Spacer()
-                if hovered || active {
-                    Text(shortcut)
-                        .font(Typo.kbdCap)
-                        .foregroundStyle(Palette.text3)
-                }
+                Text("⌘" + String(dest.shortcut.character))
+                    .font(Typo.kbdCap)
+                    .foregroundStyle(Palette.text3)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -316,73 +249,119 @@ private struct Sidebar: View {
     }
 }
 
-struct MiniMemoryBar: View {
-    let used: Int64
-    let cap: Int64
-    var label: String? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if let label {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(label)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Palette.text2)
-                    Spacer()
-                    Text("\(Fmt.gibString(used)) of \(Fmt.gibString(cap, decimals: 0)) GiB")
-                        .font(Typo.monoCaption.monospacedDigit())
-                        .foregroundStyle(Palette.text)
-                        .contentTransition(.numericText())
-                }
-            }
-            GeometryReader { geo in
-                let frac = cap > 0 ? min(1, Double(used) / Double(cap)) : 0
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Palette.fill)
-                    Capsule().fill(frac > 0.9 ? Palette.offload : Palette.compute)
-                        .frame(width: max(3, geo.size.width * frac))
-                        .animation(reduceMotion ? nil : .snappy(duration: 0.35), value: used)
-                }
-            }
-            .frame(height: 5)
-            if label == nil {
-                Text("\(Fmt.gibString(used)) / \(Fmt.gibString(cap, decimals: 0)) GiB")
-                    .font(Typo.monoCaption.monospacedDigit())
-                    .foregroundStyle(Palette.text2)
-                    .contentTransition(.numericText())
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement()
-        .accessibilityLabel(label ?? "Model memory")
-        .accessibilityValue("\(Fmt.gibString(used)) of \(Fmt.gibString(cap, decimals: 0)) gibibytes")
-    }
-}
-
-// MARK: - Detail Routing (3 Destinations with Smooth Crossfade & Synced Title)
-
 private struct DetailView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            switch app.destination {
-            case .serve: ServeView()
-            case .playground: PlaygroundView()
-            case .connect: ConnectView()
+        VStack(spacing: 0) {
+            CompanionBanner()
+            Group {
+                switch app.destination {
+                case .connect: ConnectView()
+                case .playground: PlaygroundView()
+                }
             }
+            .id(app.destination)
+            .transition(.opacity)
         }
-        .id(app.destination)
-        .transition(.opacity)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: app.destination)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Palette.surface)
     }
 }
 
-// MARK: - Native macOS 27.2 Toolbar (Grouped related controls for Liquid Glass merge)
+private struct CompanionBanner: View {
+    @Environment(AppModel.self) private var app
+    @State private var configuringKey = false
+
+    var body: some View {
+        if app.telemetry.isAuth401 {
+            panel("oMLX requires an API key", symbol: "lock.shield") {
+                if app.canEnableLoopbackAdminAuth {
+                    Button(configuringKey ? "Configuring Local Key…" : "Configure Local Key & Restart") {
+                        configuringKey = true
+                        Task {
+                            defer { configuringKey = false }
+                            await app.enableLoopbackAdminAuthAndRestart()
+                        }
+                    }
+                    .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    .disabled(configuringKey)
+                } else {
+                    SettingsLink { Text("Open Settings (⌘,)") }
+                        .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                }
+            }
+        } else if !app.phase.isRunning && !app.phase.isStarting {
+            panel("oMLX server is not running", symbol: "power") {
+                Button("Start Local oMLX") { app.startServer() }
+                    .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    .disabled(!app.isLocalEndpoint)
+                Button("Open oMLX") { app.openOMLX() }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+            }
+        } else if let model = app.selectedModel, let error = app.telemetry.loadErrors[model.id] {
+            if ModelEntry.loadErrorRequiresTrustRemoteCode(error) {
+                let files = ModelEntry.pythonFiles(in: model.modelPath).prefix(6).joined(separator: ", ")
+                panel("Loading \(model.alias) requires trust_remote_code", symbol: "exclamationmark.shield",
+                      detail: files.isEmpty ? nil : files) {
+                    if !model.modelPath.isEmpty {
+                        Button("Reveal in Finder") { app.revealInFinder(model.modelPath) }
+                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    }
+                    Button("Enable Trust Remote Code & Load") {
+                        app.confirmation = PendingConfirmation(
+                            title: "Enable Trust Remote Code for \(model.alias)?",
+                            message: "oMLX can execute Python from this model. Continue only if you trust its source.",
+                            actionTitle: "Trust & Load",
+                            destructive: false
+                        ) {
+                            app.trustRemoteCodeAndLoad(model.id)
+                        }
+                    }
+                    .buttonStyle(AlloyPrimaryButtonStyle(compact: true))
+                    .disabled(app.telemetry.busyModels.contains(model.id) || !app.phase.isRunning)
+                }
+            } else {
+                panel("Couldn’t load \(model.alias)", symbol: "exclamationmark.triangle", detail: error) {
+                    Button {
+                        app.telemetry.loadErrors[model.id] = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss load error")
+                }
+            }
+        }
+    }
+
+    private func panel<Actions: View>(
+        _ title: String, symbol: String, detail: String? = nil, @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(spacing: Space.s) {
+            Image(systemName: symbol).foregroundStyle(Palette.text2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.callout.weight(.semibold))
+                if let detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(Palette.text2)
+                        .lineLimit(2)
+                        .help(detail)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: Space.s, content: actions)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(Space.m)
+        .elevatedCard(radius: Radius.card)
+        .padding(.horizontal, Space.l)
+        .padding(.top, Space.s)
+    }
+}
 
 private struct MainToolbar: ToolbarContent {
     @Environment(AppModel.self) private var app
@@ -396,6 +375,14 @@ private struct MainToolbar: ToolbarContent {
             }
             .accessibilityLabel("Command Palette")
             .help("Command Palette (⌘K)")
+            Button {
+                app.openOMLX()
+            } label: {
+                Label("Open oMLX", systemImage: "arrow.up.forward.app")
+            }
+            .labelStyle(.titleAndIcon)
+            .help("Open oMLX app or web admin")
+            .accessibilityIdentifier(AccessibilityID.toolbarOpenOMLX)
             StatusPillButton()
                 .accessibilityIdentifier(AccessibilityID.toolbarStatusPill)
         }

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// Measured TTFT of the last Playground / Speed Check / probe request (server stats don't expose TTFT).
+/// Measured TTFT of the last Chat or probe request (server stats don't expose TTFT).
 struct RequestMetrics: Equatable {
     var ttft: Double?
     var decodeTPS: Double?
@@ -11,11 +11,11 @@ struct RequestMetrics: Equatable {
 }
 
 enum PollMode: Equatable {
-    case serve, other, hidden
+    case visible, hidden
 
-    var live: Duration { self == .serve ? .seconds(1) : (self == .other ? .seconds(2) : .seconds(5)) }
-    var models: Duration { self == .serve ? .seconds(5) : (self == .other ? .seconds(10) : .seconds(30)) }
-    var bench: Duration? { self == .serve ? .seconds(5) : (self == .other ? .seconds(10) : nil) }
+    var live: Duration { self == .visible ? .seconds(2) : .seconds(5) }
+    var models: Duration { self == .visible ? .seconds(10) : .seconds(30) }
+    var bench: Duration? { self == .visible ? .seconds(10) : nil }
 }
 
 /// Poll loops, derived live rates, ring buffers, and `ServerPhase` (§4.4).
@@ -33,6 +33,8 @@ final class TelemetryStore {
     private(set) var preloading = false
     private(set) var hasLoadedModels = false
     private(set) var modelsError: String?
+    private(set) var isAuth401 = false
+    @ObservationIgnored var onCatalogChange: (() -> Void)?
     private(set) var lastError: String?
     private(set) var lastHealthyAt: Date?
 
@@ -57,7 +59,7 @@ final class TelemetryStore {
     var busyModels: Set<String> = []
     private var trashedModelPaths: [String: String] = [:]
 
-    var mode: PollMode = .other {
+    var mode: PollMode = .visible {
         didSet { if oldValue != mode { restartLoops() } }
     }
 
@@ -100,6 +102,7 @@ final class TelemetryStore {
         preloading = false
         hasLoadedModels = false
         modelsError = nil
+        isAuth401 = false
         loadErrors.removeAll()
         busyModels.removeAll()
         lastError = nil
@@ -107,7 +110,7 @@ final class TelemetryStore {
         markIdle()
     }
 
-    /// Force an immediate refresh of everything (⌘R on Serve, after mutations).
+    /// Force an immediate refresh of everything after user refreshes and model changes.
     func refreshNow() async {
         await pollLive()
         await refreshModels()
@@ -185,6 +188,8 @@ final class TelemetryStore {
             reachable = false
             preloading = false
             hasLoadedModels = false
+            modelsError = nil
+            isAuth401 = false
             health = nil
             stats = nil
             lastError = error.localizedDescription
@@ -219,13 +224,16 @@ final class TelemetryStore {
             let list = try await client.models()
             let checkLocalDisk = await client.isLocalHost
             guard gen == connectionGeneration, !Task.isCancelled else { return }
+            let previousCatalog = hasLoadedModels ? catalogMetadata : nil
             models = TelemetryStore.filterVisibleModels(
                 list,
                 checkLocalDisk: checkLocalDisk,
                 trashedPaths: &trashedModelPaths
             )
             modelsError = nil
+            isAuth401 = false
             hasLoadedModels = true
+            if previousCatalog != nil, previousCatalog != catalogMetadata { onCatalogChange?() }
         } catch is CancellationError {
             return
         } catch OMLXError.cancelled {
@@ -233,7 +241,8 @@ final class TelemetryStore {
         } catch {
             guard gen == connectionGeneration, !Task.isCancelled else { return }
             let message: String
-            if (error as? OMLXError)?.status == 401 {
+            isAuth401 = (error as? OMLXError)?.status == 401
+            if isAuth401 {
                 hasLoadedModels = false
                 message = "HTTP 401: \(error.localizedDescription)"
             } else {
@@ -241,6 +250,13 @@ final class TelemetryStore {
             }
             modelsError = message
             if reachable { lastError = message }
+        }
+    }
+
+    private var catalogMetadata: [String: [JSONValue]] {
+        models.reduce(into: [:]) { catalog, model in
+            catalog[model.id] = [.string(model.displayName), .bool(model.isHidden),
+                                 model.contextWindow.map { .number(Double($0)) } ?? .null]
         }
     }
 

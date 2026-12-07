@@ -7,13 +7,9 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Chat") {
                 app.open(.playground)
-                app.playground.newChat()
+                app.playground.newChat(app: app)
             }
             .keyboardShortcut("n", modifiers: .command)
-            Button("Add Model…") { app.showModelBrowser = true }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
-                .disabled(!app.phase.isRunning)
-            Divider()
             Button("Send Message") { app.primaryAction() }
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(app.destination != .playground || !app.phase.isRunning || app.showPalette)
@@ -33,28 +29,24 @@ struct AppCommands: Commands {
         }
 
         CommandMenu("Server") {
-            Button(app.phase.isRunning || app.phase.isStarting ? "Stop Server…" : "Start Server") {
+            Button(app.serverToggleTitle) {
                 app.toggleServer()
             }
             .keyboardShortcut("s", modifiers: [.command, .option])
+            .disabled(!app.isLocalEndpoint)
             Button("Restart Server") { app.requestRestart() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!app.phase.isRunning)
+                .disabled(!app.phase.isRunning || !app.isLocalEndpoint)
             Divider()
             Button("Copy OpenAI Base URL") { app.copyOpenAIBase() }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
-            Button("Open oMLX Admin in Browser") { app.openAdminInBrowser() }
+            Button("Open oMLX") { app.openOMLX() }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
         }
 
-        CommandMenu("Diagnostics") {
-            Button("Performance & Benchmarks…") { app.showDiagnostics = true }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
-            Button("Model Settings…") { app.showModelSettings = true }
-                .disabled(app.selectedModel == nil || !app.phase.isRunning)
+        CommandGroup(after: .toolbar) {
             Button("Inspect Rendered Prompt…") { app.showTemplateInspector = true }
                 .disabled(app.selectedModel == nil)
-            Divider()
-            OpenLogWindowButton()
             Divider()
             Button("Refresh") { app.runAgain() }
                 .keyboardShortcut("r", modifiers: .command)
@@ -77,13 +69,5 @@ struct ShowMainWindowButton: View {
             NSApp.activate()
         }
         .keyboardShortcut("0", modifiers: .command)
-    }
-}
-
-struct OpenLogWindowButton: View {
-    @Environment(\.openWindow) private var openWindow
-    var body: some View {
-        Button("Server Log Window") { openWindow(id: "log") }
-            .keyboardShortcut("l", modifiers: [.command, .shift])
     }
 }

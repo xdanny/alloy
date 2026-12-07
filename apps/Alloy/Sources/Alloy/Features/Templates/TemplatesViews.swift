@@ -654,3 +654,32 @@ struct TemplatesInspector: View {
         }
     }
 }
+
+struct TemplateInspectorSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: Space.m) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Inspect Rendered Prompt").font(.headline)
+                    Text(app.selectedModel?.alias ?? "No model selected")
+                        .font(Typo.monoCaption).foregroundStyle(Palette.text2)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                    .keyboardShortcut(.escape, modifiers: [])
+            }
+            .padding(.horizontal, Space.xl)
+            .padding(.vertical, Space.m)
+            .background(Palette.cardFill)
+            Hairline()
+            TemplatesView()
+                .background(Palette.surface)
+        }
+        .background(Palette.surface)
+        .frame(minWidth: 740, idealWidth: 860, maxWidth: 980, minHeight: 520, idealHeight: 600, maxHeight: 760)
+    }
+}

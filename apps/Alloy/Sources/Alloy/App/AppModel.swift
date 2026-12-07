@@ -1,3 +1,4 @@
+import os
 import AppKit
 import SwiftUI
 
@@ -17,35 +18,26 @@ final class AppModel {
     let settings: StudioSettings
     let client: OMLXClient
     let telemetry: TelemetryStore
-    let log = LogBuffer()
+    private static let logger = Logger(subsystem: "day.quotie.alloy", category: "companion")
     let toasts = ToastCenter()
-    let experiments = ExperimentStore()
     let worker: TemplateWorker
     @ObservationIgnored private(set) var supervisor: ServerSupervisor!
 
     let playground: PlaygroundModel
-    let tweaks: TweaksModel
     let templates: TemplatesModel
     let connect: ConnectModel
-    let speedCheck = SpeedCheckRunner()
-    let benchmark: BenchmarkModel
 
     // Navigation & single workspace model selection
-    var destination: Destination = .serve { didSet { updatePollMode() } }
+    var destination: Destination = .connect
     var selectedModelID: String? {
         didSet {
             if oldValue != selectedModelID {
-                tweaks.selectModel(selectedModelID)
                 templates.selectedModelID = selectedModelID
             }
         }
     }
     var showPalette = false
-    var showModelBrowser = false
-    var showModelSettings = false
     var showTemplateInspector = false
-    var showDiagnostics = false
-    var diagnosticsInitialTab = "speed"
     var paletteScope: PaletteScope = .all
     var confirmation: PendingConfirmation?
     var windowVisible = true { didSet { updatePollMode() } }
@@ -53,7 +45,7 @@ final class AppModel {
         didSet { UserDefaults.standard.set(recentPaletteItems, forKey: "recentPalette") }
     }
 
-    /// Canonical active model for every screen (Models, Chat, Connect, Diagnostics).
+    /// The model shared by Connect and Chat.
     var selectedModel: ModelEntry? {
         if let id = selectedModelID, let m = telemetry.model(id) { return m }
         return telemetry.loadedModels.first ?? telemetry.defaultModel ?? telemetry.models.first
@@ -61,28 +53,12 @@ final class AppModel {
 
     var effectiveSelectedModelID: String? { selectedModel?.id }
 
-    func selectModel(_ id: String, navigateToModels: Bool = false) {
-        selectedModelID = id
-        if navigateToModels { open(.serve) }
-    }
-
-    func openModelSettings(for id: String) {
-        selectedModelID = id
-        showModelSettings = true
-    }
-
-    func openDiagnostics(tab: String = "speed") {
-        diagnosticsInitialTab = tab
-        showDiagnostics = true
-    }
+    func selectModel(_ id: String) { selectedModelID = id }
 
     // Bridge data
     private(set) var bridgeInfo: BridgeInfo?
     private(set) var bridgeError: String?
-    private(set) var presets: [StudioPreset] = []
-    private(set) var draftScanTick: Int = 0
     private(set) var spawnedGuard: Double?
-    private(set) var spawnedAt: Date?
     private(set) var endpointGeneration: Int = 0
     private var startAttemptID: Int = 0
     private var supervisedStartAttemptID: Int?
@@ -101,14 +77,12 @@ final class AppModel {
         telemetry = TelemetryStore(client: client)
         worker = TemplateWorker(repoPath: settings.repoPath)
         playground = PlaygroundModel()
-        tweaks = TweaksModel()
         templates = TemplatesModel()
         connect = ConnectModel()
-        benchmark = BenchmarkModel()
 
-        let log = self.log
+        telemetry.onCatalogChange = { [weak self] in self?.scheduleHarnessSyncIfNeeded() }
         supervisor = ServerSupervisor(
-            onOutput: { text, isErr in Task { @MainActor in log.append(chunk: text, stderr: isErr) } },
+            onOutput: { _, _ in },
             onExit: { [weak self] exit in Task { @MainActor in self?.handleSupervisorExit(exit) } },
             onSpawn: { [weak self] pid, key in
                 Task { @MainActor in await self?.handleSupervisorSpawn(pid, managedKey: key) }
@@ -131,7 +105,6 @@ final class AppModel {
             }
             telemetry.start()
         }
-        if let f = telemetry.lastError, !f.isEmpty { log.appendSystem(f) }
     }
 
     func applyConnectionSettings() {
@@ -143,7 +116,6 @@ final class AppModel {
         let url = settings.rootURL
         let key = settings.connectionAPIKey
         startWatchdog?.cancel()
-        speedCheck.cancel()
         playground.handleEndpointChange()
         telemetry.resetConnection()
         Task {
@@ -159,43 +131,24 @@ final class AppModel {
             let info = try await BridgeRunner.info(repo: settings.repoPath, probeRuntime: probeRuntime)
             bridgeInfo = info
             bridgeError = nil
-            presets = info.presets.isEmpty ? PresetCatalog.load(repo: settings.repoPath) : info.presets
         } catch {
             bridgeError = error.localizedDescription
-            presets = PresetCatalog.load(repo: settings.repoPath)
         }
         await worker.setRepo(settings.repoPath)
     }
 
-    var draftsDir: String { bridgeInfo?.draftsDir ?? "\(NSHomeDirectory())/.omlx/drafts" }
-
-    var drafts: [DraftModel] {
-        _ = draftScanTick
-        let dir = draftsDir
-        let fm = FileManager.default
-        let names = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
-        let diskDrafts = names.sorted().compactMap { name -> DraftModel? in
-            guard !name.hasPrefix(".") else { return nil }
-            let path = "\(dir)/\(name)"
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
-            return DraftModel(slug: name, path: path)
-        }
-        if !diskDrafts.isEmpty { return diskDrafts }
-        return bridgeInfo?.drafts ?? []
-    }
-
-    func refreshDrafts() {
-        draftScanTick &+= 1
-    }
-
     private func updatePollMode() {
-        telemetry.mode = !windowVisible ? .hidden : (destination == .serve ? .serve : .other)
+        telemetry.mode = windowVisible ? .visible : .hidden
     }
 
     // MARK: Server lifecycle
 
     var phase: ServerPhase { telemetry.phase }
+    var isLocalEndpoint: Bool { LaunchConfig.isLoopbackHost(settings.host) }
+    var serverToggleTitle: String {
+        if phase.isStarting { return "Cancel Start" }
+        return phase.isRunning ? "Stop Server…" : "Start Server"
+    }
 
     var currentProfileLabel: String {
         if let g = spawnedGuard {
@@ -219,7 +172,6 @@ final class AppModel {
         telemetry.failure = nil
         telemetry.startingSince = Date()
         let caches = settings.ramScaledCacheSizes
-        log.appendSystem("starting omlx serve (guard \(Int(guardValue)) GB · hot \(caches.hot) / ssd \(caches.ssd))")
         startTask?.cancel()
         let pendingStop = stopTask
         startTask = Task {
@@ -267,7 +219,6 @@ final class AppModel {
                 try await supervisor.start(config)
                 guard attemptID == startAttemptID, !Task.isCancelled else { return }
                 spawnedGuard = guardValue
-                spawnedAt = Date()
                 armStartWatchdog()
             } catch {
                 guard attemptID == startAttemptID, !Task.isCancelled else { return }
@@ -305,8 +256,7 @@ final class AppModel {
             guard let self, attemptID == self.startAttemptID, launchEndpointGen == self.endpointGeneration, !Task.isCancelled else { return }
             if self.telemetry.health?.status.lowercased() == "loading" { return }
             self.telemetry.startingSince = nil
-            self.telemetry.failure = ("No /health response after 120 s.\n" + self.log.tail(8), nil)
-            if self.settings.showLogOnFailure { self.openDiagnostics(tab: "logs") }
+            self.telemetry.failure = ("oMLX did not respond to /health within 120 seconds.", nil)
         }
     }
 
@@ -325,11 +275,9 @@ final class AppModel {
             guard let self else { return }
             let stoppingChild = await supervisor.childPID != nil
             if stoppingChild {
-                log.appendSystem("stopping (SIGTERM)")
                 await supervisor.stop()
             }
             telemetry.childPID = nil
-            spawnedAt = nil
             guard attemptID == startAttemptID else { return }
             if stoppingChild {
                 telemetry.failure = nil
@@ -394,7 +342,6 @@ final class AppModel {
                 }
                 guard attemptID == startAttemptID else { return }
                 if let newConfig { spawnedGuard = newConfig.guardGB }
-                log.appendSystem("restarting omlx serve")
                 telemetry.startingSince = Date()
                 do {
                     try await supervisor.restart(with: newConfig)
@@ -441,23 +388,17 @@ final class AppModel {
         switch exit {
         case .stopped:
             if shutdownStarted { telemetry.childPID = nil }
-            log.appendSystem("oMLX stopped")
         case .restarting:
             guard supervisedStartAttemptID == startAttemptID else { return }
             telemetry.childPID = nil
-            log.appendSystem("oMLX exited for restart — respawning")
         case .unexpected(let code):
             guard supervisedStartAttemptID == startAttemptID else { return }
             telemetry.childPID = nil
             telemetry.startingSince = nil
             startWatchdog?.cancel()
-            spawnedAt = nil
-            let tail = log.tail(6)
-            telemetry.failure = ("oMLX exited with status \(code).\n\(tail)", code)
-            toasts.show("oMLX exited (status \(code))", kind: .error, actionTitle: "Open Diagnostics", duration: .seconds(8)) { [weak self] in
-                self?.openDiagnostics(tab: "logs")
-            }
-            if settings.showLogOnFailure { openDiagnostics(tab: "logs") }
+
+            telemetry.failure = ("oMLX exited with status \(code).", code)
+            toasts.show("oMLX exited (status \(code))", kind: .error, duration: .seconds(8))
         }
     }
 
@@ -510,43 +451,6 @@ final class AppModel {
     }
 
     // MARK: Model actions
-
-    func unloadAndWait(_ id: String, generation: Int) async throws {
-        try await waitForModelUnloaded(id, generation: generation, issueUnload: true)
-    }
-
-    func waitForModelUnloaded(_ id: String, generation: Int, issueUnload: Bool = false) async throws {
-        guard generation == endpointGeneration else { throw CancellationError() }
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(15)
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { @Sendable [self, client] in
-                if issueUnload {
-                    try await client.unload(id)
-                }
-                while await endpointGeneration == generation {
-                    let models = try await client.models()
-                    guard await endpointGeneration == generation else { throw CancellationError() }
-                    let model = models.first(where: { $0.id == id })
-                    if model == nil || (model?.loaded == false && model?.isLoading == false) { return }
-                    try await Task.sleep(for: .milliseconds(350))
-                }
-                throw CancellationError()
-            }
-            group.addTask { @Sendable [self] in
-                // Cancel an in-flight unload/models request if the deadline or connection changes.
-                while await endpointGeneration == generation {
-                    guard clock.now < deadline else {
-                        throw OMLXError.invalidResponse("\(ModelAliases.alias(for: id)) did not finish unloading within 15 seconds.")
-                    }
-                    try await clock.sleep(until: min(deadline, clock.now + .milliseconds(350)))
-                }
-                throw CancellationError()
-            }
-            defer { group.cancelAll() }
-            _ = try await group.next()
-        }
-    }
 
     private var defaultLocalBasePath: String {
         localBasePath(environment: ProcessInfo.processInfo.environment)
@@ -678,10 +582,6 @@ final class AppModel {
         }
     }
 
-    func load(_ id: String) {
-        loadModel(id)
-    }
-
     func trustRemoteCodeAndLoad(_ id: String) {
         guard !telemetry.busyModels.contains(id) else { return }
         let generation = endpointGeneration
@@ -702,7 +602,7 @@ final class AppModel {
                 guard generation == endpointGeneration else { return }
                 var message = error.localizedDescription
                 if (error as? OMLXError)?.status == 507 {
-                    message = "Refused: \(message). Enable PLE SSD Offload in Model Settings or raise the Memory Limit."
+                    message = "Refused: \(message). Open oMLX to adjust offload or the memory limit."
                 }
                 telemetry.loadErrors[id] = message
             }
@@ -710,7 +610,7 @@ final class AppModel {
         }
     }
 
-    private func loadModel(_ id: String, onLoaded: (@MainActor () -> Void)? = nil) {
+    func load(_ id: String) {
         guard !telemetry.busyModels.contains(id) else { return }
         let generation = endpointGeneration
         telemetry.busyModels.insert(id)
@@ -720,27 +620,19 @@ final class AppModel {
                 if generation == endpointGeneration { telemetry.busyModels.remove(id) }
             }
             guard generation == endpointGeneration else { return }
-            let loaded: Bool
             do {
                 try await client.load(id)
                 guard generation == endpointGeneration else { return }
-                loaded = true
                 toasts.show("Loaded \(ModelAliases.alias(for: id))", kind: .success, duration: .seconds(2.5))
             } catch {
                 guard generation == endpointGeneration else { return }
-                loaded = false
                 var message = error.localizedDescription
                 if (error as? OMLXError)?.status == 507 {
-                    message = "Refused: \(message). Enable PLE SSD Offload in Model Settings or raise the Memory Limit."
+                    message = "Refused: \(message). Open oMLX to adjust offload or the memory limit."
                 }
                 telemetry.loadErrors[id] = message
             }
-            if let onLoaded {
-                await telemetry.refreshModels()
-                if loaded, generation == endpointGeneration { onLoaded() }
-            } else {
-                await telemetry.refreshNow()
-            }
+            await telemetry.refreshNow()
         }
     }
 
@@ -767,83 +659,48 @@ final class AppModel {
         }
     }
 
-    func setDefault(_ id: String, andLoad: Bool = false) {
+    func setDefault(_ id: String) {
         Task {
             do {
                 try await client.putSettings(id, patch: ModelSettingsPatch(["is_default": true]))
                 toasts.show("Default model → \(ModelAliases.alias(for: id))", kind: .success, duration: .seconds(2.5))
                 await telemetry.refreshModels()
-                if andLoad, telemetry.model(id)?.loaded == false { load(id) }
             } catch {
                 toasts.show(error.localizedDescription, kind: .error)
             }
         }
-    }
-
-    func setPinned(_ id: String, _ pinned: Bool) {
-        Task {
-            do {
-                try await client.putSettings(id, patch: ModelSettingsPatch(["is_pinned": .bool(pinned)]))
-                await telemetry.refreshModels()
-            } catch {
-                toasts.show(error.localizedDescription, kind: .error)
-            }
-        }
-    }
-
-    func abort(model: String, request: String) {
-        Task {
-            do {
-                try await client.abort(model: model, request: request)
-                toasts.show("Stopped request \(request.prefix(10))…", kind: .info, duration: .seconds(2))
-            } catch {
-                toasts.show(error.localizedDescription, kind: .error)
-            }
-            await telemetry.refreshNow()
-        }
-    }
-
-    func abortAll(model: String) {
-        guard let active = telemetry.stats?.activeModels.models.first(where: { $0.id == model }) else { return }
-        let ids = active.generating.map(\.id) + active.prefilling.map(\.id) + active.waiting.map(\.id)
-        for id in ids { abort(model: model, request: id) }
-    }
-
-    func clearHotCache() {
-        Task {
-            do {
-                try await client.clearHotCache()
-                toasts.show("Hot cache cleared", kind: .success, duration: .seconds(2))
-            } catch { toasts.show(error.localizedDescription, kind: .error) }
-            await telemetry.refreshNow()
-        }
-    }
-
-    func confirmClearSSD() {
-        let stats = telemetry.stats?.runtimeCache
-        let size = stats.map { Fmt.bytes($0.totalSizeBytes) } ?? "all"
-        confirmation = PendingConfirmation(
-            title: "Clear SSD prompt cache?",
-            message: "Deletes \(size) (\(Fmt.grouped(stats?.totalFiles)) files) of cached KV blocks. The next long prompts re-prefill from scratch.",
-            actionTitle: "Clear SSD cache", destructive: true) { [weak self] in
-                guard let self else { return }
-                Task {
-                    do {
-                        let r = try await self.client.clearSSDCache()
-                        let n = r["total_deleted"]?.int ?? r["deleted"]?.int
-                        self.toasts.show("SSD cache cleared" + (n.map { " · \($0) files" } ?? ""), kind: .success)
-                    } catch { self.toasts.show(error.localizedDescription, kind: .error) }
-                    await self.telemetry.refreshNow()
-                }
-            }
     }
 
     func revealInFinder(_ path: String) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
-    func openAdminInBrowser() {
-        if let url = URL(string: "http://\(settings.hostPort)/admin") { NSWorkspace.shared.open(url) }
+    static func preferredOMLXTarget(
+        rootURL: URL, fileManager: FileManager = .default, homeDirectory: String = NSHomeDirectory()
+    ) -> (appURL: URL?, webURL: URL) {
+        let homeApps = URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            .appendingPathComponent("Applications", isDirectory: true)
+        let locations = [URL(fileURLWithPath: "/Applications", isDirectory: true), homeApps]
+        let appURL = locations.map { $0.appendingPathComponent("oMLX.app", isDirectory: true) }.first {
+            var isDirectory: ObjCBool = false
+            return fileManager.fileExists(atPath: $0.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+        return (appURL, rootURL.appendingPathComponent("admin"))
+    }
+
+    func openOMLX() {
+        let target = Self.preferredOMLXTarget(rootURL: settings.rootURL)
+        guard let appURL = target.appURL else {
+            NSWorkspace.shared.open(target.webURL)
+            return
+        }
+        Task {
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
+            } catch {
+                NSWorkspace.shared.open(target.webURL)
+            }
+        }
     }
 
     func copyOpenAIBase() {
@@ -865,13 +722,9 @@ final class AppModel {
         showPalette = true
     }
 
-    /// ⌘R — context refresh / rerun.
     func runAgain() {
-        switch destination {
-        case .serve: Task { await telemetry.refreshNow() }
-        case .playground: playground.rerunLast(app: self)
-        case .connect: connect.refresh(app: self)
-        }
+        Task { await telemetry.refreshNow() }
+        if destination == .connect { connect.refresh(app: self) }
     }
 
     /// ⌘↩ — context send.
@@ -879,73 +732,7 @@ final class AppModel {
         if destination == .playground { playground.send(app: self) }
     }
 
-    /// ⌘. — stop generation / pending cold load / cancel Speed Check or Benchmark.
-    func stopAction() {
-        if playground.isStreaming || playground.isLoadingModel { playground.stop() }
-        if speedCheck.isRunning { speedCheck.cancel() }
-        if benchmark.isRunning { benchmark.cancel(app: self) }
-    }
-
-    // MARK: Speed Check + experiments
-
-    func loadAndRunSpeedCheck(model: String? = nil) {
-        guard let id = model ?? effectiveSelectedModelID else {
-            toasts.show("No model selected", kind: .warning)
-            return
-        }
-        guard !speedCheck.isRunning, !telemetry.busyModels.contains(id) else { return }
-        if telemetry.model(id)?.loaded == true {
-            runSpeedCheck(model: id)
-        } else {
-            loadModel(id) { self.runSpeedCheck(model: id) }
-        }
-    }
-
-    func runSpeedCheck(model: String? = nil, preset: String? = nil, diff: [String: [JSONValue]] = [:], summary: String? = nil) {
-        guard let id = model ?? effectiveSelectedModelID else {
-            toasts.show("No model selected", kind: .warning)
-            return
-        }
-        guard telemetry.model(id)?.loaded == true else {
-            toasts.show("Load \(ModelAliases.alias(for: id)) first before running a Speed Check.", kind: .warning)
-            return
-        }
-        openDiagnostics()
-        let generation = endpointGeneration
-        Task {
-            guard generation == endpointGeneration,
-                  let result = await speedCheck.run(client: client, telemetry: telemetry, model: id),
-                  generation == endpointGeneration else { return }
-            if settings.autoSaveSpeedChecks {
-                saveExperiment(result, preset: preset, diff: diff, summary: summary)
-            }
-        }
-    }
-
-    @discardableResult
-    func saveExperiment(_ result: SpeedCheckResult, preset: String? = nil, diff: [String: [JSONValue]] = [:], summary: String? = nil) -> Experiment {
-        let model = telemetry.model(result.model)
-        let settingsSnapshot = model?.settings ?? [:]
-        var diffFromBaseline = diff
-        if diffFromBaseline.isEmpty, let base = experiments.baseline(for: result.model) {
-            diffFromBaseline = SettingsDiff.diff(base.settings, settingsSnapshot, keys: TweakSchema.editableKeys)
-        }
-        let e = Experiment(
-            kind: "speed-check", model: result.model, serverProfile: currentProfileLabel,
-            memoryGuardGB: telemetry.guardBytes > 0 ? (Double(telemetry.guardBytes) / Fmt.gib).rounded() : spawnedGuard,
-            preset: preset, settings: settingsSnapshot, diffFromBaseline: diffFromBaseline, sampling: result.sampling.rawValue,
-            metrics: result.metrics, env: environmentInfo(), baseline: experiments.baseline(for: result.model) == nil,
-            changeSummary: summary)
-        experiments.add(e)
-        toasts.show("Saved Speed Check · \(Fmt.tps(result.metrics.decodeTPSMedian)) tok/s", kind: .success)
-        return e
-    }
-
-    func environmentInfo() -> ExperimentEnv {
-        ExperimentEnv(omlxSHA: bridgeInfo?.omlxSHA ?? telemetry.stats?.mlxLMCommit.map { String($0.prefix(7)) },
-                      mlx: telemetry.stats?.mlxVersion, macos: SystemSampler.macOSVersion, chip: SystemSampler.chipName,
-                      corpusSHA: SpeedCorpus.shortSHA)
-    }
+    func stopAction() { playground.stop() }
 
     // MARK: Terminal
 
@@ -957,7 +744,7 @@ final class AppModel {
         }
     }
 
-    // MARK: Shared Local Model Library & Safe Deletion
+    // MARK: Local model catalog
 
     /// Canonical shared local model library directory (`~/.omlx/models` by default).
     var modelsLibraryDir: String {
@@ -965,103 +752,28 @@ final class AppModel {
         return "\(NSHomeDirectory())/.omlx/models"
     }
 
-    /// Free disk space on the volume hosting the shared model library.
-    var modelsVolumeFreeBytes: Int64? {
-        let url = URL(fileURLWithPath: modelsLibraryDir)
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        if let important = values?.volumeAvailableCapacityForImportantUsage { return important }
-        if let avail = values?.volumeAvailableCapacity { return Int64(avail) }
-        return nil
-    }
-
-    /// Safely unloads (if loaded) and moves a model directory inside `modelsLibraryDir` to macOS Trash.
-    func requestDeleteModel(_ model: ModelEntry) {
-        let sizeText = model.diskFootprintBytes > 0 ? " (\(Fmt.bytes(model.diskFootprintBytes)))" : ""
-        let loadedNote = model.loaded ? "It will be unloaded first. " : ""
-        confirmation = PendingConfirmation(
-            title: "Move \(model.alias) to Trash?",
-            message: "\(loadedNote)\(model.id)\(sizeText) will be moved to Trash from \(modelsLibraryDir). You can restore it from Trash or re-download from Hugging Face anytime.",
-            actionTitle: "Move to Trash",
-            destructive: true
-        ) { [weak self] in
-            self?.performDeleteModel(model)
-        }
-    }
-
-    private func performDeleteModel(_ model: ModelEntry) {
-        let rawPath = model.modelPath.isEmpty ? "\(modelsLibraryDir)/\(model.id)" : model.modelPath
-        let targetURL = URL(fileURLWithPath: rawPath).standardizedFileURL
-        let rootURL = URL(fileURLWithPath: modelsLibraryDir).standardizedFileURL
-        guard targetURL.path.hasPrefix(rootURL.path + "/") else {
-            toasts.show("Refused to delete path outside \(modelsLibraryDir)", kind: .error)
-            return
-        }
-        Task {
-            guard await client.isLocalHost else {
-                let ep = await client.endpointHostPort
-                toasts.show("Cannot move files to Trash on remote host \(ep).", kind: .warning)
-                return
-            }
-            do {
-                if model.loaded {
-                    _ = try await client.unload(model.id)
-                    try? await Task.sleep(for: .milliseconds(500))
-                }
-                guard FileManager.default.fileExists(atPath: targetURL.path) else {
-                    telemetry.markTrashed(id: model.id, path: targetURL.path)
-                    await telemetry.refreshModels()
-                    toasts.show("\(model.alias) is already absent from disk", kind: .info)
-                    return
-                }
-                try FileManager.default.trashItem(at: targetURL, resultingItemURL: nil)
-                // Remove immediately from Alloy's catalog (oMLX caches models in memory until reloaded).
-                telemetry.markTrashed(id: model.id, path: targetURL.path)
-                if selectedModelID == model.id {
-                    selectedModelID = telemetry.loadedModels.first?.id ?? telemetry.defaultModelID ?? telemetry.models.first?.id
-                }
-                // If no other model is loaded in RAM, ask oMLX to rescan immediately so /v1/models updates too.
-                let otherLoaded = telemetry.loadedModels.contains { $0.id != model.id }
-                if !otherLoaded {
-                    _ = try? await client.reloadModels()
-                }
-                await telemetry.refreshModels()
-                if selectedModelID == nil || telemetry.model(selectedModelID) == nil {
-                    selectedModelID = telemetry.loadedModels.first?.id ?? telemetry.defaultModelID ?? telemetry.models.first?.id
-                }
-                toasts.show("Moved \(model.alias) to Trash", kind: .success)
-                scheduleHarnessSyncIfNeeded(reason: "removed \(model.alias)")
-            } catch {
-                toasts.show("Could not delete \(model.alias): \(error.localizedDescription)", kind: .error)
-            }
-        }
-    }
-
     /// Debounced, local-only catalog sync across already-connected harnesses (never alters defaults or cloud providers).
-    func scheduleHarnessSyncIfNeeded(reason: String) {
+    private func scheduleHarnessSyncIfNeeded() {
         guard settings.autoSyncHarnesses, settings.repoIsValid else { return }
         autoSyncTask?.cancel()
+        let generation = endpointGeneration
         let capturedRepo = settings.repoPath
         let capturedBaseURL = settings.rootURL.absoluteString
         autoSyncTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard let self, !Task.isCancelled else { return }
-            guard await self.client.isLocalHost else { return }
+            guard await self.client.isLocalHost, self.endpointGeneration == generation,
+                  self.settings.autoSyncHarnesses, self.settings.repoPath == capturedRepo else { return }
             do {
-                let res = try await BridgeRunner.syncClients(
-                    repo: capturedRepo,
-                    clients: nil,
-                    baseURL: capturedBaseURL,
-                    dryRun: false
+                _ = try await BridgeRunner.syncClients(
+                    repo: capturedRepo, clients: nil, baseURL: capturedBaseURL, dryRun: false
                 )
-                if res.changedCount > 0 {
-                    let targets = res.syncedClients.joined(separator: ", ")
-                    self.log.appendSystem("auto-synced local catalog (\(reason)) -> \(targets)")
-                }
+                guard self.endpointGeneration == generation, !Task.isCancelled else { return }
                 if !self.connect.clients.isEmpty {
                     self.connect.refresh(app: self)
                 }
             } catch {
-                self.log.appendSystem("auto-sync skipped (\(reason)): \(error.localizedDescription)")
+                Self.logger.warning("Harness catalog sync failed: \(error.localizedDescription, privacy: .private)")
             }
         }
     }

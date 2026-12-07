@@ -42,14 +42,6 @@ struct AlloyTests {
         #expect(app.endpointGeneration == 2)
     }
 
-    @Test("Opening Diagnostics for a startup failure selects Cache & Logs")
-    func openDiagnosticsOnLogs() {
-        let app = AppModel(settings: StudioSettings(defaults: nil, usesKeychain: false))
-        app.openDiagnostics(tab: "logs")
-        #expect(app.diagnosticsInitialTab == "logs")
-        #expect(app.showDiagnostics)
-    }
-
     @Test("RateCalculator computes delta decode and prefill rates cleanly")
     func rateCalculatorDeltas() {
         let t0 = Date(timeIntervalSince1970: 1000)
@@ -91,32 +83,6 @@ struct AlloyTests {
         #expect(!raw.contains("dflash_enabled"))
     }
 
-    @Test("ExperimentRanking enforces tool-call, swap, and error gates")
-    func experimentRankingGates() {
-        var goodMetrics = ExperimentMetrics()
-        goodMetrics.decodeTPSMedian = 106.5
-        goodMetrics.prefillTPS8K = 2700
-        goodMetrics.ttftWarmS = 0.25
-        goodMetrics.ramGiBPeak = 29.8
-        goodMetrics.swapDeltaBytes = 0
-        goodMetrics.toolCallOK = true
-        let good = Experiment(
-            kind: "speed-check", model: "qwen4-35b-oq6e-mtp", serverProfile: "codex-64gb",
-            memoryGuardGB: 48, preset: "flagship-64", settings: [:], diffFromBaseline: [:],
-            sampling: "server", metrics: goodMetrics, env: ExperimentEnv(), baseline: false
-        )
-        var brokenMetrics = goodMetrics
-        brokenMetrics.decodeTPSMedian = 140.0
-        brokenMetrics.toolCallOK = false
-        let brokenTool = Experiment(
-            kind: "speed-check", model: "qwen4-35b-oq6e-mtp", serverProfile: "codex-64gb",
-            memoryGuardGB: 48, preset: nil, settings: [:], diffFromBaseline: [:],
-            sampling: "server", metrics: brokenMetrics, env: ExperimentEnv(), baseline: false
-        )
-        let best = ExperimentRanking.best([brokenTool, good], objective: .fastestDecode, model: "qwen4-35b-oq6e-mtp")
-        #expect(best?.id == good.id)
-    }
-
     @Test("Formatters match Alloy tabular binary GiB conventions with dot decimals")
     func formatters() {
         #expect(Fmt.tps(112.44) == "112.4")
@@ -144,61 +110,6 @@ struct AlloyTests {
         #expect(entry.displaySize == "~30.1 GiB")
     }
 
-    @Test("SuggestedSpec adapts PLE offload to actual Mac RAM and refuses unknown models")
-    func suggestedSpecHardwareMath() {
-        let qwen6 = ModelEntry(json: .object([
-            "id": .string("qwen4-35b-oq6e-mtp"),
-            "config_model_type": .string("qwen4_moe"),
-            "qwen4_ple_ssd_offload_supported": .bool(true),
-            "qwen4_ple_resident_bytes": .number(51_152_978_794),
-            "qwen4_ple_mmap_bytes": .number(32_319_628_902),
-            "dflash_compatible": .bool(true),
-            "a8_prefill_supported": .bool(true),
-        ]))
-        // On a 64 GB Mac (48 GiB guard), oQ6e (~47.6 GiB resident) MUST enable PLE SSD
-        let spec64 = SuggestedSpec.forModel(qwen6, guardGB: 48.0, draftsDir: "/nonexistent")
-        #expect(spec64 != nil)
-        #expect(spec64?.settings["qwen4_ple_ssd_offload"] == .bool(true))
-        #expect(spec64?.settings["temperature"] == .number(1.0))
-        #expect(spec64?.settings["preserve_thinking"] == .bool(true))
-        #expect(spec64?.settings["trust_remote_code"] == nil) // Never silently force custom code!
-
-        // On a 128 GB Mac (96 GiB guard), oQ6e fits resident in RAM -> PLE SSD stays OFF for peak speed!
-        let spec128 = SuggestedSpec.forModel(qwen6, guardGB: 96.0, draftsDir: "/nonexistent")
-        #expect(spec128?.settings["qwen4_ple_ssd_offload"] == .bool(false))
-
-        // Unrecognized checkpoint MUST return nil (never fabricate Qwen4 settings)
-        let unknown = ModelEntry(json: .object(["id": .string("mystery-org/custom-7b-4bit")]))
-        #expect(SuggestedSpec.forModel(unknown, guardGB: 48.0, draftsDir: "/nonexistent") == nil)
-    }
-
-    @Test("HFFitCalculator applies PLE-aware RAM estimates and accurate fit bands")
-    func hfFitBands() {
-        let guard48: Int64 = 48 * 1_073_741_824
-        // Qwen4 oQ6e (45.4 GiB disk -> ~28.1 GiB RAM via PLE SSD on 48 GiB guard = Comfortable)
-        let oq6 = HFFitCalculator.estimate(repoID: "mlx-community/Qwen4-35B-A3B-oQ6e-mtp", sizeBytes: Int64(45.4 * 1_073_741_824), limitBytes: guard48)
-        #expect(oq6.usesPLE)
-        #expect(oq6.band == .comfortable)
-
-        // Qwen4 oQ8e (57.8 GiB disk -> ~35.8 GiB RAM via PLE SSD on 48 GiB guard = Tight)
-        let oq8 = HFFitCalculator.estimate(repoID: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp", sizeBytes: Int64(57.8 * 1_073_741_824), limitBytes: guard48)
-        #expect(oq8.usesPLE)
-        #expect(oq8.band == .tight)
-
-        // 46.5 GiB dense non-PLE model on 48 GiB guard = Near limit (94–100%)
-        let near = HFFitCalculator.estimate(repoID: "mlx-community/Dense-70B-4bit", sizeBytes: Int64(46.5 * 1_073_741_824), limitBytes: guard48)
-        #expect(!near.usesPLE)
-        #expect(near.band == .nearLimit)
-
-        // 200 GiB model = Over limit
-        let over = HFFitCalculator.estimate(repoID: "mlx-community/Huge-405B-4bit", sizeBytes: Int64(200 * 1_073_741_824), limitBytes: guard48)
-        #expect(over.band == .overLimit)
-
-        // Zero size = Unknown
-        let unk = HFFitCalculator.estimate(repoID: "org/unknown", sizeBytes: 0, limitBytes: guard48)
-        #expect(unk.band == .unknown)
-    }
-
     @Test("SyntaxHighlighter tokenizes Python, JSON, and Swift accurately")
     func syntaxHighlighter() {
         let py = SyntaxHighlighter.tokenize("def foo():\n    # comment\n    return \"ok\" + 42", language: "python")
@@ -221,74 +132,83 @@ struct AlloyTests {
         #expect(ModelMetadataBadge.quant(for: "qwen4-35b-unsloth-4bit") == "4-bit")
     }
 
-    @Test("TweaksModel isolates drafts strictly by model ID")
-    @MainActor
-    func tweaksDraftIsolation() {
-        let tm = TweaksModel()
-        let mA = ModelEntry(json: .object(["id": .string("model-a"), "settings": .object(["temperature": .number(0.7)])]))
-        let mB = ModelEntry(json: .object(["id": .string("model-b"), "settings": .object(["temperature": .number(0.7)])]))
+    @Test("Connect opens first and Chat uses the second shortcut")
+    func companionDestinations() {
+        let app = AppModel(settings: StudioSettings(defaults: nil, usesKeychain: false))
+        #expect(app.destination == .connect)
+        #expect(Destination.allCases == [.connect, .playground])
+        #expect(Destination.allCases.map(\.shortcut.character) == ["1", "2"])
+        #expect(Destination.allCases.map(\.title) == ["Connect", "Chat"])
+    }
 
-        tm.selectModel(mA.id)
-        tm.stage("temperature", value: .number(1.0), model: mA, draftsDir: "/tmp")
-        #expect(tm.isDirty)
-        #expect(tm.boundModelID == "model-a")
+    @Test("Open oMLX prefers the system app, then the home app, then web admin")
+    func preferredOMLXTarget() throws {
+        let fileManager = OMLXTargetFileManager()
+        let root = try #require(URL(string: "http://localhost:9000/proxy"))
+        let home = "/Users/alloy-test"
+        let systemApp = "/Applications/oMLX.app"
+        let homeApp = "\(home)/Applications/oMLX.app"
 
-        // Switching to Model B MUST discard Model A's unsaved draft so it can never leak!
-        tm.selectModel(mB.id)
-        #expect(!tm.isDirty)
-        #expect(tm.boundModelID == "model-b")
+        func target() -> (appURL: URL?, webURL: URL) {
+            AppModel.preferredOMLXTarget(rootURL: root, fileManager: fileManager, homeDirectory: home)
+        }
+
+        #expect(target().appURL == nil)
+        #expect(target().webURL.absoluteString == "http://localhost:9000/proxy/admin")
+        fileManager.directories.insert(homeApp)
+        #expect(target().appURL?.path == homeApp)
+        fileManager.directories.insert(systemApp)
+        #expect(target().appURL?.path == systemApp)
+        #expect(target().webURL.absoluteString == "http://localhost:9000/proxy/admin")
     }
 
     @Test("AccessibilityID registry produces distinct identifiers across screens")
     func accessibilityIDsUnique() {
         let ids = [
             AccessibilityID.toolbarStatusPill,
-            AccessibilityID.toolbarServerControl,
+            AccessibilityID.toolbarOpenOMLX,
+            AccessibilityID.commandPaletteOverlay,
+            AccessibilityID.commandPaletteSearch,
+            AccessibilityID.settingsRoot,
             AccessibilityID.sidebarRoot,
-            AccessibilityID.sidebarAddModel,
             AccessibilityID.sidebarMemoryFooter,
-            AccessibilityID.modelsScreen,
-            AccessibilityID.modelsHeroCard,
-            AccessibilityID.modelsMemoryRing,
             AccessibilityID.chatScreen,
+            AccessibilityID.chatModelPill,
+            AccessibilityID.chatRunSampleMenu,
+            AccessibilityID.chatInspectPromptButton,
+            AccessibilityID.chatNewChatButton,
             AccessibilityID.chatComposerInput,
+            AccessibilityID.chatComposerOptions,
+            AccessibilityID.chatWorkspaceMenu,
             AccessibilityID.chatComposerSendButton,
+            AccessibilityID.chatComposerStopButton,
             AccessibilityID.connectScreen,
+            AccessibilityID.connectRefreshButton,
+            AccessibilityID.connectOnboardSelectedButton,
+            AccessibilityID.connectThinkingPicker,
+            AccessibilityID.connectConfigureButton,
+            AccessibilityID.connectTestEndpointBtn,
             AccessibilityID.connectMcpCard,
             AccessibilityID.connectMcpVerifyBtn,
-            AccessibilityID.hfSheet,
-            AccessibilityID.hfSearchField,
+            AccessibilityID.connectMcpInspectToggle,
+            AccessibilityID.connectMcpRunStatusBtn,
+            AccessibilityID.chatCompareHarnesses,
+            AccessibilityID.compareSheet,
+            AccessibilityID.compareRunButton,
+            AccessibilityID.comparePromptField,
+            AccessibilityID.sidebarModelRow("org/model"),
+            AccessibilityID.sidebarModelAction("org/model"),
+            AccessibilityID.sidebarModelRow("other-model"),
+            AccessibilityID.sidebarModelAction("other-model"),
+            AccessibilityID.sidebarNav(Destination.connect.rawValue),
+            AccessibilityID.sidebarNav(Destination.playground.rawValue),
+            AccessibilityID.chatStarterCard(0),
+            AccessibilityID.chatStarterCard(1),
+            AccessibilityID.connectSelectToggle("pi"),
+            AccessibilityID.connectClientTab("pi"),
+            AccessibilityID.connectMcpToolChip("status"),
         ]
         #expect(Set(ids).count == ids.count)
-    }
-
-    @Test("MemoryRingMath keeps arc and free/overage totals consistent for loaded and unloaded models")
-    func memoryRingMathConsistency() {
-        let gib = Int64(1_073_741_824)
-        let limit = 48 * gib
-
-        // Loaded model (29.3 GiB) while server reports 32.3 GiB total -> 15.7 GiB free (matches sidebar)
-        let loaded = MemoryRingMath.compute(
-            primaryBytes: Int64(29.3 * Double(gib)),
-            otherBytes: 0,
-            serverUsedBytes: Int64(32.3 * Double(gib)),
-            limitBytes: limit,
-            isLoaded: true
-        )
-        #expect(!loaded.isOverLimit)
-        #expect(abs((Double(loaded.signedRemainingBytes) / Double(gib)) - 15.7) < 0.05)
-
-        // Unloaded model (34 GiB) while another model (29.3 GiB) is already loaded -> projected 63.3 GiB (over by 15.3 GiB)
-        let unloadedOver = MemoryRingMath.compute(
-            primaryBytes: 34 * gib,
-            otherBytes: Int64(29.3 * Double(gib)),
-            serverUsedBytes: Int64(29.3 * Double(gib)),
-            limitBytes: limit,
-            isLoaded: false
-        )
-        #expect(unloadedOver.isOverLimit)
-        #expect(abs((Double(-unloadedOver.signedRemainingBytes) / Double(gib)) - 15.3) < 0.05)
-        #expect(unloadedOver.primaryFraction + unloadedOver.otherFraction >= 0.999)
     }
 
     @Test("TelemetryStore hides models moved to Trash immediately and restores them if put back")
@@ -478,67 +398,6 @@ struct AlloyTests {
         #expect(inst.modelCount == 3)
     }
 
-    @Test("SpeculativeAdvisor recommends DFlash2 when draft exists, falls back to MTP when missing, and gates invalid configs")
-    func speculativeAdvisorRecommendationsAndDiagnostics() {
-        let qwen6 = ModelEntry(json: .object([
-            "id": .string("qwen4-35b-oq6e-mtp"),
-            "config_model_type": .string("qwen4_moe"),
-            "dflash_compatible": .bool(true),
-            "mtp_compatible": .bool(true),
-            "qwen4_ple_ssd_offload_supported": .bool(true),
-            "qwen4_ple_resident_bytes": .number(51_152_978_794),
-            "qwen4_ple_mmap_bytes": .number(32_319_628_902),
-        ]))
-        let qwenDraft = DraftModel(slug: "qwen4-35b-dflash2", path: "/tmp/drafts/qwen4-35b-dflash2")
-        let inklingDraft = DraftModel(slug: "inkling-2-mini-dflash2", path: "/tmp/drafts/inkling-2-mini-dflash2")
-
-        // With matching local draft + PLE SSD offload -> DFlash2 Q4 Adaptive b6
-        let recWithDraft = SpeculativeAdvisor.recommend(for: qwen6, guardGB: 48, drafts: [inklingDraft, qwenDraft], pleSSD: true)
-        #expect(recWithDraft.mode == .dflash)
-        #expect(recWithDraft.summary == "DFlash2 Q4 Adaptive b6")
-        #expect(recWithDraft.settings["dflash_block_size"] == .number(6))
-        #expect(recWithDraft.settings["dflash_verify_mode"] == .string("adaptive"))
-        #expect(recWithDraft.missingDraft == nil)
-
-        // Without local draft -> MTP fallback + reports missing Qwen4 draft download metadata
-        let recNoDraft = SpeculativeAdvisor.recommend(for: qwen6, guardGB: 48, drafts: [inklingDraft], pleSSD: true)
-        #expect(recNoDraft.mode == .mtp)
-        #expect(recNoDraft.missingDraft?.slug == "qwen4-35b-dflash2")
-
-        // Partition puts matching family draft first
-        let parts = SpeculativeAdvisor.partitionDrafts([inklingDraft, qwenDraft], for: qwen6)
-        #expect(parts.matching.map(\.slug) == ["qwen4-35b-dflash2"])
-        #expect(parts.other.map(\.slug) == ["inkling-2-mini-dflash2"])
-
-        // Diagnostics catch missing draft (error), mismatched draft (warn), Qwen4 block 8 (warn), and greedy+temp>0 (warn)
-        let diagsMissing = SpeculativeAdvisor.diagnostics(
-            for: qwen6,
-            effective: { key in key == "dflash_enabled" ? .bool(true) : nil },
-            drafts: [qwenDraft],
-            guardGB: 48
-        )
-        #expect(diagsMissing.contains { $0.id == "dflash-no-draft" && $0.severity == .error })
-
-        let diagsMismatch = SpeculativeAdvisor.diagnostics(
-            for: qwen6,
-            effective: { key in
-                switch key {
-                case "dflash_enabled": .bool(true)
-                case "dflash_draft_model": .string(inklingDraft.path)
-                case "dflash_block_size": .number(8)
-                case "dflash_verify_mode": .string("greedy")
-                case "temperature": .number(1.0)
-                default: nil
-                }
-            },
-            drafts: [inklingDraft, qwenDraft],
-            guardGB: 48
-        )
-        #expect(diagsMismatch.contains { $0.id == "dflash-draft-mismatch" && $0.severity == .warn })
-        #expect(diagsMismatch.contains { $0.id == "qwen4-block8" && $0.severity == .warn })
-        #expect(diagsMismatch.contains { $0.id == "greedy-with-temp" && $0.severity == .warn })
-    }
-
     @Test("ModelEntry.speculativeSummary formats DFlash2, MTP fixed/adaptive, and Off cleanly")
     func speculativeSummaryFormatting() {
         #expect(ModelEntry.speculativeSummary(from: [:]) == "Off")
@@ -685,5 +544,15 @@ struct AlloyTests {
         #expect(ServerSupervisor.parseFlagPath("--model-dir", from: spacedArgv) == "/tmp/My Models")
         #expect(ServerSupervisor.parseFlagPath("--base-path", from: ["omlx", "serve", "--port", "8000"]) == nil)
         #expect(ServerSupervisor.processArguments(pid: getpid())?.isEmpty == false)
+    }
+}
+
+private final class OMLXTargetFileManager: FileManager, @unchecked Sendable {
+    var directories: Set<String> = []
+
+    override func fileExists(atPath path: String, isDirectory: UnsafeMutablePointer<ObjCBool>?) -> Bool {
+        let exists = directories.contains(path)
+        isDirectory?.pointee = ObjCBool(exists)
+        return exists
     }
 }

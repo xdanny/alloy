@@ -1,15 +1,6 @@
 #!/usr/bin/env swift
-// End-to-End Automated macOS UI Test Suite for Alloy.app (AXUIElement + Keyboard + Live oMLX Verification)
-// Verifies:
-//   1. Alloy.app launches cleanly with macOS 27.2 SDK and opens its main window.
-//   2. Models (⌘1), Chat (⌘2), and Connect (⌘3) switch cleanly and keep window title synced with active destination.
-//   3. Accessibility tree exposes key Alloy controls (AccessibilityID / titles / buttons) with zero layout overflow outside window bounds.
-//   4. Command Palette (⌘K) opens, accepts arrow navigation, and dismisses cleanly on Escape.
-//   5. HF Discover sheet (⌘⇧A) opens, focuses search field, lists recommended models (including installed Show in Models), and dismisses cleanly.
-//   6. Connect screen switches across all 4 harnesses (Pi, Codex, OpenCode, Claude Code) and preserves server default model isolation.
-//   7. No crashes or hung windows across the entire walkthrough.
-//   8. Chat executor selection, palette dismissal, and staged model-setting discard.
-//   9. Primary controls fit at the minimum window width across all three screens.
+// Nine live macOS Accessibility checks for the Alloy coding harness companion.
+// Requires a running oMLX instance with at least one model in the catalog.
 
 import AppKit
 import ApplicationServices
@@ -21,19 +12,6 @@ struct TestFailure: Error, CustomStringConvertible {
 
 func assertTrue(_ cond: Bool, _ msg: String) throws {
     if !cond { throw TestFailure(description: msg) }
-}
-
-func runShell(_ cmd: String) -> (Int32, String) {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    p.arguments = ["-c", cmd]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = pipe
-    try? p.run()
-    p.waitUntilExit()
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    return (p.terminationStatus, String(decoding: data, as: UTF8.self))
 }
 
 func axString(_ el: AXUIElement, _ attr: String) -> String? {
@@ -69,7 +47,8 @@ func walkAX(_ root: AXUIElement, maxDepth: Int = 32) -> [AXNode] {
         if depth > maxDepth { return }
         let role = axString(node, kAXRoleAttribute) ?? ""
         let id = axString(node, kAXIdentifierAttribute) ?? ""
-        let title = axString(node, kAXTitleAttribute) ?? axString(node, kAXDescriptionAttribute) ?? axString(node, kAXValueAttribute) ?? ""
+        let title = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute]
+            .compactMap { axString(node, $0) }.first { !$0.isEmpty } ?? ""
         result.append((node, role, id, title, axFrame(node)))
         for child in axChildren(node) { visit(child, depth: depth + 1) }
     }
@@ -77,41 +56,52 @@ func walkAX(_ root: AXUIElement, maxDepth: Int = 32) -> [AXNode] {
     return result
 }
 
-func sendKey(_ key: String, modifiers: String = "command down") {
+func sendKey(_ key: String) throws {
+    try sendKeyboardEvent("keystroke \"\(key)\" using command down")
+}
+
+func sendKeyCode(_ code: Int) throws {
+    try sendKeyboardEvent("key code \(code)")
+}
+
+func sendKeyboardEvent(_ statement: String) throws {
     let script = """
     tell application "System Events"
         set frontmost of (first process whose unix id is \(running.processIdentifier)) to true
         delay 0.15
-        keystroke "\(key)" using \(modifiers)
+        \(statement)
     end tell
     """
-    _ = runShell("osascript -e '\(script)'")
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-e", script]
+    try process.run()
+    process.waitUntilExit()
+    try assertTrue(process.terminationStatus == 0, "System Events could not send \(statement)")
 }
 
-func sendKeyCode(_ code: Int) {
-    let script = """
-    tell application "System Events"
-        set frontmost of (first process whose unix id is \(running.processIdentifier)) to true
-        delay 0.15
-        key code \(code)
-    end tell
-    """
-    _ = runShell("osascript -e '\(script)'")
-}
-
-func fetchServerDefault() async -> String? {
-    let path = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".omlx/settings.json")
-    var request = URLRequest(url: URL(string: "http://127.0.0.1:8000/admin/api/models")!, timeoutInterval: 5)
+func fetchServerDefault() async throws -> String? {
+    let basePath = ProcessInfo.processInfo.environment["OMLX_BASE_PATH"] ?? "~/.omlx"
+    let path = URL(fileURLWithPath: (basePath as NSString).expandingTildeInPath)
+        .appendingPathComponent("settings.json")
+    let root = ProcessInfo.processInfo.environment["ALLOY_UI_TEST_OMLX_URL"] ?? "http://127.0.0.1:8000"
+    guard let url = URL(string: root) else {
+        throw TestFailure(description: "Invalid ALLOY_UI_TEST_OMLX_URL")
+    }
+    var request = URLRequest(url: url.appendingPathComponent("admin/api/models"), timeoutInterval: 5)
     if let data = try? Data(contentsOf: path),
        let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
        let auth = settings["auth"] as? [String: Any],
        let key = auth["api_key"] as? String, !key.isEmpty {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
     }
-    guard let (data, response) = try? await URLSession.shared.data(for: request),
-          (response as? HTTPURLResponse)?.statusCode == 200,
-          let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let models = payload["models"] as? [[String: Any]] else { return nil }
+    let (data, response) = try await URLSession.shared.data(for: request)
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    try assertTrue(status == 200, "oMLX model catalog returned HTTP \(status)")
+    guard let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let models = payload["models"] as? [[String: Any]], !models.isEmpty else {
+        throw TestFailure(description: "The live oMLX catalog needs at least one model")
+    }
     return models.first { $0["is_default"] as? Bool == true }?["id"] as? String
 }
 
@@ -152,17 +142,11 @@ guard FileManager.default.fileExists(atPath: appBundle) else {
 }
 
 guard AXIsProcessTrusted() else {
-    print("⚠ macOS Accessibility permission not granted to this runner — skipping AX tree assertions (basic process launch check only).")
-    exit(0)
+    print("Skipped: grant macOS Accessibility access to the runner for all nine AX checks.")
+    exit(77)
 }
 
-let initialDefault = await fetchServerDefault()
-
-// A staged build can run beside the installed app for this suite.
-if testApp == nil {
-    _ = runShell("killall Alloy 2>/dev/null || true")
-    try await Task.sleep(for: .milliseconds(400))
-}
+let initialDefault = try await fetchServerDefault()
 let preexistingPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
 let launch = Process()
 launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -181,35 +165,37 @@ let running: NSRunningApplication = {
     }
     return app
 }()
-if testApp != nil {
-    atexit {
-        running.terminate()
-        let deadline = Date().addingTimeInterval(4)
-        while !running.isTerminated && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        }
-        if !running.isTerminated { running.forceTerminate() }
+atexit {
+    running.terminate()
+    let deadline = Date().addingTimeInterval(4)
+    while !running.isTerminated && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     }
 }
 
 let appAX = AXUIElementCreateApplication(running.processIdentifier)
 
+func appWindows() -> [AXUIElement] {
+    var value: AnyObject?
+    guard AXUIElementCopyAttributeValue(appAX, kAXWindowsAttribute as CFString, &value) == .success else { return [] }
+    return value as? [AXUIElement] ?? []
+}
+
 func mainWindow() throws -> AXUIElement {
-    var lastErr: AXError = .success
-    for _ in 0..<8 {
-        var winVal: AnyObject?
-        let res = AXUIElementCopyAttributeValue(appAX, kAXWindowsAttribute as CFString, &winVal)
-        if res == .success, let wins = winVal as? [AXUIElement], let first = wins.first {
-            return first
+    var window: AXUIElement?
+    try waitForAX("Alloy main window did not appear") {
+        window = appWindows().first { window in
+            let title = axString(window, kAXTitleAttribute) ?? ""
+            return title == "Alloy" || title.hasPrefix("Connect") || title.hasPrefix("Chat")
         }
-        lastErr = res
-        Thread.sleep(forTimeInterval: 0.25)
+        return window != nil
     }
-    throw TestFailure(description: "No main window found for Alloy.app (AX error \(lastErr.rawValue))")
+    guard let window else { throw TestFailure(description: "Missing Alloy main window") }
+    return window
 }
 
 func waitForAX(_ description: String, until condition: () -> Bool) throws {
-    let deadline = Date().addingTimeInterval(3)
+    let deadline = Date().addingTimeInterval(6)
     repeat {
         if condition() { return }
         Thread.sleep(forTimeInterval: 0.1)
@@ -232,15 +218,6 @@ func pressAX(_ node: AXNode) throws {
     try assertTrue(error == .success, "Could not press '\(node.title)' (\(node.id)): AX error \(error.rawValue)")
 }
 
-func axNumber(_ el: AXUIElement, _ attribute: String) throws -> NSNumber {
-    var value: AnyObject?
-    guard AXUIElementCopyAttributeValue(el, attribute as CFString, &value) == .success,
-          let number = value as? NSNumber else {
-        throw TestFailure(description: "Missing numeric AX attribute \(attribute)")
-    }
-    return number
-}
-
 @discardableResult
 func setAXSize(_ window: AXUIElement, _ size: CGSize) -> AXError {
     var size = size
@@ -248,302 +225,226 @@ func setAXSize(_ window: AXUIElement, _ size: CGSize) -> AXError {
     return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
 }
 
-step("1. Main window launches cleanly & meets 940×640 minimum geometry") {
-    let win = try mainWindow()
-    let frame = try axFrame(win).map { $0 } ?? { throw TestFailure(description: "Missing window frame") }()
+func findID(_ id: String, in root: AXUIElement) throws -> AXNode {
+    try findAX(id, in: root) { $0.id == id }
+}
+
+func bounds(of element: AXUIElement) throws -> CGRect {
+    guard let frame = axFrame(element), !frame.isEmpty else {
+        throw TestFailure(description: "Missing AX frame")
+    }
+    return frame
+}
+
+func assertFits(_ node: AXNode, in bounds: CGRect, vertically: Bool = false) throws {
+    guard let frame = node.frame, !frame.isEmpty else {
+        throw TestFailure(description: "Missing frame for '\(node.title)' (\(node.id))")
+    }
+    try assertTrue(frame.minX >= bounds.minX - 2 && frame.maxX <= bounds.maxX + 2,
+                   "'\(node.title)' (\(node.id)) overflows horizontally: \(frame) outside \(bounds)")
+    if vertically {
+        try assertTrue(frame.minY >= bounds.minY - 2 && frame.maxY <= bounds.maxY + 2,
+                       "'\(node.title)' (\(node.id)) overflows vertically: \(frame) outside \(bounds)")
+    }
+}
+
+func requireScreen(_ title: String, id: String, in window: AXUIElement) throws {
+    try waitForAX("Expected \(title) window title") {
+        axString(window, kAXTitleAttribute)?.hasPrefix(title) == true
+    }
+    _ = try findID(id, in: window)
+}
+
+let connectID = "alloy.connect.screen"
+let chatID = "alloy.chat.screen"
+let sidebarID = "alloy.sidebar.root"
+let modelRowPrefix = "alloy.sidebar.model."
+let modelActionPrefix = "alloy.sidebar.modelAction."
+let memoryFooterID = "alloy.sidebar.memoryFooter"
+let openOMLXID = "alloy.toolbar.openOMLX"
+let refreshID = "alloy.connect.refresh"
+let reviewID = "alloy.connect.cta.onboardSelected"
+let executorID = "alloy.chat.composer.options"
+let composerID = "alloy.chat.composer.input"
+
+step("1. Main window launches at or above 940×640") {
+    let frame = try bounds(of: mainWindow())
     try assertTrue(frame.width >= 940 && frame.height >= 640, "Window too small: \(frame)")
 }
 
-step("2. Models screen (⌘1) renders hero cockpit, memory ring, and sidebar without horizontal overflow") {
-    sendKey("1")
-    Thread.sleep(forTimeInterval: 0.6)
-    let win = try mainWindow()
-    let winFrame = axFrame(win) ?? .zero
-    let nodes = walkAX(win)
-    let ids = Set(nodes.map(\.id))
-    let texts = nodes.map(\.title).joined(separator: " ")
-    try assertTrue(ids.contains("alloy.sidebar.nav.serve") || texts.contains("Models"), "Models nav not found in AX tree")
-    try assertTrue(ids.contains("alloy.models.memoryRing") || texts.contains("GiB"), "Unified memory ring not exposed to Accessibility")
+step("2. Connect opens first with four harnesses, Refresh, Open oMLX, and expandable MCP tools") {
+    let window = try mainWindow()
+    try requireScreen("Connect", id: connectID, in: window)
+    let frame = try bounds(of: window)
+    for id in ["alloy.sidebar.nav.connect", "alloy.sidebar.nav.playground", refreshID, reviewID, openOMLXID] {
+        try assertFits(findID(id, in: window), in: frame, vertically: true)
+    }
+    for harness in ["pi", "codex", "opencode", "claude"] {
+        try assertFits(findID("alloy.connect.client.\(harness)", in: window), in: frame, vertically: true)
+    }
+    for harness in ["pi", "codex", "opencode"] {
+        _ = try findID("alloy.connect.select.\(harness)", in: window)
+    }
+    let verifyID = "alloy.connect.mcp.verify"
+    if !walkAX(window).contains(where: { $0.id == verifyID }) {
+        try pressAX(findID("alloy.connect.mcp.inspectToggle", in: window))
+    }
+    try assertFits(findID(verifyID, in: window), in: frame)
+}
 
-    // Verify no button overflows the right edge of the main window
-    for n in nodes where n.role == kAXButtonRole as String {
-        if let f = n.frame, f.width > 0, f.height > 0 {
-            try assertTrue(f.maxX <= winFrame.maxX + 4, "Button '\(n.title)' (\(n.id)) overflowed window right edge: \(f.maxX) > \(winFrame.maxX)")
-        }
+step("3. Sidebar shows model selection, quick Load or Unload, and oMLX RAM without overflow") {
+    let window = try mainWindow()
+    let sidebar = try findID(sidebarID, in: window)
+    let frame = try bounds(of: sidebar.el)
+    let firstRow = try findAX("sidebar model row", in: sidebar.el) { $0.id.hasPrefix(modelRowPrefix) }
+    let row = walkAX(sidebar.el).first {
+        $0.id.hasPrefix(modelRowPrefix) && $0.id.dropFirst(modelRowPrefix.count) != (initialDefault ?? "")
+    } ?? firstRow
+    let modelID = row.id.dropFirst(modelRowPrefix.count)
+    let action = try findID(modelActionPrefix + modelID, in: sidebar.el)
+    try assertTrue(action.title.hasPrefix("Load") || action.title.hasPrefix("Unload"),
+                   "Expected a Load or Unload action, saw '\(action.title)'")
+    try assertTrue(!walkAX(row.el).contains { $0.id == action.id }, "Model action is nested inside selection")
+    try assertFits(row, in: frame)
+    try assertFits(action, in: frame)
+    let footer = try findID(memoryFooterID, in: sidebar.el)
+    try assertFits(footer, in: frame)
+    try assertTrue(walkAX(footer.el).contains { $0.title.contains("oMLX RAM") }, "Missing oMLX RAM label")
+    try pressAX(row)
+}
+
+step("4. Chat (⌘2) shows starter cards, executor menu, composer, and Template Inspector") {
+    try sendKey("2")
+    let window = try mainWindow()
+    try requireScreen("Chat", id: chatID, in: window)
+    let frame = try bounds(of: window)
+    for id in [composerID, executorID, "alloy.chat.composer.send", "alloy.chat.header.inspectPrompt"] {
+        try assertFits(findID(id, in: window), in: frame, vertically: true)
+    }
+    for index in 0..<3 {
+        try assertFits(findID("alloy.chat.starter.\(index)", in: window), in: frame, vertically: true)
     }
 }
 
-step("3. Chat screen (⌘2) syncs window title to 'Chat', renders starter cards, executor menu & floating composer") {
-    sendKey("2")
-    Thread.sleep(forTimeInterval: 0.7)
-    let win = try mainWindow()
-    let title = axString(win, kAXTitleAttribute) ?? ""
-    try assertTrue(title == "Chat" || title.hasPrefix("Chat – "), "Expected window title starting with 'Chat', got '\(title)'")
-    let nodes = walkAX(win)
-    let ids = Set(nodes.map(\.id))
-    try assertTrue(ids.contains("alloy.chat.composer.input") || nodes.contains(where: { $0.role == kAXTextFieldRole as String }), "Chat composer input not found")
-    try assertTrue(ids.contains("alloy.chat.composer.options"), "Chat executor / options selector not found")
-}
-
-step("4. Connect screen (⌘3) syncs window title to 'Connect', exposes all 4 harnesses & expandable MCP card without overflow") {
-    sendKey("3")
-    Thread.sleep(forTimeInterval: 1.5)
-    let win = try mainWindow()
-    let winFrame = axFrame(win) ?? .zero
-    let title = axString(win, kAXTitleAttribute) ?? ""
-    try assertTrue(title == "Connect" || title.hasPrefix("Connect – "), "Expected window title starting with 'Connect', got '\(title)'")
-    var nodes = walkAX(win)
-    var ids = Set(nodes.map(\.id))
-    let harnesses = ["pi", "codex", "opencode", "claude"]
-    let rowIDs = Set(harnesses.map { "alloy.connect.client.\($0)" })
-    try assertTrue(ids.filter { $0.hasPrefix("alloy.connect.client.") } == rowIDs, "Expected exactly four harness rows")
-    let checkboxIDs = Set(harnesses.dropLast().map { "alloy.connect.select.\($0)" })
-    try assertTrue(ids.filter { $0.hasPrefix("alloy.connect.select.") } == checkboxIDs, "Expected Pi, Codex, and OpenCode checkboxes")
-    try assertTrue(ids.contains("alloy.connect.cta.onboardSelected"), "Missing selected harness review button")
-    try assertTrue(ids.contains("alloy.connect.mcp.card") || ids.contains("alloy.connect.mcp.inspectToggle"), "Missing Alloy MCP card")
-    if !ids.contains("alloy.connect.mcp.verify"),
-       let toggle = nodes.first(where: { $0.id == "alloy.connect.mcp.inspectToggle" }) {
-        AXUIElementPerformAction(toggle.el, kAXPressAction as CFString)
-        Thread.sleep(forTimeInterval: 0.5)
-        nodes = walkAX(win)
-        ids = Set(nodes.map(\.id))
-    }
-    try assertTrue(ids.contains("alloy.connect.mcp.verify"), "Missing Verify MCP button after expanding MCP card")
-
-    // Ensure controls never overflow card/window!
-    for n in nodes where n.role == kAXButtonRole as String || n.role == kAXRadioButtonRole as String {
-        if let f = n.frame, f.width > 0, f.height > 0 {
-            try assertTrue(f.maxX <= winFrame.maxX + 4, "Connect control '\(n.title)' overflowed window: \(f.maxX) > \(winFrame.maxX)")
-        }
-    }
-}
-
-step("5. Command Palette (⌘K) opens, responds to ↓ arrow, and dismisses cleanly on Esc") {
-    sendKey("k")
-    Thread.sleep(forTimeInterval: 0.5)
-    let win = try mainWindow()
-    let openNodes = walkAX(win)
-    try assertTrue(openNodes.contains(where: { $0.id == "alloy.palette.searchField" }), "Command Palette search field did not appear")
-    sendKeyCode(125) // Down arrow
-    Thread.sleep(forTimeInterval: 0.2)
-    sendKeyCode(53)  // Escape
-    Thread.sleep(forTimeInterval: 0.4)
-    let closedNodes = walkAX(try mainWindow())
-    try assertTrue(!closedNodes.contains(where: { $0.id == "alloy.palette.searchField" }), "Command Palette did not dismiss on Esc")
-}
-
-step("6. HF Discover sheet (⌘⇧A) opens, exposes search & filter chips, and dismisses on Esc") {
-    sendKey("a", modifiers: "{command down, shift down}")
-    Thread.sleep(forTimeInterval: 1.6)
-    let win = try mainWindow()
-    let nodes = walkAX(win)
-    let ids = Set(nodes.map(\.id))
-    try assertTrue(ids.contains("alloy.hf.searchField"), "HF Discover search field missing")
-    try assertTrue(ids.contains("alloy.hf.filter.fitsMac"), "HF Fits my Mac chip missing")
-    sendKeyCode(53) // Escape
-    Thread.sleep(forTimeInterval: 0.5)
-}
-
-step("7. Diagnostics sheet (⌘⇧D) opens cleanly with zero horizontal overflow and dismisses on Esc") {
-    sendKey("d", modifiers: "{command down, shift down}")
-    Thread.sleep(forTimeInterval: 0.9)
-    let win = try mainWindow()
-    let winFrame = axFrame(win) ?? .zero
-    let nodes = walkAX(win)
-    let texts = nodes.map(\.title).joined(separator: " ")
-    try assertTrue(texts.contains("Diagnostics") || texts.contains("Speed Check"), "Diagnostics sheet did not appear")
-    for n in nodes where n.role == kAXButtonRole as String {
-        if let f = n.frame, f.width > 0, f.height > 0 {
-            try assertTrue(f.maxX <= winFrame.maxX + 4, "Diagnostics button '\(n.title)' overflowed: \(f.maxX) > \(winFrame.maxX)")
-        }
-    }
-    sendKeyCode(53) // Escape
-    Thread.sleep(forTimeInterval: 0.5)
-}
-
-step("8. Settings window (⌘,) opens, shows Shared Model Library with zero overflow, and closes on ⌘W") {
-    sendKey(",")
-    Thread.sleep(forTimeInterval: 1.0)
-    var winVal: AnyObject?
-    _ = AXUIElementCopyAttributeValue(appAX, kAXWindowsAttribute as CFString, &winVal)
-    let wins = (winVal as? [AXUIElement]) ?? []
-    let settingsWin = wins.first(where: {
-        let t = axString($0, kAXTitleAttribute) ?? ""
-        return t.localizedCaseInsensitiveContains("Settings") || t.localizedCaseInsensitiveContains("Preferences")
-    })
-    try assertTrue(settingsWin != nil, "Settings window did not open (windows: \(wins.map { axString($0, kAXTitleAttribute) ?? "" }))")
-    if let sw = settingsWin {
-        let sf = axFrame(sw) ?? .zero
-        let nodes = walkAX(sw)
-        let texts = nodes.map(\.title).joined(separator: " ")
-        try assertTrue(
-            texts.localizedCaseInsensitiveContains("Shared Model Library")
-                || texts.localizedCaseInsensitiveContains("Open in Finder")
-                || texts.localizedCaseInsensitiveContains("Reconnect"),
-            "Settings content missing (saw: \(texts.prefix(240)))"
-        )
-        for n in nodes where n.role == kAXButtonRole as String {
-            if let f = n.frame, f.width > 0, f.height > 0 {
-                try assertTrue(f.maxX <= sf.maxX + 4, "Settings button '\(n.title)' overflowed: \(f.maxX) > \(sf.maxX)")
-            }
-        }
-        var closeVal: AnyObject?
-        if AXUIElementCopyAttributeValue(sw, kAXCloseButtonAttribute as CFString, &closeVal) == .success {
-            AXUIElementPerformAction(closeVal as! AXUIElement, kAXPressAction as CFString)
-        } else {
-            sendKey("w")
-        }
-        Thread.sleep(forTimeInterval: 0.6)
-    }
-}
-
-await step("9. Return to Models (⌘1) & confirm server default model was never silently mutated") {
-    running.activate()
-    try await Task.sleep(for: .milliseconds(400))
-    sendKey("1")
-    try await Task.sleep(for: .milliseconds(600))
-    let win = try mainWindow()
-    let title = axString(win, kAXTitleAttribute) ?? ""
-    try assertTrue(!title.hasPrefix("Connect") && !title.hasPrefix("Chat"), "Window title stuck on '\(title)' instead of active model name")
-    let finalDefault = await fetchServerDefault()
-    if let initialDefault, !initialDefault.isEmpty {
-        try assertTrue(finalDefault == initialDefault, "Server default changed unexpectedly from \(initialDefault) to \(finalDefault ?? "nil")")
-    }
-    try assertTrue(!running.isTerminated, "Alloy.app crashed during E2E walkthrough")
-}
-
-step("10. Chat CLI executor reveals Workspace and Direct hides it") {
-    sendKey("2")
-    let win = try mainWindow()
-    let isExecutor: (AXNode) -> Bool = {
-        $0.id == "alloy.chat.executor.menu" || $0.id == "alloy.chat.composer.options"
-    }
-    let isWorkspace: (AXNode) -> Bool = {
-        $0.id == "alloy.chat.workspace.menu"
-            || axString($0.el, kAXHelpAttribute)?.hasPrefix("Working directory for ") == true
-    }
-    try pressAX(findAX("Chat executor menu", in: win, matching: isExecutor))
-    for label in ["Pi", "Codex", "OpenCode", "Claude"] {
-        _ = try findAX("\(label) executor option", in: appAX) {
+step("5. Pi reveals Workspace and Direct hides it") {
+    let window = try mainWindow()
+    let workspaceID = "alloy.chat.workspace.menu"
+    func executor(_ label: String) throws -> AXNode {
+        try findAX("\(label) executor option", in: appAX) {
             $0.role == kAXMenuItemRole as String && ($0.title == label || $0.title.hasPrefix("\(label) ("))
         }
     }
-    try pressAX(findAX("Pi executor option", in: appAX) {
-        $0.role == kAXMenuItemRole as String && ($0.title == "Pi" || $0.title.hasPrefix("Pi ("))
-    })
-    _ = try findAX("Workspace menu after selecting Pi", in: win, matching: isWorkspace)
 
-    try pressAX(findAX("Chat executor menu", in: win, matching: isExecutor))
-    try pressAX(findAX("Direct executor option", in: appAX) {
-        $0.role == kAXMenuItemRole as String && $0.title == "Direct"
-    })
-    try waitForAX("Workspace menu stayed visible after selecting Direct") {
-        !walkAX(win).contains(where: isWorkspace)
+    try pressAX(findID(executorID, in: window))
+    for label in ["Direct", "Pi", "Codex", "OpenCode", "Claude"] { _ = try executor(label) }
+    try pressAX(executor("Pi"))
+    _ = try findID(workspaceID, in: window)
+    try pressAX(findID(executorID, in: window))
+    try pressAX(executor("Direct"))
+    try waitForAX("Workspace remained visible after selecting Direct") {
+        !walkAX(window).contains { $0.id == workspaceID }
     }
 }
 
-step("11. Command Palette Down and Escape leave a Chat draft unsent") {
-    let win = try mainWindow()
-    let composer = try findAX("Chat composer", in: win) { $0.id == "alloy.chat.composer.input" }
+step("6. Command Palette (⌘K) moves selection on ↓, closes on Escape, and preserves an unsent draft") {
+    let window = try mainWindow()
+    let composer = try findID(composerID, in: window)
     let original = axString(composer.el, kAXValueAttribute) ?? ""
-    let draft = "AX palette draft"
     func setDraft(_ value: String) throws {
-        let error = AXUIElementSetAttributeValue(composer.el, kAXValueAttribute as CFString, value as CFString)
-        try assertTrue(error == .success, "Could not edit Chat draft: AX error \(error.rawValue)")
+        let field = try findID(composerID, in: window)
+        let result = AXUIElementSetAttributeValue(field.el, kAXValueAttribute as CFString, value as CFString)
+        try assertTrue(result == .success, "Could not edit Chat draft: AX error \(result.rawValue)")
     }
+    let draft = "AX palette draft"
     try setDraft(draft)
     defer { try? setDraft(original) }
     try waitForAX("Chat draft did not appear") { axString(composer.el, kAXValueAttribute) == draft }
 
-    sendKey("k")
-    let paletteID = "alloy.palette.searchField"
-    _ = try findAX("Command Palette search", in: win) { $0.id == paletteID }
-    sendKeyCode(125) // Down
-    sendKeyCode(53) // Escape
-    try waitForAX("Command Palette stayed open after Escape") { !walkAX(win).contains { $0.id == paletteID } }
-    let currentComposer = try findAX("Chat composer after Escape", in: win) { $0.id == "alloy.chat.composer.input" }
+    try sendKey("k")
+    let palette = try findID("alloy.palette.overlay", in: window)
+    _ = try findID("alloy.palette.searchField", in: palette.el)
+    func highlightedTitle() -> String? {
+        walkAX(palette.el).first { axString($0.el, kAXValueAttribute) == "Highlighted" }?.title
+    }
+    try waitForAX("The palette did not expose a highlighted command") { highlightedTitle() != nil }
+    let before = highlightedTitle()
+    try sendKeyCode(125)
+    try waitForAX("Down arrow did not move Command Palette selection") {
+        highlightedTitle().map { $0 != before } ?? false
+    }
+    try sendKeyCode(53)
+    try waitForAX("Command Palette stayed open after Escape") {
+        !walkAX(window).contains { $0.id == palette.id }
+    }
+    let currentComposer = try findID(composerID, in: window)
     try assertTrue(axString(currentComposer.el, kAXValueAttribute) == draft, "Palette keys changed or sent the Chat draft")
-    try assertTrue(!walkAX(win).contains { $0.id == "alloy.chat.composer.stop" }, "Palette keys started a Chat send")
+    try assertTrue(!walkAX(window).contains { $0.id == "alloy.chat.composer.stop" }, "Palette keys started a Chat send")
 }
 
-step("12. Model Settings confirms unsaved edits and discards them") {
-    sendKey("1")
-    let win = try mainWindow()
-    let doneID = "alloy.tweaks.done"
-    let sliderID = "alloy.tweaks.contextWindow"
-    let changeBarID = "alloy.tweaks.changeBar"
-    func openSettings() throws {
-        try pressAX(findAX("Model Settings button", in: win) { $0.id == "alloy.models.cta.settings" })
+step("7. Settings (⌘,) shows both cards without overflow and closes on ⌘W") {
+    func settingsWindow() -> AXUIElement? {
+        appWindows().first { window in
+            walkAX(window).contains { $0.id == "alloy.settings.root" }
+        }
     }
-    func done() throws {
-        try pressAX(findAX("Model Settings Done button", in: win) { $0.id == doneID })
+    try sendKey(",")
+    try waitForAX("Settings window did not appear in Accessibility") { settingsWindow() != nil }
+    guard let window = settingsWindow() else { throw TestFailure(description: "Missing Settings window") }
+    let frame = try bounds(of: window)
+    for title in ["oMLX Connection", "Harnesses & Workspace", "Apply & Reconnect", "Open oMLX"] {
+        let node = try findAX("Settings control or heading '\(title)'", in: window) {
+            $0.title.caseInsensitiveCompare(title) == .orderedSame
+        }
+        try assertFits(node, in: frame, vertically: true)
     }
-    func waitForClose() throws {
-        try waitForAX("Model Settings sheet stayed open") { !walkAX(win).contains { $0.id == doneID } }
+    let nodes = walkAX(window)
+    let controls = [kAXButtonRole, kAXTextFieldRole, kAXPopUpButtonRole, kAXCheckBoxRole]
+    for node in nodes where controls.contains(node.role) && node.frame?.isEmpty == false {
+        try assertFits(node, in: frame, vertically: true)
     }
-    try openSettings()
-    let slider = try findAX("Context Window slider", in: win) { $0.id == sliderID }
-    let original = try axNumber(slider.el, kAXValueAttribute)
-    let minimum = try axNumber(slider.el, kAXMinValueAttribute)
-    let action = original == minimum ? kAXIncrementAction : kAXDecrementAction
-    let error = AXUIElementPerformAction(slider.el, action as CFString)
-    try assertTrue(error == .success, "Could not stage a context-window edit: AX error \(error.rawValue)")
-    _ = try findAX("staged changes bar", in: win) { $0.id == changeBarID }
-
-    try done()
-    _ = try findAX("unsaved-settings confirmation", in: appAX) { $0.title.hasPrefix("Unsaved settings for ") }
-    try pressAX(findAX("Discard & Close", in: appAX) {
-        $0.role == kAXButtonRole as String && $0.title == "Discard & Close"
-    })
-    try waitForClose()
-
-    try openSettings()
-    let reopenedSlider = try findAX("Context Window slider after discard", in: win) { $0.id == sliderID }
-    let reopenedValue = try axNumber(reopenedSlider.el, kAXValueAttribute)
-    try assertTrue(reopenedValue == original, "Discard & Close saved the context-window change")
-    try assertTrue(!walkAX(win).contains { $0.id == changeBarID }, "Discarded settings remained staged")
-    try done()
-    try waitForClose()
+    try sendKey("w")
+    try waitForAX("Settings stayed open after ⌘W") { settingsWindow() == nil }
 }
 
-step("13. Primary controls fit in Models, Chat, and Connect at minimum width") {
-    let win = try mainWindow()
-    guard let original = axFrame(win) else { throw TestFailure(description: "Missing original window frame") }
-    let narrowSize = CGSize(width: 940, height: 640)
-    let error = setAXSize(win, narrowSize)
-    try assertTrue(error == .success, "Could not resize the window: AX error \(error.rawValue)")
-    defer { setAXSize(win, original.size) }
+await step("8. Connect (⌘1) returns, and the live oMLX server default is unchanged") {
+    try sendKey("1")
+    try requireScreen("Connect", id: connectID, in: mainWindow())
+    let finalDefault = try await fetchServerDefault()
+    try assertTrue(finalDefault == initialDefault, "Server default changed from \(initialDefault ?? "none") to \(finalDefault ?? "none")")
+    try assertTrue(!running.isTerminated, "Alloy quit during the walkthrough")
+}
+
+step("9. Connect and Chat controls fit at the 940×640 minimum") {
+    let window = try mainWindow()
+    let original = try bounds(of: window)
+    let minimum = CGSize(width: 940, height: 640)
+    let result = setAXSize(window, minimum)
+    try assertTrue(result == .success, "Could not resize Alloy: AX error \(result.rawValue)")
+    defer { setAXSize(window, original.size) }
     try waitForAX("Window did not reach its 940-point minimum width") {
-        axFrame(win).map { abs($0.width - narrowSize.width) <= 4 } ?? false
+        axFrame(window).map { abs($0.width - minimum.width) <= 2 } ?? false
     }
-    if let frame = axFrame(win), abs(frame.height - narrowSize.height) > 4 {
-        print("    AppKit resized the 940×640 request to \(Int(frame.width))×\(Int(frame.height)).")
-    }
-
+    let windowFrame = try bounds(of: window)
+    // AppKit window bounds may include the title bar on top of the 640-point content area.
+    try assertTrue(windowFrame.height >= minimum.height, "Window is below the minimum height")
+    let visibleArea = CGRect(origin: windowFrame.origin, size: minimum)
     let screens = [
-        ("1", "Models", [["alloy.models.cta.settings"], ["alloy.models.cta.primary", "alloy.models.cta.chat"]]),
-        ("2", "Chat", [["alloy.chat.composer.input"], ["alloy.chat.executor.menu", "alloy.chat.composer.options"], ["alloy.chat.composer.send"]]),
-        ("3", "Connect", [["alloy.connect.client.pi"], ["alloy.connect.client.claude"], ["alloy.connect.cta.onboardSelected"], ["alloy.connect.refresh"]]),
+        ("1", "Connect", connectID, [openOMLXID, refreshID, reviewID, "alloy.connect.client.claude"]),
+        ("2", "Chat", chatID, [openOMLXID, composerID, executorID, "alloy.chat.composer.send"]),
     ]
-    for (shortcut, screen, controls) in screens {
-        sendKey(shortcut)
-        for ids in controls {
-            let control = try findAX("\(screen) primary control \(ids[0])", in: win) {
-                ids.contains($0.id) && $0.frame.map { $0.width > 0 && $0.height > 0 } == true
-            }
-            guard let frame = control.frame, let bounds = axFrame(win) else {
-                throw TestFailure(description: "Missing frame for \(screen) control \(control.id)")
-            }
-            if screen == "Connect" {
-                try assertTrue(frame.minY >= bounds.minY && frame.maxY <= bounds.minY + narrowSize.height,
-                               "Connect control \(control.id) exceeds the requested 640-point height")
-            }
-            try assertTrue(frame.minY < bounds.maxY && frame.maxY > bounds.minY,
-                           "\(screen) control \(control.id) is outside the visible window height")
-            try assertTrue(frame.minX >= bounds.minX - 4 && frame.maxX <= bounds.maxX + 4,
-                           "\(screen) control \(control.id) overflowed window horizontally: \(frame) outside \(bounds)")
+    for (shortcut, title, screenID, ids) in screens {
+        try sendKey(shortcut)
+        try requireScreen(title, id: screenID, in: window)
+        for id in ids {
+            let frame = title == "Connect" ? visibleArea : windowFrame
+            try assertFits(findID(id, in: window), in: frame, vertically: true)
+        }
+        let sidebar = try findID(sidebarID, in: window)
+        let sidebarFrame = try bounds(of: sidebar.el)
+        for node in walkAX(sidebar.el) where node.id.hasPrefix(modelActionPrefix) {
+            try assertFits(node, in: sidebarFrame)
         }
     }
 }
 
-print("✅ All \(passed)/13 live macOS Accessibility E2E UI tests passed!")
+print("All \(passed)/9 live macOS Accessibility checks passed.")

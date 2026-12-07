@@ -4,30 +4,17 @@ import Foundation
 nonisolated enum AccessibilityID {
     // Toolbar & Global Chrome
     static let toolbarStatusPill        = "alloy.toolbar.statusPill"
-    static let toolbarServerControl     = "alloy.toolbar.serverControl"
+    static let toolbarOpenOMLX          = "alloy.toolbar.openOMLX"
     static let commandPaletteOverlay    = "alloy.palette.overlay"
     static let commandPaletteSearch     = "alloy.palette.searchField"
+    static let settingsRoot             = "alloy.settings.root"
 
     // Sidebar
     static let sidebarRoot              = "alloy.sidebar.root"
-    static let sidebarAddModel          = "alloy.sidebar.addModel"
     static let sidebarMemoryFooter      = "alloy.sidebar.memoryFooter"
     static func sidebarModelRow(_ id: String) -> String { "alloy.sidebar.model.\(id)" }
+    static func sidebarModelAction(_ id: String) -> String { "alloy.sidebar.modelAction.\(id)" }
     static func sidebarNav(_ dest: String) -> String    { "alloy.sidebar.nav.\(dest)" }
-
-    // Models Screen (ServeView)
-    static let modelsScreen             = "alloy.models.screen"
-    static let modelsHeroCard           = "alloy.models.heroCard"
-    static let modelsPrimaryCTA         = "alloy.models.cta.primary"
-    static let modelsChatButton         = "alloy.models.cta.chat"
-    static let modelsOverflowMenu       = "alloy.models.cta.more"
-    static let modelsMemoryRing         = "alloy.models.memoryRing"
-    static let modelsCheckpointBar      = "alloy.models.checkpointBar"
-    static let modelsSpeedCheckButton   = "alloy.models.cta.speedCheck"
-    static let modelsSettingsButton     = "alloy.models.cta.settings"
-    static let modelsDiagnosticsButton  = "alloy.models.cta.diagnostics"
-    static func modelsHarnessJump(_ id: String) -> String { "alloy.models.harness.\(id)" }
-    static func modelsMetricTile(_ key: String) -> String { "alloy.models.metric.\(key)" }
 
     // Chat Screen (PlaygroundView)
     static let chatScreen               = "alloy.chat.screen"
@@ -37,6 +24,7 @@ nonisolated enum AccessibilityID {
     static let chatNewChatButton        = "alloy.chat.header.newChat"
     static let chatComposerInput        = "alloy.chat.composer.input"
     static let chatComposerOptions      = "alloy.chat.composer.options"
+    static let chatWorkspaceMenu         = "alloy.chat.workspace.menu"
     static let chatComposerSendButton   = "alloy.chat.composer.send"
     static let chatComposerStopButton   = "alloy.chat.composer.stop"
     static func chatStarterCard(_ idx: Int) -> String { "alloy.chat.starter.\(idx)" }
@@ -55,16 +43,6 @@ nonisolated enum AccessibilityID {
     static let connectMcpRunStatusBtn   = "alloy.connect.mcp.runStatus"
     static func connectClientTab(_ client: String) -> String { "alloy.connect.client.\(client)" }
     static func connectMcpToolChip(_ name: String) -> String { "alloy.connect.mcp.tool.\(name)" }
-
-    // HF Discover Sheet (HFModelBrowserSheet)
-    static let hfSheet                  = "alloy.hf.sheet"
-    static let hfSearchField            = "alloy.hf.searchField"
-    static let hfDoneButton             = "alloy.hf.done"
-    static let hfFilterFitsMac          = "alloy.hf.filter.fitsMac"
-    static let hfFilterMlx              = "alloy.hf.filter.mlx"
-    static let hfFilterInstalled        = "alloy.hf.filter.installed"
-    static func hfModelRow(_ repoID: String) -> String { "alloy.hf.row.\(repoID)" }
-    static func hfRowAction(_ repoID: String) -> String { "alloy.hf.rowAction.\(repoID)" }
 
     // Compare Harnesses
     static let chatCompareHarnesses = "chat.compare.harnesses"

@@ -1,13 +1,11 @@
 import SwiftUI
 
-/// Three canonical destinations (Codex v4 UX audit): Models, Chat, Connect.
 enum Destination: String, CaseIterable, Identifiable, Hashable {
-    case serve, playground, connect
+    case connect, playground
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .serve: "Models"
         case .playground: "Chat"
         case .connect: "Connect"
         }
@@ -15,7 +13,6 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
 
     var symbol: String {
         switch self {
-        case .serve: "cube"
         case .playground: "text.bubble"
         case .connect: "point.3.connected.trianglepath.dotted"
         }
@@ -23,7 +20,6 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
 
     var purpose: String {
         switch self {
-        case .serve: "Choose a model, load with suggested settings, or set the server default"
         case .playground: "Test the selected model with chat, prompts, and rendered-prompt inspection"
         case .connect: "Connect Pi, Codex, OpenCode, Claude Code, and Alloy MCP tools"
         }
@@ -31,9 +27,8 @@ enum Destination: String, CaseIterable, Identifiable, Hashable {
 
     var shortcut: KeyEquivalent {
         switch self {
-        case .serve: "1"
         case .playground: "2"
-        case .connect: "3"
+        case .connect: "1"
         }
     }
 }
