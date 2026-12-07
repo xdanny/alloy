@@ -68,6 +68,12 @@ class ConfigurationPreviewTests(unittest.TestCase):
             settings_path.write_text(json.dumps({"auth": {"api_key": "real-key", "skip_api_key_verification": False}}))
             self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
 
+            # Non-loopback server.host persisted in settings.json must never disable auth
+            settings_path.write_text(
+                json.dumps({"auth": {"api_key": None, "skip_api_key_verification": False}, "server": {"host": "0.0.0.0"}})
+            )
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+
             # Unconfigured loopback settings.json enables skip_api_key_verification while preserving sibling keys
             settings_path.write_text(
                 json.dumps({"auth": {"api_key": None, "skip_api_key_verification": False}, "server": {"port": 8000}})

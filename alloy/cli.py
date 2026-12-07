@@ -196,6 +196,11 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
         if not isinstance(parsed, dict):
             return False
         data = parsed
+    server_cfg = data.get("server")
+    if isinstance(server_cfg, dict):
+        configured_host = server_cfg.get("host")
+        if isinstance(configured_host, str) and configured_host.strip() and not _is_loopback_host(configured_host):
+            return False
     auth = data.get("auth")
     if auth is None:
         auth_dict: dict[str, object] = {}

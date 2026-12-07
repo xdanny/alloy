@@ -527,6 +527,11 @@ struct AlloyTests {
         try Data(keyed.utf8).write(to: settingsURL)
         #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
 
+        // Persisted non-loopback server.host in settings.json must never disable auth even when caller passes 127.0.0.1
+        let nonLoopbackCfg = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"host":"0.0.0.0","port":8000}}"#
+        try Data(nonLoopbackCfg.utf8).write(to: settingsURL)
+        #expect(!makeConfig(host: "127.0.0.1").ensureLoopbackAdminAuthIfUnconfigured())
+
         // Fresh unconfigured loopback settings.json gets skip_api_key_verification=true while preserving sibling keys
         let fresh = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"port":8000}}"#
         try Data(fresh.utf8).write(to: settingsURL)

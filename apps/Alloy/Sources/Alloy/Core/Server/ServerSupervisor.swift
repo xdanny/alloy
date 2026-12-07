@@ -70,6 +70,12 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
+        if let serverCfg = root["server"] as? [String: Any],
+           let configuredHost = serverCfg["host"] as? String,
+           !configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !isLoopbackHost(configuredHost) {
+            return false
+        }
         guard let existing = root["auth"] else { return true }
         guard let auth = existing as? [String: Any] else { return false }
         if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -265,21 +271,34 @@ actor ServerSupervisor {
         return await Self.waitForExit(pid: pid, timeout: 3)
     }
 
-    /// Detects whether Homebrew's `omlx` LaunchAgent is loaded and restarts it cleanly if so.
-    nonisolated static func restartHomebrewOMLXIfLoaded() -> Bool {
+    /// Returns the live PID of Homebrew's `homebrew.mxcl.omlx` LaunchAgent if loaded and running.
+    nonisolated static func homebrewOMLXServicePID() -> Int32? {
         let check = Process()
         check.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         check.arguments = ["list", "homebrew.mxcl.omlx"]
-        check.standardOutput = FileHandle.nullDevice
+        let pipe = Pipe()
+        check.standardOutput = pipe
         check.standardError = FileHandle.nullDevice
         do {
             try check.run()
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             check.waitUntilExit()
+            guard check.terminationStatus == 0 else { return nil }
+            // `launchctl list <label>` prints `"PID" = 12345;`
+            for line in output.split(separator: "\n") where line.contains("\"PID\"") {
+                let digits = line.split(whereSeparator: { !$0.isNumber })
+                if let token = digits.first, let pid = Int32(token), pid > 1 {
+                    return pid
+                }
+            }
+            return nil
         } catch {
-            return false
+            return nil
         }
-        guard check.terminationStatus == 0 else { return false }
+    }
 
+    /// Restarts Homebrew's `omlx` service cleanly.
+    nonisolated static func restartHomebrewOMLXService() -> Bool {
         let brewPaths = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
         guard let brew = brewPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             return false

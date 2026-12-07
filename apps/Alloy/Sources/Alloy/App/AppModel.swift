@@ -548,11 +548,18 @@ final class AppModel {
         if telemetry.childPID != nil {
             restartServer()
         } else {
-            let restartedBrew = await Task.detached { ServerSupervisor.restartHomebrewOMLXIfLoaded() }.value
+            let connectedPID = (try? await client.health())?.pid
             guard generation == endpointGeneration else { return }
-            if !restartedBrew, let health = try? await client.health(), let pid = health.pid {
-                _ = await supervisor.stopExternal(pid: pid)
+            let brewPID = await Task.detached { ServerSupervisor.homebrewOMLXServicePID() }.value
+            guard generation == endpointGeneration else { return }
+            if let connectedPID, let brewPID, connectedPID == brewPID {
+                _ = await Task.detached { ServerSupervisor.restartHomebrewOMLXService() }.value
                 guard generation == endpointGeneration else { return }
+            } else if let connectedPID {
+                let stopped = await supervisor.stopExternal(pid: connectedPID)
+                guard generation == endpointGeneration, stopped else { return }
+                await telemetry.refreshNow()
+                guard generation == endpointGeneration, !telemetry.reachable else { return }
                 startServer()
             }
         }
