@@ -47,17 +47,17 @@ nonisolated enum BridgeRunner {
     }
 
     static func clients(repo: String, defaultModel: String?, baseURL: String? = nil) async throws -> [ClientStatus] {
-        var args = ["clients", "--json"]
+        let order = ["pi", "codex", "opencode", "claude"]
+        var args = ["clients", "--clients"] + order + ["--json"]
         if let defaultModel { args += ["--default-model", defaultModel] }
         if let baseURL, !baseURL.isEmpty { args += ["--base-url", baseURL] }
         let json = try await call(repo: repo, args, timeout: 40)
         let dict = json["clients"]?.object ?? [:]
-        let order = ["t3", "pi", "codex", "opencode", "claude"]
         return order.compactMap { dict[$0].map(ClientStatus.init(json:)) }
     }
 
     static func checkUpdates(repo: String) async throws -> [String: ClientUpdateInfo] {
-        let json = try await call(repo: repo, ["check-updates", "--json"], timeout: 12)
+        let json = try await call(repo: repo, ["check-updates", "--clients", "pi", "codex", "opencode", "claude", "--json"], timeout: 12)
         return (json["updates"]?.object ?? [:]).mapValues(ClientUpdateInfo.init(json:))
     }
 

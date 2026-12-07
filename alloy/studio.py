@@ -1376,8 +1376,10 @@ def _collect_clients(
     *,
     default_model: str | None = None,
     base_url: str | None = None,
+    only_clients: list[str] | None = None,
 ) -> dict[str, Any]:
     clients: dict[str, Any] = {}
+    selected = set(only_clients) if only_clients is not None else {"codex", "t3", "pi", "opencode", "claude"}
     resolved_base = base_url or os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000")
     discovery = discover_local_models(resolved_base, manifest=manifest)
     discovered_models = discovery["models"]
@@ -1386,7 +1388,7 @@ def _collect_clients(
     legacy_manifest_ids = {m["slug"] for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
 
     # 1. Codex CLI
-    codex_bin = _find_binary("codex")
+    codex_bin = _find_binary("codex") if "codex" in selected else None
     codex_home = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
     codex_cfg_path = codex_home / "config.toml"
     codex_profile_path = codex_home / "omlx.config.toml"
@@ -1458,9 +1460,9 @@ def _collect_clients(
     }
 
     # 2. Pi (coding agent harness) & 3. T3 Code (metaharness)
-    pi_bin = _find_binary("pi")
-    t3_bin = _find_binary("t3")
-    t3_app = _detect_t3_app()
+    pi_bin = _find_binary("pi") if "pi" in selected else None
+    t3_bin = _find_binary("t3") if "t3" in selected else None
+    t3_app = _detect_t3_app() if "t3" in selected else None
     agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
     pi_models_path = agent_dir / "models.json"
     pi_settings_path = agent_dir / "settings.json"
@@ -1495,7 +1497,7 @@ def _collect_clients(
     t3_pi_enabled = False
     t3_pi_models: list[str] = []
     t3_raw_instances: dict[str, Any] = {}
-    if t3_settings_path.is_file():
+    if "t3" in selected and t3_settings_path.is_file():
         try:
             t3_cfg = _read_json(t3_settings_path)
             if isinstance(t3_cfg.get("providerInstances"), dict):
@@ -1585,7 +1587,7 @@ def _collect_clients(
         "display_name": "T3 Code",
         "binary": t3_bin,
         "installed": bool(t3_app or t3_bin),
-        "version": _binary_version(t3_bin),
+        "version": _binary_version(t3_bin) if "t3" in selected else None,
         "protocol": "metaharness",
         "install_hint": INSTALL_HINTS["t3"],
         "t3_install_hint": INSTALL_HINTS["t3"],
@@ -1640,7 +1642,7 @@ def _collect_clients(
     }
 
     # 4. OpenCode
-    oc_bin = _find_binary("opencode")
+    oc_bin = _find_binary("opencode") if "opencode" in selected else None
     oc_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
     oc_omlx_models: list[str] = []
     oc_ctx_map: dict[str, int | None] = {}
@@ -1696,7 +1698,7 @@ def _collect_clients(
     }
 
     # 5. Claude Code
-    claude_bin = _find_binary("claude")
+    claude_bin = _find_binary("claude") if "claude" in selected else None
     claude_json_path = Path(os.getenv("CLAUDE_CONFIG_PATH", "~/.claude.json")).expanduser()
     claude_mcp_registered = False
     if claude_json_path.is_file():
@@ -1726,6 +1728,7 @@ def _collect_clients(
         "note": "Uses Anthropic /v1/messages via `omlx launch claude` (disables LSP tool to preserve KV prefix cache; sets auto-compact window for 100K-1M).",
     }
 
+    clients = {cid: status for cid, status in clients.items() if cid in selected}
     for client_id, status in clients.items():
         status["clean_version"] = _parse_semver(status["version"])
         status["update_command"] = _update_command(client_id, status["binary"])
@@ -2266,11 +2269,12 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     info.set_defaults(studio_run=lambda a: _emit(_envelope_ok(_collect_info(manifest, probe_runtime=a.probe_runtime))))
 
     clients = sc.add_parser("clients", help="Inspect T3 Code, Pi, Codex, OpenCode, and Claude Code status")
+    clients.add_argument("--clients", nargs="*", choices=tuple(BINARY_CANDIDATES), default=None)
     clients.add_argument("--default-model", default=None)
     clients.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
     clients.add_argument("--json", action="store_true", default=True)
     clients.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
-        _collect_clients(manifest, default_model=a.default_model, base_url=a.base_url)
+        _collect_clients(manifest, default_model=a.default_model, base_url=a.base_url, only_clients=a.clients)
     )))
 
     updates = sc.add_parser("check-updates", help="Check installed CLI versions against npm")
