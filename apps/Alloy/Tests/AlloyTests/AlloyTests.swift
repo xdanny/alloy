@@ -476,4 +476,26 @@ struct AlloyTests {
             "mtp_fixed_depth": .number(2),
         ]) == "MTP d2")
     }
+
+    @Test("ModelEntry detects trust_remote_code load refusals and lists top-level Python files")
+    func trustRemoteCodeDetectionAndPythonFileListing() throws {
+        #expect(ModelEntry.loadErrorRequiresTrustRemoteCode("Enable Trust Remote Code for this model if you trust it."))
+        #expect(ModelEntry.loadErrorRequiresTrustRemoteCode("Loading requires you to pass trust_remote_code=True."))
+        #expect(!ModelEntry.loadErrorRequiresTrustRemoteCode("HTTP 507: Insufficient memory to load model"))
+        #expect(!ModelEntry.loadErrorRequiresTrustRemoteCode("Connection refused"))
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alloy-trust-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data().write(to: tmp.appendingPathComponent("tokenization_qwen4.py"))
+        try Data().write(to: tmp.appendingPathComponent("encoding_qwen4.py"))
+        try Data().write(to: tmp.appendingPathComponent("config.json"))
+        let sub = tmp.appendingPathComponent("subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data().write(to: sub.appendingPathComponent("nested.py"))
+
+        #expect(ModelEntry.pythonFiles(in: tmp.path) == ["encoding_qwen4.py", "tokenization_qwen4.py"])
+        #expect(ModelEntry.pythonFiles(in: "") == [])
+        #expect(ModelEntry.pythonFiles(in: tmp.appendingPathComponent("missing").path) == [])
+    }
 }

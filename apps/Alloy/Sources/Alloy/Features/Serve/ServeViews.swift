@@ -129,11 +129,43 @@ private struct ModelHeroCockpitCard: View {
                         }
                     }
 
-                    // Inline load error with 1-click swap if another model occupies RAM (HTTP 507)
+                    // Inline load error with targeted 1-click recovery (Trust Remote Code or HTTP 507 RAM swap)
                     if let loadErr = app.telemetry.loadErrors[model.id] {
+                        let needsTrust = !model.trustRemoteCode && ModelEntry.loadErrorRequiresTrustRemoteCode(loadErr)
                         VStack(alignment: .leading, spacing: Space.s) {
                             StatusLine(kind: .bad, text: loadErr)
-                            if let otherLoaded {
+                            if needsTrust {
+                                HStack(spacing: Space.s) {
+                                    Button {
+                                        let pyFiles = model.localPythonFiles
+                                        let filesNote: String
+                                        if pyFiles.isEmpty {
+                                            filesNote = "This checkpoint executes custom Python tokenizer or architecture modules."
+                                        } else if pyFiles.count > 6 {
+                                            filesNote = "Python files in this model folder: \(pyFiles.prefix(6).joined(separator: ", ")) (+\(pyFiles.count - 6) more)."
+                                        } else {
+                                            filesNote = "Python files in this model folder: \(pyFiles.joined(separator: ", "))."
+                                        }
+                                        app.confirmation = PendingConfirmation(
+                                            title: "Enable Trust Remote Code for \(model.alias)?",
+                                            message: "\(filesNote) Only enable this if you trust the checkpoint source.",
+                                            actionTitle: "Trust & Load",
+                                            destructive: false
+                                        ) {
+                                            app.trustRemoteCodeAndLoad(model.id)
+                                        }
+                                    } label: {
+                                        Label("Enable Trust Remote Code & Load", systemImage: "checkmark.shield")
+                                    }
+                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.accent))
+                                    .disabled(busy)
+
+                                    if !model.modelPath.isEmpty {
+                                        Button("Reveal in Finder") { app.revealInFinder(model.modelPath) }
+                                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                                    }
+                                }
+                            } else if let otherLoaded {
                                 Button {
                                     unloadAndLoad(unloadID: otherLoaded.id)
                                 } label: {

@@ -163,6 +163,30 @@ nonisolated struct ModelEntry: Sendable, Equatable, Identifiable, Hashable {
         if mtpEnabled { return "MTP·" + (mtpDepth.map { "d\($0)" } ?? "auto") }
         return nil
     }
+
+    /// True when an oMLX or Hugging Face load error indicates `trust_remote_code` must be enabled.
+    static func loadErrorRequiresTrustRemoteCode(_ message: String) -> Bool {
+        let low = message.lowercased()
+        return low.contains("trust_remote_code") || low.contains("trust remote code")
+    }
+
+    /// Sorted top-level `.py` files inside a local model directory (safe, non-recursive inspection).
+    static func pythonFiles(in modelPath: String) -> [String] {
+        guard !modelPath.isEmpty else { return [] }
+        let url = URL(fileURLWithPath: modelPath, isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return entries
+            .filter {
+                $0.pathExtension.lowercased() == "py"
+                && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }
+            .map(\.lastPathComponent)
+            .sorted()
+    }
+
+    var localPythonFiles: [String] { Self.pythonFiles(in: modelPath) }
 }
 
 nonisolated enum ModelAliases {

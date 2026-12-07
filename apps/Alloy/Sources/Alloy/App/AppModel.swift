@@ -532,6 +532,34 @@ final class AppModel {
         loadModel(id)
     }
 
+    func trustRemoteCodeAndLoad(_ id: String) {
+        guard !telemetry.busyModels.contains(id) else { return }
+        let generation = endpointGeneration
+        telemetry.busyModels.insert(id)
+        telemetry.loadErrors[id] = nil
+        Task {
+            defer {
+                if generation == endpointGeneration { telemetry.busyModels.remove(id) }
+            }
+            guard generation == endpointGeneration else { return }
+            do {
+                _ = try await client.putSettings(id, patch: ModelSettingsPatch(["trust_remote_code": .bool(true)]))
+                guard generation == endpointGeneration else { return }
+                try await client.load(id)
+                guard generation == endpointGeneration else { return }
+                toasts.show("Enabled Trust Remote Code & loaded \(ModelAliases.alias(for: id))", kind: .success, duration: .seconds(3))
+            } catch {
+                guard generation == endpointGeneration else { return }
+                var message = error.localizedDescription
+                if (error as? OMLXError)?.status == 507 {
+                    message = "Refused: \(message). Enable PLE SSD Offload in Model Settings or raise the Memory Limit."
+                }
+                telemetry.loadErrors[id] = message
+            }
+            await telemetry.refreshNow()
+        }
+    }
+
     private func loadModel(_ id: String, onLoaded: (@MainActor () -> Void)? = nil) {
         guard !telemetry.busyModels.contains(id) else { return }
         let generation = endpointGeneration
