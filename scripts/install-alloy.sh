@@ -81,6 +81,8 @@ case "$REPO_DIR" in
         RUNTIME_DIR="$DEFAULT_INSTALL_ROOT"
         mkdir -p "$RUNTIME_DIR"
         rsync -a --delete \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
             --include='/bench/***' \
             --include='/alloy/***' \
             --include='/locks/***' \

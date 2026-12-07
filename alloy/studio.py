@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
+from http.client import HTTPException
 import importlib
 import inspect
 import json
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -53,6 +56,20 @@ INSTALL_HINTS: dict[str, str] = {
     "claude": "npm install -g @anthropic-ai/claude-code",
     "t3": "Install T3 Code for macOS (https://t3.chat / T3 Code app) + `npm install -g @earendil-works/pi-coding-agent`, then run `uv run alloy pi --configure-t3`",
 }
+
+NPM_CLIENT_PACKAGES = {
+    "pi": "@earendil-works/pi-coding-agent",
+    "codex": "@openai/codex",
+    "opencode": "opencode-ai",
+    "claude": "@anthropic-ai/claude-code",
+}
+
+_SEMVER = re.compile(
+    r"(?<![\w.])v?"
+    r"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)"
+    r"(?![\w-]|\.[\w.])"
+)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -104,8 +121,11 @@ def _normalize_urls(base_url: str) -> tuple[str, str, int]:
 def _find_binary(name: str) -> str | None:
     for raw in BINARY_CANDIDATES.get(name, []):
         candidate = Path(raw).expanduser()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
     found = shutil.which(name)
     if found:
         return found
@@ -120,7 +140,7 @@ def _find_binary(name: str) -> str | None:
         out = res.stdout.strip().splitlines()
         if res.returncode == 0 and out and Path(out[-1]).is_file():
             return out[-1]
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         pass
     return None
 
@@ -139,9 +159,105 @@ def _binary_version(binary: str | None) -> str | None:
         text = (res.stdout or res.stderr).strip()
         if text:
             return text.splitlines()[0].strip()
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         pass
     return None
+
+
+def _parse_semver(raw: str | None) -> str | None:
+    match = _SEMVER.search(raw or "")
+    return match.group(1) if match else None
+
+
+def _compare_versions(installed: str | None, latest: str | None) -> bool:
+    installed = _parse_semver(installed)
+    latest = _parse_semver(latest)
+    if installed is None or latest is None:
+        return False
+    try:
+        installed_core = tuple(map(int, installed.split("-", 1)[0].split(".")))
+        latest_core = tuple(map(int, latest.split("-", 1)[0].split(".")))
+        return latest_core > installed_core
+    except ValueError:
+        return False
+
+
+def _update_command(client_id: str, binary: str | None) -> str | None:
+    if client_id not in NPM_CLIENT_PACKAGES:
+        return None
+
+    parts: tuple[str, ...] = ()
+    if binary:
+        path = Path(binary)
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError):
+            pass
+        parts = path.parts
+
+    npm_command = f"npm install -g {NPM_CLIENT_PACKAGES[client_id]}@latest"
+    if "node_modules" in parts:
+        return npm_command
+    if client_id == "claude":
+        return "claude update"
+    if "Cellar" in parts or "Caskroom" in parts:
+        return f"brew upgrade {client_id}"
+    if client_id == "opencode":
+        return "opencode upgrade"
+    return npm_command
+
+
+def check_client_updates(*, clients: list[str] | None = None, timeout: float = 3.0) -> dict[str, Any]:
+    """Check installed CLI versions against npm without inspecting harness configuration."""
+    requested = BINARY_CANDIDATES if clients is None else clients
+    client_ids = [cid for cid in dict.fromkeys(requested) if cid in BINARY_CANDIDATES]
+
+    def check(client_id: str) -> dict[str, Any]:
+        binary = _find_binary(client_id)
+        installed = _parse_semver(_binary_version(binary))
+        result = {
+            "id": client_id,
+            "installed_version": installed,
+            "latest_version": None,
+            "update_available": False,
+            "update_command": _update_command(client_id, binary),
+            "status": "not_installed",
+            "note": None,
+        }
+        if client_id == "t3":
+            if binary is None and _detect_t3_app() is None:
+                return result
+            return {**result, "status": "app_managed", "note": "Updates via T3 Code app"}
+        if binary is None:
+            return result
+
+        result["status"] = "unavailable"
+        request = Request(
+            f"https://registry.npmjs.org/{NPM_CLIENT_PACKAGES[client_id]}/latest",
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                payload = json.load(response)
+        except (OSError, HTTPException, ValueError, OverflowError, RecursionError):
+            return result
+
+        version = payload.get("version") if isinstance(payload, dict) else None
+        latest = _parse_semver(version) if isinstance(version, str) else None
+        if latest is not None:
+            result["latest_version"] = latest
+            if installed is not None:
+                update_available = _compare_versions(installed, latest)
+                result["update_available"] = update_available
+                result["status"] = "update_available" if update_available else "up_to_date"
+        return result
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        pending = {cid: executor.submit(check, cid) for cid in client_ids if cid != "t3"}
+        t3_update = check("t3") if "t3" in client_ids else None
+        updates = {cid: t3_update if cid == "t3" else pending[cid].result() for cid in client_ids}
+
+    return {"updates": updates, "checked_at": int(time.time())}
 
 
 def _detect_t3_app() -> str | None:
@@ -766,6 +882,7 @@ def configure_pi(
     make_default: bool = False,
     dry_run: bool = False,
     discovered_models: list[dict[str, Any]] | None = None,
+    initial_model: str | None = None,
     expected_hash: str | None = None,
     _plan: _ConfigurationPlan | None = None,
 ) -> dict[str, Any]:
@@ -813,7 +930,9 @@ def configure_pi(
     settings_path = agent_dir / "settings.json"
     existing_settings = plan.read_json(settings_path)
     updated_settings = json.loads(json.dumps(existing_settings))
-    effective_model = model or (next(iter(target_infos), None))
+    if existing_settings.get("defaultModel"):
+        initial_model = None
+    effective_model = model or initial_model or next(iter(target_infos), None)
     if effective_model and (make_default or not existing_settings.get("defaultModel")):
         updated_settings.update({
             "defaultProvider": "omlx",
@@ -919,6 +1038,7 @@ def configure_codex_profile(
     base_url: str = "http://127.0.0.1:8000",
     dry_run: bool = False,
     discovered_models: list[dict[str, Any]] | None = None,
+    initial_model: str | None = None,
     expected_hash: str | None = None,
     _plan: _ConfigurationPlan | None = None,
 ) -> dict[str, Any]:
@@ -930,38 +1050,55 @@ def configure_codex_profile(
     catalog_path = codex_home / f"omlx-codex-models-{endpoint_hash}.json"
     plan = _plan or _ConfigurationPlan(dry_run=dry_run, expected_hash=expected_hash)
 
-    # Preserve existing selected model & reasoning effort if doing a catalog-only sync (model=None)
-    existing_model: str | None = None
-    existing_effort: str | None = None
+    # Preserve top-level model and reasoning effort when syncing the catalog.
+    existing_defaults: dict[str, str] = {}
     extra_lines: list[str] = []
     if (before := plan.read(profile_path)) is not None:
         in_owned_table = False
-        for line in before.splitlines():
+        at_root = True
+        profile_lines = iter(before.splitlines())
+        for line in profile_lines:
             stripped = line.strip()
             if stripped.startswith("["):
+                at_root = False
                 in_owned_table = stripped == "[model_providers.omlx]"
                 if not in_owned_table:
                     extra_lines.append(line)
                 continue
             if in_owned_table:
                 continue
-            m_mod = re.match(r'^model\s*=\s*"([^"]+)"', stripped)
-            if m_mod:
-                existing_model = m_mod.group(1)
-                continue
-            m_eff = re.match(r'^model_reasoning_effort\s*=\s*"([^"]+)"', stripped)
-            if m_eff:
-                existing_effort = m_eff.group(1)
-                continue
-            if re.match(r"^(model_provider|model_catalog_json|model_context_window)\s*=", stripped):
-                continue
+            if at_root:
+                setting = re.match(
+                    r"""^(['"]?)(model|model_reasoning_effort|model_provider|model_catalog_json|model_context_window)\1\s*=\s*""",
+                    stripped,
+                )
+                if setting:
+                    key = setting.group(2)
+                    if key in ("model", "model_reasoning_effort"):
+                        assignment = stripped
+                        multiline = stripped[setting.end():].startswith(('"""', "'''"))
+                        while True:
+                            try:
+                                value = tomllib.loads(assignment)[key]
+                            except tomllib.TOMLDecodeError:
+                                continuation = next(profile_lines, None) if multiline else None
+                                if continuation is None:
+                                    break
+                                assignment += "\n" + continuation
+                            else:
+                                if isinstance(value, str):
+                                    existing_defaults[key] = value
+                                break
+                    continue
             if stripped:
                 extra_lines.append(line)
 
     if discovered_models is None:
         discovered_models = discover_local_models(base_url, manifest=manifest)["models"]
     target_infos: dict[str, dict[str, Any]] = {info["id"]: dict(info) for info in discovered_models}
-    effective_model = model or existing_model or (next(iter(target_infos), None)) or "qwen4-35b-oq6e-mtp"
+    existing_model = existing_defaults.get("model")
+    existing_effort = existing_defaults.get("model_reasoning_effort")
+    effective_model = model or existing_model or initial_model or next(iter(target_infos), "qwen4-35b-oq6e-mtp")
     effective_thinking = thinking if model is not None else (existing_effort or thinking)
 
     if effective_model and effective_model not in target_infos:
@@ -1045,42 +1182,34 @@ def sync_clients(
     manifest: dict[str, Any],
     *,
     clients: list[str] | None = None,
+    preferred_model: str | None = None,
     base_url: str = "http://127.0.0.1:8000",
     dry_run: bool = False,
     expected_hash: str | None = None,
 ) -> dict[str, Any]:
-    """Sync live local models across already-configured harnesses without changing defaults or cloud configs."""
+    """Sync local models for selected harnesses, or for configured harnesses by default."""
     discovery = discover_local_models(base_url, manifest=manifest)
     discovered = discovery["models"]
     live_ids = {m["id"] for m in discovered}
+    initial_model = preferred_model if preferred_model in live_ids else None
 
     agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
-    pi_models_path = agent_dir / "models.json"
     pi_settings_path = agent_dir / "settings.json"
     oc_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
-    codex_profile_path = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser() / "omlx.config.toml"
-
-    pi_configured = False
-    if pi_models_path.is_file():
-        try:
-            pi_configured = bool(_read_json(pi_models_path).get("providers", {}).get("omlx"))
-        except (OSError, ValueError):
-            pass
-    oc_configured = False
-    if oc_path.is_file():
-        try:
-            oc_configured = bool(_read_json(oc_path).get("provider", {}).get("omlx"))
-        except (OSError, ValueError):
-            pass
-    codex_configured = codex_profile_path.is_file()
 
     if clients is None:
         targets: list[str] = []
-        if pi_configured:
-            targets.append("pi")
-        if oc_configured:
-            targets.append("opencode")
-        if codex_configured:
+        for target, path, provider_key in (
+            ("pi", agent_dir / "models.json", "providers"),
+            ("opencode", oc_path, "provider"),
+        ):
+            try:
+                if _read_json(path).get(provider_key, {}).get("omlx"):
+                    targets.append(target)
+            except (OSError, ValueError):
+                pass
+        codex_profile_path = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser() / "omlx.config.toml"
+        if codex_profile_path.is_file():
             targets.append("codex-profile")
     else:
         targets = [("codex-profile" if c == "codex" else c) for c in clients]
@@ -1099,6 +1228,7 @@ def sync_clients(
                 configure_t3=False,
                 make_default=False,
                 discovered_models=discovered,
+                initial_model=initial_model,
                 _plan=plan,
             )
             synced.append("pi")
@@ -1133,6 +1263,7 @@ def sync_clients(
                 model=None,
                 base_url=base_url,
                 discovered_models=discovered,
+                initial_model=initial_model,
                 _plan=plan,
             )
             synced.append("codex-profile")
@@ -1245,8 +1376,10 @@ def _collect_clients(
     *,
     default_model: str | None = None,
     base_url: str | None = None,
+    only_clients: list[str] | None = None,
 ) -> dict[str, Any]:
     clients: dict[str, Any] = {}
+    selected = set(only_clients) if only_clients is not None else {"codex", "t3", "pi", "opencode", "claude"}
     resolved_base = base_url or os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000")
     discovery = discover_local_models(resolved_base, manifest=manifest)
     discovered_models = discovery["models"]
@@ -1255,7 +1388,7 @@ def _collect_clients(
     legacy_manifest_ids = {m["slug"] for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
 
     # 1. Codex CLI
-    codex_bin = _find_binary("codex")
+    codex_bin = _find_binary("codex") if "codex" in selected else None
     codex_home = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
     codex_cfg_path = codex_home / "config.toml"
     codex_profile_path = codex_home / "omlx.config.toml"
@@ -1327,9 +1460,9 @@ def _collect_clients(
     }
 
     # 2. Pi (coding agent harness) & 3. T3 Code (metaharness)
-    pi_bin = _find_binary("pi")
-    t3_bin = _find_binary("t3")
-    t3_app = _detect_t3_app()
+    pi_bin = _find_binary("pi") if "pi" in selected else None
+    t3_bin = _find_binary("t3") if "t3" in selected else None
+    t3_app = _detect_t3_app() if "t3" in selected else None
     agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
     pi_models_path = agent_dir / "models.json"
     pi_settings_path = agent_dir / "settings.json"
@@ -1364,7 +1497,7 @@ def _collect_clients(
     t3_pi_enabled = False
     t3_pi_models: list[str] = []
     t3_raw_instances: dict[str, Any] = {}
-    if t3_settings_path.is_file():
+    if "t3" in selected and t3_settings_path.is_file():
         try:
             t3_cfg = _read_json(t3_settings_path)
             if isinstance(t3_cfg.get("providerInstances"), dict):
@@ -1454,7 +1587,7 @@ def _collect_clients(
         "display_name": "T3 Code",
         "binary": t3_bin,
         "installed": bool(t3_app or t3_bin),
-        "version": _binary_version(t3_bin),
+        "version": _binary_version(t3_bin) if "t3" in selected else None,
         "protocol": "metaharness",
         "install_hint": INSTALL_HINTS["t3"],
         "t3_install_hint": INSTALL_HINTS["t3"],
@@ -1509,7 +1642,7 @@ def _collect_clients(
     }
 
     # 4. OpenCode
-    oc_bin = _find_binary("opencode")
+    oc_bin = _find_binary("opencode") if "opencode" in selected else None
     oc_path = Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
     oc_omlx_models: list[str] = []
     oc_ctx_map: dict[str, int | None] = {}
@@ -1565,7 +1698,7 @@ def _collect_clients(
     }
 
     # 5. Claude Code
-    claude_bin = _find_binary("claude")
+    claude_bin = _find_binary("claude") if "claude" in selected else None
     claude_json_path = Path(os.getenv("CLAUDE_CONFIG_PATH", "~/.claude.json")).expanduser()
     claude_mcp_registered = False
     if claude_json_path.is_file():
@@ -1594,6 +1727,11 @@ def _collect_clients(
         "mcp_supports_auto": True,
         "note": "Uses Anthropic /v1/messages via `omlx launch claude` (disables LSP tool to preserve KV prefix cache; sets auto-compact window for 100K-1M).",
     }
+
+    clients = {cid: status for cid, status in clients.items() if cid in selected}
+    for client_id, status in clients.items():
+        status["clean_version"] = _parse_semver(status["version"])
+        status["update_command"] = _update_command(client_id, status["binary"])
 
     return {
         "clients": clients,
@@ -2131,11 +2269,20 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     info.set_defaults(studio_run=lambda a: _emit(_envelope_ok(_collect_info(manifest, probe_runtime=a.probe_runtime))))
 
     clients = sc.add_parser("clients", help="Inspect T3 Code, Pi, Codex, OpenCode, and Claude Code status")
+    clients.add_argument("--clients", nargs="*", choices=tuple(BINARY_CANDIDATES), default=None)
     clients.add_argument("--default-model", default=None)
     clients.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
     clients.add_argument("--json", action="store_true", default=True)
     clients.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
-        _collect_clients(manifest, default_model=a.default_model, base_url=a.base_url)
+        _collect_clients(manifest, default_model=a.default_model, base_url=a.base_url, only_clients=a.clients)
+    )))
+
+    updates = sc.add_parser("check-updates", help="Check installed CLI versions against npm")
+    updates.add_argument("--clients", nargs="*", choices=tuple(BINARY_CANDIDATES), default=None)
+    updates.add_argument("--timeout", type=float, default=3.0)
+    updates.add_argument("--json", action="store_true", default=True)
+    updates.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
+        check_client_updates(clients=a.clients, timeout=a.timeout)
     )))
 
     cfg = sc.add_parser("configure", help="Safely configure T3 Code, Pi, OpenCode, or Codex profile (supports --dry-run)")
@@ -2172,14 +2319,22 @@ def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
 
     cfg.set_defaults(studio_run=_run_cfg)
 
-    sync = sc.add_parser("sync", help="Sync live local models across already-configured harnesses")
+    sync = sc.add_parser("sync", help="Sync local models for selected or already-configured harnesses")
     sync.add_argument("--clients", nargs="*", default=None)
+    sync.add_argument("--model", default=None)
     sync.add_argument("--base-url", default=os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000"))
     sync.add_argument("--dry-run", action="store_true")
     sync.add_argument("--expected-hash")
     sync.add_argument("--json", action="store_true", default=True)
     sync.set_defaults(studio_run=lambda a: _emit(_envelope_ok(
-        sync_clients(manifest, clients=a.clients or None, base_url=a.base_url, dry_run=a.dry_run, expected_hash=a.expected_hash)
+        sync_clients(
+            manifest,
+            clients=a.clients,
+            preferred_model=ALIASES.get(a.model, a.model) if a.model else None,
+            base_url=a.base_url,
+            dry_run=a.dry_run,
+            expected_hash=a.expected_hash,
+        )
     )))
 
     mcp_cfg = sc.add_parser("configure-mcp", help="Safely register Alloy MCP in OpenCode, Claude Code, or Codex CLI")

@@ -47,13 +47,18 @@ nonisolated enum BridgeRunner {
     }
 
     static func clients(repo: String, defaultModel: String?, baseURL: String? = nil) async throws -> [ClientStatus] {
-        var args = ["clients", "--json"]
+        let order = ["pi", "codex", "opencode", "claude"]
+        var args = ["clients", "--clients"] + order + ["--json"]
         if let defaultModel { args += ["--default-model", defaultModel] }
         if let baseURL, !baseURL.isEmpty { args += ["--base-url", baseURL] }
         let json = try await call(repo: repo, args, timeout: 40)
         let dict = json["clients"]?.object ?? [:]
-        let order = ["t3", "pi", "codex", "opencode", "claude"]
         return order.compactMap { dict[$0].map(ClientStatus.init(json:)) }
+    }
+
+    static func checkUpdates(repo: String) async throws -> [String: ClientUpdateInfo] {
+        let json = try await call(repo: repo, ["check-updates", "--clients", "pi", "codex", "opencode", "claude", "--json"], timeout: 12)
+        return (json["updates"]?.object ?? [:]).mapValues(ClientUpdateInfo.init(json:))
     }
 
     static func configure(repo: String, client: String, model: String?, thinking: String?, context: Int?,
@@ -77,12 +82,14 @@ nonisolated enum BridgeRunner {
         return ConfigurePlan(json: try await call(repo: repo, args))
     }
 
-    static func syncClients(repo: String, clients: [String]? = nil, baseURL: String, dryRun: Bool, expectedHash: String? = nil) async throws -> ConfigurePlan {
+    static func syncClients(repo: String, clients: [String]? = nil, model: String? = nil, baseURL: String, dryRun: Bool,
+                            expectedHash: String? = nil) async throws -> ConfigurePlan {
         var args = ["sync", "--base-url", baseURL, "--json"]
-        if let clients, !clients.isEmpty {
+        if let clients {
             args.append("--clients")
             args.append(contentsOf: clients)
         }
+        if let model, !model.isEmpty { args += ["--model", model] }
         if dryRun { args.append("--dry-run") }
         if let expectedHash { args += ["--expected-hash", expectedHash] }
         return ConfigurePlan(json: try await call(repo: repo, args))

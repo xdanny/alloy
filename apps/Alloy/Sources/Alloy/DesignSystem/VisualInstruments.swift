@@ -630,7 +630,6 @@ nonisolated enum ModelMetadataBadge {
 enum HarnessIdentity {
     static func info(for tab: ConnectClientTab) -> (monogram: String, symbol: String, subtitle: String, tint: Color) {
         switch tab {
-        case .t3: ("T3", "square.stack.3d.up.fill", "via Pi", Palette.thinking)
         case .pi: ("π", "terminal.fill", "CLI harness", Palette.compute)
         case .codex: ("CX", "chevron.left.forwardslash.chevron.right", "Responses API", Palette.live)
         case .opencode: ("OC", "curlybraces", "OpenAI API", Palette.accent)

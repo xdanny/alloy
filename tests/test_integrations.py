@@ -298,12 +298,30 @@ class HarnessIntegrationTests(unittest.TestCase):
                 "T3_SETTINGS_PATH": str(t3_path),
                 "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
                 "CODEX_HOME": str(root / "codex"),
+                "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
-            with patch.dict(studio.os.environ, env, clear=False):
+            raw_versions = {
+                "codex": "codex-cli 0.174.0",
+                "t3": "t3 v0.1.15-nightly.20261206.5812",
+                "pi": "1.8.0",
+                "opencode": "1.3.2",
+                "claude": "2.1.329 (Claude Code)",
+            }
+            with (
+                patch.dict(studio.os.environ, env, clear=False),
+                patch.object(studio, "_find_binary", side_effect=lambda name: str(root / name)),
+                patch.object(studio, "_binary_version", side_effect=lambda path: raw_versions[Path(path).name]),
+                patch.object(studio, "_detect_t3_app", return_value=None),
+            ):
                 collected = studio._collect_clients(MANIFEST, base_url="http://127.0.0.1:1")
                 t3 = collected["clients"]["t3"]
                 pi = collected["clients"]["pi"]
+
+                for cid, client in collected["clients"].items():
+                    self.assertEqual(client["version"], raw_versions[cid])
+                    self.assertEqual(client["clean_version"], studio._parse_semver(raw_versions[cid]))
+                    self.assertEqual(client["update_command"], studio._update_command(cid, client["binary"]))
 
                 self.assertEqual(t3["display_name"], "T3 Code")
                 self.assertEqual(pi["display_name"], "Pi")

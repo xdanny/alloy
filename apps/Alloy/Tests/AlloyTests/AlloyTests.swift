@@ -365,6 +365,76 @@ struct AlloyTests {
         #expect(env["OMLX_SUPERVISED"] == "alloy")
     }
 
+    @Test("Onboarding defaults include installed catalogs needing setup or sync")
+    func defaultOnboardingSelection() {
+        func selection(_ id: String, installed: Bool = true, configured: Bool = false,
+                       profile: Bool = false, drift: Bool = false) -> Set<ConnectClientTab> {
+            let client = ClientStatus(json: .object([
+                "id": .string(id), "installed": .bool(installed), "configured": .bool(configured),
+                "profile_configured": .bool(profile), "catalog_drift": .object(["has_drift": .bool(drift)]),
+            ]))
+            return ConnectModel.defaultOnboardingSelection(from: [client])
+        }
+        for tab in [ConnectClientTab.pi, .opencode] {
+            #expect(selection(tab.rawValue) == [tab])
+            #expect(selection(tab.rawValue, configured: true, drift: true) == [tab])
+            #expect(selection(tab.rawValue, configured: true).isEmpty)
+            #expect(selection(tab.rawValue, installed: false, drift: true).isEmpty)
+        }
+        #expect(selection("codex", configured: true, drift: true).isEmpty)
+        #expect(selection("codex", profile: true).isEmpty)
+        #expect(selection("codex", profile: true, drift: true) == [.codex])
+        #expect(selection("codex", installed: false, profile: true, drift: true).isEmpty)
+        #expect(selection("claude", drift: true).isEmpty)
+        #expect(selection("t3", drift: true).isEmpty)
+    }
+
+    @Test("Explicit onboarding targets preserve order and use the isolated Codex profile")
+    func onboardingBridgeTargets() {
+        #expect(ConnectModel.bridgeTargets(for: []).isEmpty)
+        #expect(ConnectModel.bridgeTargets(for: [.claude]).isEmpty)
+        #expect(ConnectModel.bridgeTargets(for: [.codex]) == ["codex-profile"])
+        #expect(ConnectModel.bridgeTargets(for: Set(ConnectClientTab.allCases)) == ["pi", "opencode", "codex-profile"])
+
+        let cm = ConnectModel()
+        cm.toggleOnboarding(.claude)
+        #expect(!cm.hasCustomizedSelection)
+        cm.toggleOnboarding(.pi)
+        #expect(cm.selectedOnboardingTabs == [.pi])
+        cm.toggleOnboarding(.pi)
+        #expect(cm.selectedOnboardingTabs.isEmpty)
+        #expect(cm.hasCustomizedSelection)
+    }
+
+    @Test("CLI versions and update commands decode from local and registry results")
+    func clientUpdateDecoding() {
+        let local = ClientStatus(json: .object([
+            "id": "codex", "installed": true, "version": "codex-cli 1.3.17",
+            "clean_version": "1.3.17", "update_command": "brew upgrade --cask codex",
+        ]))
+        let update = ClientUpdateInfo(json: .object([
+            "id": "codex", "installed_version": "1.3.17", "latest_version": "1.19.6",
+            "update_available": true, "update_command": "brew upgrade --cask codex", "status": "update_available",
+        ]))
+        #expect(local.cleanVersion == "1.3.17")
+        #expect(local.updateCommand == "brew upgrade --cask codex")
+        #expect(update.id == local.id)
+        #expect(update.installedVersion == local.cleanVersion)
+        #expect(update.latestVersion == "1.19.6")
+        #expect(update.updateAvailable)
+        #expect(update.updateCommand == local.updateCommand)
+        #expect(update.status == "update_available")
+
+        let offline = ClientUpdateInfo(json: .object(["id": "codex", "latest_version": .null]))
+        #expect(offline.status == "unavailable")
+        #expect(!offline.updateAvailable)
+        #expect(offline.latestVersion == nil)
+        #expect(offline.updateCommand == nil)
+        let legacy = ClientStatus(json: .object(["id": "pi"]))
+        #expect(legacy.cleanVersion == nil)
+        #expect(legacy.updateCommand == nil)
+    }
+
     @Test("CatalogDrift and T3ProviderInstance decode accurately from studio bridge JSON")
     func catalogDriftAndT3BridgeDecoding() {
         let drift = CatalogDrift(json: .object([

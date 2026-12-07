@@ -159,6 +159,8 @@ nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
     var binary: String?
     var installed: Bool
     var version: String?
+    var cleanVersion: String?
+    var updateCommand: String?
     var proto: String
     var installHint: String
     var configPaths: [String]
@@ -190,6 +192,8 @@ nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
         binary = json["binary"]?.string
         installed = json["installed"]?.bool ?? (binary != nil)
         version = json["version"]?.string
+        cleanVersion = json["clean_version"]?.string
+        updateCommand = json["update_command"]?.string
         proto = json["protocol"]?.string ?? ""
         installHint = json["install_hint"]?.string ?? ""
         configPaths = json["config_paths"]?.stringArray ?? []
@@ -217,6 +221,26 @@ nonisolated struct ClientStatus: Sendable, Equatable, Identifiable {
         mcpRegistered = json["mcp_registered"]?.bool ?? false
         mcpConfigPath = json["mcp_config_path"]?.string
         mcpSupportsAuto = json["mcp_supports_auto"]?.bool ?? false
+    }
+}
+
+nonisolated struct ClientUpdateInfo: Sendable, Equatable, Identifiable {
+    var id: String
+    var installedVersion: String?
+    var latestVersion: String?
+    var updateAvailable: Bool
+    var updateCommand: String?
+    var status: String
+    var note: String?
+
+    init(json: JSONValue) {
+        id = json["id"]?.string ?? "?"
+        installedVersion = json["installed_version"]?.string
+        latestVersion = json["latest_version"]?.string
+        updateAvailable = json["update_available"]?.bool ?? false
+        updateCommand = json["update_command"]?.string
+        status = json["status"]?.string ?? "unavailable"
+        note = json["note"]?.string
     }
 }
 
