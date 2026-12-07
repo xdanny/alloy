@@ -205,8 +205,7 @@ actor OMLXClient {
     }
 
     var isLocalHost: Bool {
-        let host = (baseURL.host() ?? "").lowercased()
-        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+        LaunchConfig.isLoopbackHost(baseURL.host() ?? "")
     }
 
     // MARK: Cache & server

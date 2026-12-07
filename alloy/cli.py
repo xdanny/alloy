@@ -3,24 +3,21 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+from urllib.parse import urlparse
 from urllib.request import urlopen
-
-from alloy.mcp_server import _call_tool as _mcp_call_tool, run_mcp_stdio
-from alloy.studio import (
-    add_studio_subparser,
-    compute_hardware_serve_defaults,
-    configure_pi,
-    sync_clients,
-)
 
 ROOT = Path(__file__).resolve().parents[1]
 STARTER = "qwen4-35b-oq6e-mtp"
@@ -176,83 +173,133 @@ def _is_loopback_host(host: str) -> bool:
     return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
 
 
+_ALLOY_KEY_PREFIX = "alloy_"
 _AUTO_LOOPBACK_AUTH_MARKER = ".alloy-auto-loopback-auth"
 
 
-def _write_settings_atomic(settings_path: Path, data: dict[str, object]) -> None:
+def _narrow_wildcard_cors(data: dict) -> bool:
+    if data.get("server") is None:
+        data["server"] = {"cors_origins": []}
+        return True
+    server = data["server"]
+    if isinstance(server, dict) and server.get("cors_origins") == ["*"]:
+        server["cors_origins"] = []
+        return True
+    return False
+
+
+def _write_settings_atomic(settings_path: Path, data: dict[str, object], *, mode: int = 0o600) -> None:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = settings_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, settings_path)
+    with tempfile.TemporaryDirectory(dir=settings_path.parent, prefix=".alloy-settings-") as tmp_dir:
+        tmp_path = Path(tmp_dir) / settings_path.name
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.chmod(tmp_path, mode)
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_path, settings_path)
 
 
-def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) -> bool:
-    """Keep automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.
-
-    Fresh oMLX installs default to api_key=None and skip_api_key_verification=False,
-    which causes every /admin/api/* call to return 401 even on 127.0.0.1.
-    - On loopback with zero API keys configured (and no persisted non-loopback server.host),
-      enables auth.skip_api_key_verification=True and records a marker file.
-    - On non-loopback launches or when OMLX_API_KEY is supplied, revokes any Alloy-managed
-      skip_api_key_verification=True back to False and removes the marker file.
-    Never modifies user-managed auth settings or model_settings.json.
-    """
-    base = Path(base_path)
-    settings_path = base / "settings.json"
-    marker_path = base / _AUTO_LOOPBACK_AUTH_MARKER
-
-    data: dict[str, object] = {}
-    if settings_path.exists():
-        try:
-            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if not isinstance(parsed, dict):
-            return False
-        data = parsed
-
+def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) -> str | None:
+    """Provision an Alloy API key for an unconfigured loopback server and retire legacy bypasses."""
+    base = Path(base_path).expanduser()
     is_loopback = _is_loopback_host(host)
     has_env_key = bool((env.get("OMLX_API_KEY") or "").strip())
-    server_cfg = data.get("server")
+    if not base.exists():
+        if not is_loopback or has_env_key:
+            return None
+        base.mkdir(parents=True, exist_ok=True)
+
+    # Alloy.app takes the same lock so concurrent starts agree on the key.
+    fd = os.open(base, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _ensure_loopback_admin_auth_locked(base, is_loopback and not has_env_key)
+    finally:
+        os.close(fd)
+
+
+def _ensure_loopback_admin_auth_locked(base: Path, can_provision: bool) -> str | None:
+    settings_path = base / "settings.json"
+    marker_path = base / _AUTO_LOOPBACK_AUTH_MARKER
+    legacy_bypass = marker_path.exists()
+    try:
+        data = _read_json(settings_path)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError):
+        if legacy_bypass:
+            raise
+        return None
+    if not isinstance(data, dict) or (data.get("auth") is not None and not isinstance(data["auth"], dict)):
+        if legacy_bypass:
+            raise ValueError(f"Cannot revoke legacy loopback access in {settings_path}: invalid settings")
+        return None
+
+    auth = data.get("auth") or {}
+    server = data.get("server")
+    configured_host = server.get("host") if isinstance(server, dict) else None
     has_non_loopback_cfg = (
-        isinstance(server_cfg, dict)
-        and isinstance(server_cfg.get("host"), str)
-        and bool(server_cfg["host"].strip())
-        and not _is_loopback_host(server_cfg["host"])
+        isinstance(configured_host, str) and bool(configured_host.strip()) and not _is_loopback_host(configured_host)
     )
-    auth = data.get("auth")
-    if auth is not None and not isinstance(auth, dict):
-        return False
-    auth_dict = dict(auth) if isinstance(auth, dict) else {}
-    api_key = auth_dict.get("api_key")
-    sub_keys = auth_dict.get("sub_keys")
-    has_persisted_keys = (isinstance(api_key, str) and bool(api_key.strip())) or (
-        isinstance(sub_keys, list) and len(sub_keys) > 0
-    )
+    api_key = auth.get("api_key")
+    sub_keys = auth.get("sub_keys")
+    has_api_key = isinstance(api_key, str) and bool(api_key.strip())
+    has_sub_keys = isinstance(sub_keys, list) and bool(sub_keys)
+    key = None
+    changed = False
+    if legacy_bypass and auth.get("skip_api_key_verification") is not False:
+        auth["skip_api_key_verification"] = False
+        changed = True
 
-    if not is_loopback or has_env_key or has_non_loopback_cfg or has_persisted_keys:
-        if not marker_path.exists():
-            return False
-        if auth_dict.get("skip_api_key_verification") is True:
-            auth_dict["skip_api_key_verification"] = False
-            data["auth"] = auth_dict
-            _write_settings_atomic(settings_path, data)
-        try:
-            marker_path.unlink()
-        except OSError:
-            pass
-        return False
+    if can_provision and not has_non_loopback_cfg and not has_sub_keys:
+        if not has_api_key:
+            key = _ALLOY_KEY_PREFIX + secrets.token_urlsafe(32)
+            auth.update(api_key=key, skip_api_key_verification=False, allow_unauthenticated_inference=False)
+            _narrow_wildcard_cors(data)
+            if isinstance(data.get("server"), dict):
+                data["server"].setdefault("cors_origins", [])
+            changed = True
+        elif api_key.startswith(_ALLOY_KEY_PREFIX):
+            key = api_key
+            if isinstance(server, dict) and _narrow_wildcard_cors(data):
+                changed = True
+            if auth.get("skip_api_key_verification") is True:
+                auth["skip_api_key_verification"] = False
+                changed = True
 
-    if auth_dict.get("skip_api_key_verification") is True:
-        return False
-    auth_dict["skip_api_key_verification"] = True
-    data["auth"] = auth_dict
-    _write_settings_atomic(settings_path, data)
-    marker_path.write_text("managed-by-alloy\n", encoding="utf-8")
-    return True
+    if changed:
+        data["auth"] = auth
+        _write_settings_atomic(settings_path, data)
+    elif key and settings_path.stat().st_mode & 0o7777 != 0o600:
+        os.chmod(settings_path, 0o600)
+    if legacy_bypass:
+        marker_path.unlink(missing_ok=True)
+    return key
+
+
+def resolve_local_api_key(
+    base_url: str, *, base_path: str | None = None, env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Use an explicit environment key or read the key for a loopback oMLX endpoint."""
+    env = os.environ if env is None else env
+    if (key := env.get("OMLX_API_KEY")) and key.strip():
+        return key
+    try:
+        if not _is_loopback_host(urlparse(base_url).hostname or ""):
+            return None
+        path = Path(base_path or env.get("OMLX_BASE_PATH") or "~/.omlx").expanduser()
+        data = _read_json(path / "settings.json")
+    except (OSError, ValueError):
+        return None
+    auth = data.get("auth") if isinstance(data, dict) else None
+    key = auth.get("api_key") if isinstance(auth, dict) else None
+    return key if isinstance(key, str) and key.strip() else None
 
 
 def _serve(args: argparse.Namespace) -> None:
+    from alloy.studio import compute_hardware_serve_defaults
+
     try:
         conn = socket.create_connection(("127.0.0.1", args.port), timeout=0.5)
     except ConnectionRefusedError:
@@ -327,6 +374,8 @@ def _parse_kv_value(raw: str) -> object:
 
 
 def _model_cmd(args: argparse.Namespace) -> None:
+    from alloy.mcp_server import _call_tool as _mcp_call_tool
+
     os.environ["OMLX_BASE_URL"] = args.base_url
     model_id = ALIASES.get(args.model, args.model)
     if args.model_action == "settings":
@@ -353,6 +402,8 @@ def _model_cmd(args: argparse.Namespace) -> None:
 
 
 def _speed_check_cmd(args: argparse.Namespace) -> None:
+    from alloy.mcp_server import _call_tool as _mcp_call_tool
+
     os.environ["OMLX_BASE_URL"] = args.base_url
     model_id = ALIASES.get(args.model, args.model)
     out = _mcp_call_tool("alloy_speed_check", {
@@ -364,6 +415,8 @@ def _speed_check_cmd(args: argparse.Namespace) -> None:
 
 
 def _sync_cmd(args: argparse.Namespace) -> None:
+    from alloy.studio import sync_clients
+
     res = sync_clients(
         args.manifest,
         clients=args.clients or None,
@@ -393,6 +446,8 @@ def _codex(args: argparse.Namespace) -> None:
 
 def _pi(args: argparse.Namespace) -> None:
     """Configure local Pi (~/.pi/agent) and optionally enable T3 Code's Pi provider."""
+    from alloy.studio import configure_pi
+
     res = configure_pi(
         args.manifest,
         model=args.model,
@@ -480,6 +535,9 @@ def _memory(value: str) -> float:
 
 
 def _parser(manifest: dict) -> argparse.ArgumentParser:
+    from alloy.mcp_server import run_mcp_stdio
+    from alloy.studio import add_studio_subparser
+
     pinned = {entry["slug"] for entry in manifest["models"]}
 
     def model(value: str) -> str:

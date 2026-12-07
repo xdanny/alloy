@@ -99,9 +99,20 @@ func sendKeyCode(_ code: Int) {
     _ = runShell("osascript -e '\(script)'")
 }
 
-func fetchServerDefault() -> String? {
-    let (status, out) = runShell("curl -sf http://127.0.0.1:8000/admin/api/models | python3 -c 'import sys,json; ms=json.load(sys.stdin).get(\"models\",[]); print(next((m[\"id\"] for m in ms if m.get(\"is_default\")), \"\"))'")
-    return status == 0 ? out.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+func fetchServerDefault() async -> String? {
+    let path = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".omlx/settings.json")
+    var request = URLRequest(url: URL(string: "http://127.0.0.1:8000/admin/api/models")!, timeoutInterval: 5)
+    if let data = try? Data(contentsOf: path),
+       let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let auth = settings["auth"] as? [String: Any],
+       let key = auth["api_key"] as? String, !key.isEmpty {
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    }
+    guard let (data, response) = try? await URLSession.shared.data(for: request),
+          (response as? HTTPURLResponse)?.statusCode == 200,
+          let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let models = payload["models"] as? [[String: Any]] else { return nil }
+    return models.first { $0["is_default"] as? Bool == true }?["id"] as? String
 }
 
 // MARK: - Run E2E Suite
@@ -115,6 +126,15 @@ func step(_ name: String, _ body: () throws -> Void) {
     } catch {
         print("  ✘ \(name): \(error)")
         exit(1)
+    }
+}
+
+func step(_ name: String, _ body: () async throws -> Void) async {
+    do {
+        try await body()
+        step(name) {}
+    } catch {
+        step(name) { throw error }
     }
 }
 
@@ -136,12 +156,12 @@ guard AXIsProcessTrusted() else {
     exit(0)
 }
 
-let initialDefault = fetchServerDefault()
+let initialDefault = await fetchServerDefault()
 
 // A staged build can run beside the installed app for this suite.
 if testApp == nil {
     _ = runShell("killall Alloy 2>/dev/null || true")
-    Thread.sleep(forTimeInterval: 0.4)
+    try await Task.sleep(for: .milliseconds(400))
 }
 let preexistingPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
 let launch = Process()
@@ -149,7 +169,7 @@ launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
 launch.arguments = ["-n", "-a", appBundle]
 try launch.run()
 launch.waitUntilExit()
-Thread.sleep(forTimeInterval: 2.8)
+try await Task.sleep(for: .milliseconds(2800))
 
 let running: NSRunningApplication = {
     let path = URL(fileURLWithPath: appBundle).resolvingSymlinksInPath().path
@@ -377,15 +397,15 @@ step("8. Settings window (⌘,) opens, shows Shared Model Library with zero over
     }
 }
 
-step("9. Return to Models (⌘1) & confirm server default model was never silently mutated") {
+await step("9. Return to Models (⌘1) & confirm server default model was never silently mutated") {
     running.activate()
-    Thread.sleep(forTimeInterval: 0.4)
+    try await Task.sleep(for: .milliseconds(400))
     sendKey("1")
-    Thread.sleep(forTimeInterval: 0.6)
+    try await Task.sleep(for: .milliseconds(600))
     let win = try mainWindow()
     let title = axString(win, kAXTitleAttribute) ?? ""
     try assertTrue(!title.hasPrefix("Connect") && !title.hasPrefix("Chat"), "Window title stuck on '\(title)' instead of active model name")
-    let finalDefault = fetchServerDefault()
+    let finalDefault = await fetchServerDefault()
     if let initialDefault, !initialDefault.isEmpty {
         try assertTrue(finalDefault == initialDefault, "Server default changed unexpectedly from \(initialDefault) to \(finalDefault ?? "nil")")
     }

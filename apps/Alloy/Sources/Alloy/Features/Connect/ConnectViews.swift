@@ -1170,7 +1170,11 @@ private struct ConfigureDiffSheet: View {
                             }
                             ScrollView(.horizontal, showsIndicators: true) {
                                 VStack(alignment: .leading, spacing: 1) {
-                                    let lines = Self.computeDiffLines(before: w.before, after: w.after, full: showFullFile)
+                                    let lines = if w.changed && w.before == w.after && !showFullFile {
+                                        [DiffLine(kind: .context, lineNumber: nil, content: "API key changed. Values are hidden.")]
+                                    } else {
+                                        Self.computeDiffLines(before: w.before, after: w.after, full: showFullFile)
+                                    }
                                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                                         HStack(spacing: 8) {
                                             Text(line.lineNumber.map { String(format: "%3d", $0) } ?? "   ")

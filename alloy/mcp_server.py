@@ -29,6 +29,8 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 import uuid
 
+from alloy.cli import resolve_local_api_key
+
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "alloy-mlx", "version": "0.3.0"}
@@ -38,20 +40,21 @@ def _base_url() -> str:
     return (os.getenv("OMLX_BASE_URL") or f"http://127.0.0.1:{os.getenv('OMLX_PORT') or '8000'}").rstrip("/")
 
 
-def _omlx_headers(has_body: bool = False, accept: str = "application/json") -> dict[str, str]:
+def _omlx_headers(base_url: str, has_body: bool = False, accept: str = "application/json") -> dict[str, str]:
     headers = {"Accept": accept}
     if has_body:
         headers["Content-Type"] = "application/json"
-    api_key = os.getenv("OMLX_API_KEY")
+    api_key = resolve_local_api_key(base_url)
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
 
 def _omlx(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 120.0) -> Any:
-    url = f"{_base_url()}{path}"
+    base_url = _base_url()
+    url = f"{base_url}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = Request(url, data=data, method=method, headers=_omlx_headers(has_body=data is not None))
+    req = Request(url, data=data, method=method, headers=_omlx_headers(base_url, has_body=data is not None))
     with urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -186,9 +189,10 @@ def _run_speed_check(model_id: str, *, prompt_tokens: int = 1024, max_tokens: in
         "stream_options": {"include_usage": True},
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    url = f"{_base_url()}/v1/chat/completions"
+    base_url = _base_url()
+    url = f"{base_url}/v1/chat/completions"
     data = json.dumps(payload).encode("utf-8")
-    req = Request(url, data=data, method="POST", headers=_omlx_headers(has_body=True, accept="text/event-stream, application/json"))
+    req = Request(url, data=data, method="POST", headers=_omlx_headers(base_url, has_body=True, accept="text/event-stream, application/json"))
 
     t0 = time.monotonic()
     first_token_t: float | None = None

@@ -18,6 +18,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from alloy.cli import resolve_local_api_key
 from bench.codex.responses_proxy import ResponsesProxy
 from bench.codex.verify_fixtures import FIXTURES, HERE, grade_fixture, process_env, stop_group, verify_fixture
 
@@ -232,7 +233,7 @@ def run_trial(args: argparse.Namespace, fixture: str) -> dict:
             "PYTHONUNBUFFERED": "1",
         }
         with ResponsesProxy(
-            args.base_url, os.environ.get("OMLX_API_KEY", ""), args.model, args.max_turns, args.timeout,
+            args.base_url, resolve_local_api_key(args.base_url) or "", args.model, args.max_turns, args.timeout,
         ) as proxy:
             command = codex_command(args, workspace, codex_home, proxy, prompt)
             started = time.monotonic()

@@ -28,7 +28,10 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from alloy.cli import resolve_local_api_key
+
 BRIDGE_VERSION = 1
+_PLACEHOLDER_API_KEY = "omlx-local"
 ROOT = Path(__file__).resolve().parents[1]
 
 ALIASES = {
@@ -301,33 +304,52 @@ def compute_hardware_serve_defaults() -> dict[str, Any]:
     }
 
 
-def _atomic_write_with_backup(path: Path, before: str | None, content: str, *, dry_run: bool) -> dict[str, Any]:
+def _atomic_write_text(path: Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
+def _redact_api_keys(content: str | None) -> str | None:
+    if content is None:
+        return None
+    return re.sub(
+        r'("apiKey"\s*:\s*)"((?:[^"\\]|\\.)*)"',
+        lambda match: match[0] if match[2] == _PLACEHOLDER_API_KEY else f'{match[1]}"<redacted>"',
+        content,
+    )
+
+
+def _atomic_write_with_backup(
+    path: Path, before: str | None, content: str, *, dry_run: bool, private_json: bool = False,
+) -> dict[str, Any]:
     pre_backup = Path(f"{path}.pre-alloy.bak")
     rolling_backup = Path(f"{path}.alloy.bak")
-    backup: str | None = None
-    if before is not None and before != content:
-        backup = str(rolling_backup)
-    if not dry_run and before != content:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if before is not None:
-            if not pre_backup.exists():
-                shutil.copy2(path, pre_backup)
-            shutil.copy2(path, rolling_backup)
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(content)
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+    backup = str(rolling_backup) if before is not None and before != content else None
+    if not dry_run:
+        if before != content:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if before is not None:
+                for target in (pre_backup, rolling_backup):
+                    if target == rolling_backup or not target.exists():
+                        if private_json:
+                            _atomic_write_text(target, before)
+                        else:
+                            shutil.copy2(path, target)
+            _atomic_write_text(path, content)
+        if private_json:
+            for target in (path, pre_backup, rolling_backup):
+                if target.exists():
+                    target.chmod(0o600)
     return {
         "path": str(path),
-        "before": before,
-        "after": content,
+        "before": _redact_api_keys(before) if private_json else before,
+        "after": _redact_api_keys(content) if private_json else content,
         "backup": backup,
         "pre_backup": str(pre_backup) if pre_backup.exists() else None,
         "changed": before != content,
@@ -352,6 +374,7 @@ class _ConfigurationPlan:
         self.expected_hash = None if dry_run else expected_hash
         self.snapshots: dict[Path, tuple[Path, str | None]] = {}
         self.writes: dict[Path, str] = {}
+        self.private_json_paths: set[Path] = set()
         self.managed_ids: list[tuple[str, list[str], Path]] = []
 
     def read(self, path: Path) -> str | None:
@@ -380,9 +403,11 @@ class _ConfigurationPlan:
                 raise ConfigurationPreviewChanged() from exc
             raise
 
-    def write(self, path: Path, content: str) -> None:
+    def write(self, path: Path, content: str, *, private_json: bool = False) -> None:
         self.read(path)
         self.writes[path] = content
+        if private_json:
+            self.private_json_paths.add(path)
 
     def finish(self, result: dict[str, Any]) -> dict[str, Any]:
         # Use the same snapshots for generating, previewing and validating the writes.
@@ -409,7 +434,10 @@ class _ConfigurationPlan:
                     if path.resolve() != canonical_path or _config_bytes(canonical_path) != expected_bytes:
                         raise ConfigurationPreviewChanged()
             writes = [
-                _atomic_write_with_backup(path, self.snapshots[path][1], content, dry_run=self.dry_run)
+                _atomic_write_with_backup(
+                    path, self.snapshots[path][1], content,
+                    dry_run=self.dry_run, private_json=path in self.private_json_paths,
+                )
                 for path, content in self.writes.items()
             ]
             if not self.dry_run:
@@ -686,7 +714,7 @@ def discover_local_models(
 
     # 1. Live oMLX API
     headers = {"Accept": "application/json"}
-    api_key = os.getenv("OMLX_API_KEY")
+    api_key = resolve_local_api_key(root_url)
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
@@ -917,11 +945,12 @@ def configure_pi(
     for mid, info in target_infos.items():
         by_id[mid] = _pi_model_entry(info)
 
+    resolved_key = resolve_local_api_key(base_url)
     omlx_provider = dict(existing_omlx)
     omlx_provider.update({
         "baseUrl": openai_url,
         "api": "openai-completions",
-        "apiKey": omlx_provider.get("apiKey") or os.getenv("OMLX_API_KEY", "omlx-local"),
+        "apiKey": resolved_key or omlx_provider.get("apiKey") or _PLACEHOLDER_API_KEY,
         "authHeader": True,
         "models": list(by_id.values()),
     })
@@ -942,7 +971,7 @@ def configure_pi(
     elif model is not None and existing_settings.get("defaultProvider") == "omlx":
         updated_settings["defaultThinkingLevel"] = thinking
 
-    plan.write(models_path, json.dumps(updated_models, indent=2) + "\n")
+    plan.write(models_path, json.dumps(updated_models, indent=2) + "\n", private_json=True)
     plan.write(settings_path, json.dumps(updated_settings, indent=2) + "\n")
 
     if configure_t3:
@@ -1010,15 +1039,14 @@ def configure_opencode(
         "options": {**(existing_omlx.get("options") if isinstance(existing_omlx.get("options"), dict) else {}), "baseURL": openai_url},
         "models": models_map,
     }
-    api_key = os.getenv("OMLX_API_KEY")
-    if api_key:
-        provider_block["options"]["apiKey"] = api_key
+    if resolved_key := resolve_local_api_key(base_url):
+        provider_block["options"]["apiKey"] = resolved_key
     updated["provider"]["omlx"] = provider_block
 
     if make_default and model:
         updated["model"] = f"omlx/{model}"
 
-    plan.write(config_path, json.dumps(updated, indent=2) + "\n")
+    plan.write(config_path, json.dumps(updated, indent=2) + "\n", private_json=True)
     plan.managed_ids.append(("opencode", list(target_infos), config_path))
     result = {
         "client": "opencode",
@@ -1148,7 +1176,7 @@ def configure_codex_profile(
         "model": effective_model,
         "profile_path": str(profile_path),
         "catalog_path": str(catalog_path),
-        "launch_command": f"OMLX_API_KEY=omlx codex --profile omlx -m {effective_model}",
+        "launch_command": f"OMLX_API_KEY={_shell_api_key(base_url)} codex --profile omlx -m {shlex.quote(effective_model)}",
         "legacy_warning": legacy_warning,
         "managed_models": sorted(target_infos.keys()),
     }
@@ -1348,6 +1376,8 @@ def _compute_catalog_drift(
     discovered_by_id: dict[str, dict[str, Any]],
     managed_pool: set[str],
     default_omlx_slug: str | None = None,
+    configured_api_key: str | None = None,
+    expected_api_key: str | None = None,
 ) -> dict[str, Any]:
     added = sorted(mid for mid in discovered_by_id if mid not in configured_ctx)
     removed = sorted(mid for mid in configured_ctx if mid not in discovered_by_id and mid in managed_pool)
@@ -1362,8 +1392,10 @@ def _compute_catalog_drift(
         if (default_omlx_slug and discovered_by_id and default_omlx_slug not in discovered_by_id)
         else None
     )
+    auth_drift = bool(expected_api_key and configured_api_key != expected_api_key)
     return {
-        "has_drift": bool(added or removed or updated or deleted_default),
+        "has_drift": bool(added or removed or updated or deleted_default or auth_drift),
+        "auth_drift": auth_drift,
         "added": added,
         "removed": removed,
         "updated": updated,
@@ -1381,6 +1413,7 @@ def _collect_clients(
     clients: dict[str, Any] = {}
     selected = set(only_clients) if only_clients is not None else {"codex", "t3", "pi", "opencode", "claude"}
     resolved_base = base_url or os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000")
+    resolved_key = resolve_local_api_key(resolved_base)
     discovery = discover_local_models(resolved_base, manifest=manifest)
     discovered_models = discovery["models"]
     discovered_by_id = {m["id"]: m for m in discovered_models}
@@ -1473,10 +1506,13 @@ def _collect_clients(
     pi_default: str | None = None
     pi_default_omlx_slug: str | None = None
     pi_thinking: str | None = None
+    pi_api_key: str | None = None
     if pi_models_path.is_file():
         try:
             pi_m = _read_json(pi_models_path)
-            for m_item in pi_m.get("providers", {}).get("omlx", {}).get("models", []):
+            pi_provider = pi_m.get("providers", {}).get("omlx", {})
+            pi_api_key = pi_provider.get("apiKey")
+            for m_item in pi_provider.get("models", []):
                 if isinstance(m_item, dict) and m_item.get("id"):
                     pi_omlx_models.append(m_item["id"])
                     pi_ctx_map[m_item["id"]] = m_item.get("contextWindow")
@@ -1520,6 +1556,8 @@ def _collect_clients(
             discovered_by_id=discovered_by_id,
             managed_pool=pi_managed,
             default_omlx_slug=pi_default_omlx_slug,
+            configured_api_key=pi_api_key,
+            expected_api_key=resolved_key,
         )
         if pi_omlx_models
         else None
@@ -1649,13 +1687,18 @@ def _collect_clients(
     oc_default: str | None = None
     oc_default_omlx_slug: str | None = None
     oc_mcp_registered = False
+    oc_api_key: str | None = None
     if oc_path.is_file():
         try:
             oc_cfg = _read_json(oc_path)
             oc_default = oc_cfg.get("model")
             if isinstance(oc_default, str) and oc_default.startswith("omlx/"):
                 oc_default_omlx_slug = oc_default.removeprefix("omlx/")
-            oc_models_dict = oc_cfg.get("provider", {}).get("omlx", {}).get("models", {})
+            oc_provider = oc_cfg.get("provider", {}).get("omlx", {})
+            oc_options = oc_provider.get("options")
+            if isinstance(oc_options, dict):
+                oc_api_key = oc_options.get("apiKey")
+            oc_models_dict = oc_provider.get("models", {})
             if isinstance(oc_models_dict, dict):
                 for mid, mobj in oc_models_dict.items():
                     oc_omlx_models.append(mid)
@@ -1672,6 +1715,8 @@ def _collect_clients(
             discovered_by_id=discovered_by_id,
             managed_pool=oc_managed,
             default_omlx_slug=oc_default_omlx_slug,
+            configured_api_key=oc_api_key,
+            expected_api_key=resolved_key,
         )
         if oc_omlx_models
         else None
@@ -1740,6 +1785,16 @@ def _collect_clients(
     }
 
 
+def _shell_api_key(base_url: str) -> str:
+    # Resolve at launch so the copyable command stays valid after a rotation and contains no credentials.
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from alloy.cli import resolve_local_api_key; print(resolve_local_api_key(sys.argv[2]) or 'omlx')"
+    )
+    command = shlex.join([sys.executable, "-c", code, str(ROOT), base_url])
+    return f'"$({command})"'
+
+
 def _build_command(
     manifest: dict[str, Any],
     *,
@@ -1793,7 +1848,7 @@ def _build_command(
         claude_bin = _find_binary("claude") or "claude"
         env = {
             "ANTHROPIC_BASE_URL": root_url,
-            "ANTHROPIC_AUTH_TOKEN": os.getenv("OMLX_API_KEY", "omlx"),
+            "ANTHROPIC_AUTH_TOKEN": resolve_local_api_key(root_url) or "omlx",
             "ANTHROPIC_API_KEY": "",
             "ANTHROPIC_MODEL": model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": opus_model or model,
@@ -1809,7 +1864,10 @@ def _build_command(
             env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(context_window)
         if not cross_session:
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-        env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+        env_prefix = " ".join(
+            f"{k}={_shell_api_key(root_url)}" if k == "ANTHROPIC_AUTH_TOKEN" else f"{k}={shlex.quote(v)}"
+            for k, v in env.items()
+        )
         raw_shell = (
             f"{env_prefix} {shlex.quote(claude_bin)} --disallowedTools LSP "
             "--settings '{\"useAutoModeDuringPlan\":false}'"
@@ -2087,7 +2145,7 @@ def configure_mcp(
             "environment": {"OMLX_BASE_URL": root_url},
             "enabled": True,
         }
-        plan.write(config_path, json.dumps(updated, indent=2) + "\n")
+        plan.write(config_path, json.dumps(updated, indent=2) + "\n", private_json=True)
         return plan.finish({"client": "opencode-mcp"})
 
     if client == "claude":

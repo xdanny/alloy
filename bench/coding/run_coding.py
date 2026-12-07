@@ -18,6 +18,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from alloy.cli import resolve_local_api_key
 from bench.coding.dataset import CACHE_DIR, DATASET, FILENAME, REVISION, load_selection
 from bench.coding.grader import Grade, extract_code, grade, test_cases
 
@@ -82,7 +83,7 @@ def parse_completion(endpoint: str, response: dict) -> tuple[str, str | None, in
 def complete(args: argparse.Namespace, prompt: str) -> tuple[str, str | None, int | None]:
     payload = request_payload(args.endpoint, args.model, prompt, args.thinking, args.max_tokens)
     headers = {"Content-Type": "application/json"}
-    if api_key := os.environ.get("OMLX_API_KEY"):
+    if api_key := resolve_local_api_key(args.base_url):
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(
         f"{api_root(args.base_url)}/{args.endpoint}",

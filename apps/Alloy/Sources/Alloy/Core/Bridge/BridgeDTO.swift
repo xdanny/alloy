@@ -110,6 +110,7 @@ nonisolated struct BridgeInfo: Sendable, Equatable {
 
 nonisolated struct CatalogDrift: Sendable, Equatable {
     var hasDrift: Bool
+    var authDrift: Bool
     var added: [String]
     var removed: [String]
     var updated: [String]
@@ -117,6 +118,7 @@ nonisolated struct CatalogDrift: Sendable, Equatable {
 
     init(json: JSONValue) {
         hasDrift = json["has_drift"]?.bool ?? false
+        authDrift = json["auth_drift"]?.bool ?? false
         added = json["added"]?.stringArray ?? []
         removed = json["removed"]?.stringArray ?? []
         updated = json["updated"]?.stringArray ?? []
@@ -129,6 +131,7 @@ nonisolated struct CatalogDrift: Sendable, Equatable {
         if !removed.isEmpty { parts.append("-\(removed.count)") }
         if !updated.isEmpty { parts.append("\(updated.count) updated") }
         if deletedDefault != nil { parts.append("default removed") }
+        if authDrift { parts.append("API key updated") }
         return parts.joined(separator: " / ")
     }
 }

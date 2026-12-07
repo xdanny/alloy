@@ -49,7 +49,7 @@ You can run the full workflow from `Alloy.app` or from the terminal.
 
 ### In Alloy.app
 
-1. Open **Alloy** from `/Applications` or Spotlight and click **Start Server**. Alloy attaches to an already-reachable `oMLX` server or launches `omlx serve` directly with an automatic memory limit (`max(8, floor(RAM * 0.75))` GB — `48 GB` on a 64 GB Mac, `27 GB` on a 36 GB Mac — or your custom limit in Settings `⌘,`) while preserving `~/.omlx/model_settings.json`. If an unconfigured local or Homebrew `oMLX` server returns HTTP 401, click **Enable Local Access & Restart** in Models (or enter your API key in Settings).
+1. Open **Alloy** from `/Applications` or Spotlight and click **Start Server**. Alloy attaches to an already-reachable `oMLX` server or launches `omlx serve` directly with an automatic memory limit (`max(8, floor(RAM * 0.75))` GB — `48 GB` on a 64 GB Mac, `27 GB` on a 36 GB Mac — or your custom limit in Settings `⌘,`) while preserving `~/.omlx/model_settings.json`. If an oMLX server on loopback returns HTTP 401, click **Configure Local Key & Restart** in Models, or enter your API key in Settings.
 2. Download a model with **Add Model (`⇧⌘A`)** or click **Load Model** on an installed checkpoint. Loading never overwrites custom model settings; hardware-aware recipes live in **Model Settings → Stage Recommended** and **Speculative Decoding → Use Recommended Decoding**. If a checkpoint requires `trust_remote_code`, Models lists its top-level `.py` files with **Reveal in Finder** and a confirmed **Enable Trust Remote Code & Load** action.
 3. Open **Chat (`⌘2`)** to test prompts directly or run multi-turn isolated sessions through **Pi**, **Codex**, **OpenCode**, or **Claude** against a Scratch or chosen workspace — or use **Compare Harnesses…** in the `•••` menu to run selected executors sequentially on the same prompt.
 4. Open **Connect (`⌘3`)** to inspect all four coding harnesses (**Pi**, **Codex**, **OpenCode**, **Claude Code**) along with installed CLI versions and click-to-copy update pills when behind npm. Check only the harnesses you want to onboard or sync, then click **Review & Onboard Selected (N)…** (or **Review & Sync Selected (N)…**) to inspect one combined diff before writing.
@@ -67,6 +67,8 @@ alloy serve
 npm install -g @earendil-works/pi-coding-agent
 alloy pi --model qwen4-6bit --thinking high --configure-t3
 ```
+
+On unconfigured loopback servers, Alloy saves a random API key to `~/.omlx/settings.json` with file mode `0600`. It keeps API key verification enabled and replaces wildcard CORS (`["*"]`) with an empty list. The CLI and MCP use `OMLX_API_KEY` when set and otherwise read the saved key for loopback URLs. Connect updates Pi and OpenCode when their saved key differs. The recovery button tries the saved key before restarting oMLX.
 
 If you downloaded a different 36 GB checkpoint (`qwen4-5bit` or `qwen4`), pass that alias to `alloy pi --model …`. After reloading T3 Code, pick `Pi → omlx/<installed-slug>` (context window comes from discovered catalog metadata; thinking level comes from Pi's setting or launch choice).
 
@@ -215,7 +217,7 @@ alloy configure --model-profile 64gb
 alloy bench --full
 alloy bench --full --track coding --thinking on --max-tokens 16384
 
-# Run all automated test suites (30 Python, 59 Swift, results check, 13 live AX steps)
+# Run all automated test suites (35 Python, 60 Swift, results check, 13 live AX steps)
 uv run python -m unittest discover -s tests -v
 (cd apps/Alloy && swift test)
 uv run python scripts/export_results.py --check
@@ -237,7 +239,7 @@ swift scripts/ui_e2e_test.swift      # uses /Applications/Alloy.app or ALLOY_UI_
 
 | Symptom | Fix |
 | --- | --- |
-| HTTP 401 from an unconfigured local or Homebrew `oMLX` server | Click **Enable Local Access & Restart** in Models (for loopback servers with no API keys) or enter your API key in Settings (`⌘,`). |
+| HTTP 401 from an unconfigured local or Homebrew `oMLX` server | Click **Configure Local Key & Restart** in Models (generates a `0600` loopback API key and narrows wildcard CORS) or enter your API key in Settings (`⌘,`). |
 | Model refuses to load without `trust_remote_code` | Inspect the listed top-level `.py` files via **Reveal in Finder**, then confirm **Enable Trust Remote Code & Load** in Models. |
 | HTTP 409 mentioning `xgrammar` | Run `alloy setup --no-download` to install `xgrammar` and `tiktoken` in the pinned oMLX venv, then restart (Homebrew/custom servers use their own environment). |
 | HTTP 507 at the memory limit | On supported models, set **Model Settings → PLE Residency → SSD Offload** and apply (or apply Recommended Settings), or raise the **Memory Limit** in Alloy Settings (`⌘,`) and restart the managed server. |

@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import json
-import os
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+from alloy.cli import resolve_local_api_key
 
 
 class APIError(RuntimeError):
@@ -19,10 +20,10 @@ class APIError(RuntimeError):
 
 
 class Client:
-    def __init__(self, base_url: str, timeout: float = 600):
+    def __init__(self, base_url: str, timeout: float = 600, *, base_path: str | None = None):
         self.base_url = base_url.rstrip("/").removesuffix("/v1")
         self.timeout = timeout
-        self.api_key = os.getenv("OMLX_API_KEY")
+        self.api_key = resolve_local_api_key(self.base_url, base_path=base_path)
 
     @contextmanager
     def open(self, path: str, payload: dict | None = None, *, method: str | None = None,

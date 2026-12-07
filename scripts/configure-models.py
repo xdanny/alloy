@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 from typing import Any
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -56,7 +57,9 @@ def resolve_speculative(slug: str, settings: dict, drafts_dir: Path, mtp_availab
     return resolved
 
 
-def apply_offline(base: Path, models: dict, server: dict | None) -> None:
+def apply_offline(base: Path, models: dict, server: dict | None, *, host: str = "127.0.0.1") -> None:
+    from alloy.cli import _ensure_loopback_admin_auth
+
     model_path = base / "model_settings.json"
     model_settings = read_json(model_path, {"version": 3, "models": {}})
     entries = model_settings.setdefault("models", {})
@@ -78,9 +81,8 @@ def apply_offline(base: Path, models: dict, server: dict | None) -> None:
                 global_settings.setdefault(section, {}).update(values)
             else:
                 global_settings[section] = values
-        auth = global_settings.setdefault("auth", {})
-        auth["skip_api_key_verification"] = not (os.getenv("OMLX_API_KEY") or auth.get("api_key"))
     save_json(global_path, global_settings)
+    _ensure_loopback_admin_auth(str(base), host, dict(os.environ))
 
 
 def apply_online(client: Any, models: dict, import_models: set[str], *, explicit: bool) -> None:
@@ -136,14 +138,14 @@ def main() -> None:
     try:
         if args.offline:
             profile = servers.get(args.server_profile)
-            apply_offline(args.base_path.expanduser(), models, profile)
+            apply_offline(args.base_path.expanduser(), models, profile, host=urlparse(args.base_url).hostname or "")
             if profile:
                 print("\n".join(profile["args"]))
         else:
             from bench.serving.api import APIError, Client
 
             try:
-                apply_online(Client(args.base_url), models, imports, explicit=bool(args.model))
+                apply_online(Client(args.base_url, base_path=str(args.base_path)), models, imports, explicit=bool(args.model))
             except APIError as exc:
                 parser.exit(1, f"{exc}\n")
     except (OSError, ValueError) as exc:
