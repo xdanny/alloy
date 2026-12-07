@@ -90,13 +90,13 @@ final class AppModel {
     private var stopTask: Task<Void, Never>?
     private var startWatchdog: Task<Void, Never>?
     private var autoSyncTask: Task<Void, Never>?
+    private var localServerBasePath: String?
     private var started = false
     private var shutdownStarted = false
 
-    init() {
-        let settings = StudioSettings()
+    init(settings: StudioSettings = StudioSettings()) {
         self.settings = settings
-        let client = OMLXClient(baseURL: settings.rootURL, apiKey: settings.apiKey)
+        let client = OMLXClient(baseURL: settings.rootURL, apiKey: settings.connectionAPIKey)
         self.client = client
         telemetry = TelemetryStore(client: client)
         worker = TemplateWorker(repoPath: settings.repoPath)
@@ -110,7 +110,9 @@ final class AppModel {
         supervisor = ServerSupervisor(
             onOutput: { text, isErr in Task { @MainActor in log.append(chunk: text, stderr: isErr) } },
             onExit: { [weak self] exit in Task { @MainActor in self?.handleSupervisorExit(exit) } },
-            onSpawn: { [weak self] pid in Task { @MainActor in await self?.handleSupervisorSpawn(pid) } })
+            onSpawn: { [weak self] pid, key in
+                Task { @MainActor in await self?.handleSupervisorSpawn(pid, managedKey: key) }
+            })
     }
 
     // MARK: Startup
@@ -118,19 +120,28 @@ final class AppModel {
     func startIfNeeded() {
         guard !started else { return }
         started = true
-        telemetry.start()
         updatePollMode()
         Task { await reloadBridgeInfo() }
-        Task { _ = await ShellEnvironment.shared.environment() }
+        Task {
+            let generation = endpointGeneration
+            let env = await ShellEnvironment.shared.environment()
+            if generation == endpointGeneration {
+                adoptExistingLoopbackKey(basePath: localBasePath(environment: env))
+                await client.configure(baseURL: settings.rootURL, apiKey: settings.connectionAPIKey)
+            }
+            telemetry.start()
+        }
         if let f = telemetry.lastError, !f.isEmpty { log.appendSystem(f) }
     }
 
     func applyConnectionSettings() {
         endpointGeneration &+= 1
         let generation = endpointGeneration
+        localServerBasePath = nil
         settings.port = StudioSettings.clampPort(settings.port)
+        adoptExistingLoopbackKey(basePath: defaultLocalBasePath)
         let url = settings.rootURL
-        let key = settings.apiKey
+        let key = settings.connectionAPIKey
         startWatchdog?.cancel()
         speedCheck.cancel()
         playground.handleEndpointChange()
@@ -203,6 +214,7 @@ final class AppModel {
         }
         startAttemptID &+= 1
         let attemptID = startAttemptID
+        let generation = endpointGeneration
         let guardValue = guardGB ?? settings.effectiveGuardGB
         telemetry.failure = nil
         telemetry.startingSince = Date()
@@ -222,7 +234,7 @@ final class AppModel {
             }
             let targetPort = await client.endpointPort
             let env = await ShellEnvironment.shared.environment()
-            guard attemptID == startAttemptID, !Task.isCancelled else { return }
+            guard attemptID == startAttemptID, generation == endpointGeneration, !Task.isCancelled else { return }
             guard let omlxBin = ServerSupervisor.resolveOMLXBinary(preferred: bridgeInfo?.omlxBin, environment: env) else {
                 telemetry.startingSince = nil
                 let msg = "oMLX binary not found. Run `alloy setup --no-download` to install it."
@@ -230,8 +242,7 @@ final class AppModel {
                 toasts.show(msg, kind: .error)
                 return
             }
-            let home = NSHomeDirectory()
-            let basePath = basePathOverride ?? (env["OMLX_BASE_PATH"] ?? "\(home)/.omlx")
+            let basePath = basePathOverride ?? localBasePath(environment: env)
             let cacheDir = (env["OMLX_CACHE_DIR"] ?? "\(basePath)/cache")
             let config = LaunchConfig(
                 omlxBin: omlxBin,
@@ -245,6 +256,12 @@ final class AppModel {
                 ssdCacheMaxSize: caches.ssd,
                 environment: env
             )
+            let managedKey = config.ensureLoopbackAdminAuthIfUnconfigured()
+            if let managedKey {
+                await useManagedLoopbackKey(managedKey)
+            }
+            guard attemptID == startAttemptID, generation == endpointGeneration, !Task.isCancelled else { return }
+            localServerBasePath = config.basePath
             do {
                 supervisedStartAttemptID = attemptID
                 try await supervisor.start(config)
@@ -409,11 +426,14 @@ final class AppModel {
         if phase.isRunning || phase.isStarting { stopServer() } else { startServer() }
     }
 
-    private func handleSupervisorSpawn(_ pid: Int32) async {
+    private func handleSupervisorSpawn(_ pid: Int32, managedKey: String?) async {
         let attemptID = startAttemptID
+        let generation = endpointGeneration
         guard supervisedStartAttemptID == attemptID,
               await supervisor.childPID == pid,
-              startAttemptID == attemptID else { return }
+              startAttemptID == attemptID, generation == endpointGeneration else { return }
+        if let managedKey { await useManagedLoopbackKey(managedKey) }
+        guard startAttemptID == attemptID, generation == endpointGeneration else { return }
         telemetry.childPID = pid
     }
 
@@ -529,23 +549,46 @@ final class AppModel {
     }
 
     private var defaultLocalBasePath: String {
-        if let raw = ProcessInfo.processInfo.environment["OMLX_BASE_PATH"],
+        localBasePath(environment: ProcessInfo.processInfo.environment)
+    }
+
+    private func localBasePath(environment: [String: String]) -> String {
+        if let raw = environment["OMLX_BASE_PATH"],
            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return (raw as NSString).expandingTildeInPath
         }
         return "\(NSHomeDirectory())/.omlx"
     }
 
+    private var canUseManagedLoopbackKey: Bool {
+        let key = settings.apiKey ?? ""
+        return LaunchConfig.isLoopbackHost(settings.host)
+            && (key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || key.hasPrefix(LaunchConfig.alloyKeyPrefix))
+    }
+
+    private func adoptExistingLoopbackKey(basePath: String) {
+        guard (settings.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let key = LaunchConfig.readAlloyManagedAPIKey(basePath: basePath, host: settings.host) else { return }
+        settings.apiKey = key
+    }
+
+    private func useManagedLoopbackKey(_ key: String) async {
+        guard canUseManagedLoopbackKey, settings.apiKey != key else { return }
+        settings.apiKey = key
+        telemetry.resetConnection()
+        await client.configure(baseURL: settings.rootURL, apiKey: key)
+    }
+
     var canEnableLoopbackAdminAuth: Bool {
-        guard (settings.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        return LaunchConfig.canEnableLoopbackAdminAuth(
-            basePath: defaultLocalBasePath,
+        canUseManagedLoopbackKey && LaunchConfig.canEnableLoopbackAdminAuth(
+            basePath: localServerBasePath ?? defaultLocalBasePath,
             host: settings.host,
             environment: ProcessInfo.processInfo.environment
         )
     }
 
     func enableLoopbackAdminAuthAndRestart() async {
+        guard canUseManagedLoopbackKey else { return }
         let generation = endpointGeneration
         let host = settings.host
         let env = await ShellEnvironment.shared.environment()
@@ -557,8 +600,8 @@ final class AppModel {
         if let childPID = telemetry.childPID {
             connectedPID = childPID
             let cfg = await supervisor.config
-            resolvedBasePath = cfg?.basePath
-                ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+            guard generation == endpointGeneration else { return }
+            resolvedBasePath = cfg?.basePath ?? localBasePath(environment: env)
             resolvedModelDir = cfg?.modelDir
         } else {
             connectedPID = (try? await client.health())?.pid
@@ -570,16 +613,30 @@ final class AppModel {
                 return
             }
             guard generation == endpointGeneration else { return }
-            resolvedBasePath = ServerSupervisor.parseFlagPath("--base-path", from: argv)
-                ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+            resolvedBasePath = ServerSupervisor.parseFlagPath("--base-path", from: argv) ?? localBasePath(environment: env)
             resolvedModelDir = ServerSupervisor.parseFlagPath("--model-dir", from: argv)
         }
 
-        guard LaunchConfig.canEnableLoopbackAdminAuth(basePath: resolvedBasePath, host: host, environment: env) else {
-            toasts.show("This oMLX server uses an API key or non-loopback host. Configure your API key in Settings (⌘,).", kind: .warning, duration: .seconds(5))
+        guard let key = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(
+            basePath: resolvedBasePath, host: host, environment: env
+        ) else {
+            toasts.show("Couldn't configure a local API key. Check oMLX settings or enter your API key in Settings (⌘,).",
+                        kind: .warning, duration: .seconds(5))
             return
         }
-        _ = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(basePath: resolvedBasePath, host: host, environment: env)
+        localServerBasePath = resolvedBasePath
+        await useManagedLoopbackKey(key)
+        guard generation == endpointGeneration else { return }
+        await telemetry.refreshNow()
+        guard generation == endpointGeneration else { return }
+        // A server still running with the legacy bypass accepts any bearer token.
+        if telemetry.hasLoadedModels && telemetry.modelsError == nil,
+           await localAdminRequiresKey(baseURL: settings.rootURL) {
+            guard generation == endpointGeneration else { return }
+            toasts.show("Authenticated with the local oMLX API key", kind: .success)
+            return
+        }
+        guard generation == endpointGeneration else { return }
 
         if telemetry.childPID != nil {
             restartServer()
@@ -603,10 +660,21 @@ final class AppModel {
             try? await Task.sleep(for: .milliseconds(500))
             guard generation == endpointGeneration else { return }
             await telemetry.refreshNow()
-            if telemetry.hasLoadedModels {
-                toasts.show("Enabled local oMLX admin access", kind: .success)
+            guard generation == endpointGeneration else { return }
+            if telemetry.hasLoadedModels && telemetry.modelsError == nil {
+                toasts.show("Authenticated with the local oMLX API key", kind: .success)
                 return
             }
+        }
+    }
+
+    private func localAdminRequiresKey(baseURL: URL) async -> Bool {
+        let unauthenticated = OMLXClient(baseURL: baseURL)
+        do {
+            _ = try await unauthenticated.models()
+            return false
+        } catch {
+            return (error as? OMLXError)?.status == 401
         }
     }
 

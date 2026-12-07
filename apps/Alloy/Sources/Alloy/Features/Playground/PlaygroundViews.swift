@@ -506,7 +506,7 @@ final class PlaygroundModel {
         }
 
         let baseURL = app.settings.rootURL
-        let apiKey = app.settings.apiKey
+        let apiKey = app.settings.connectionAPIKey
 
         activeTask = Task { [weak self] in
             defer {
@@ -798,7 +798,7 @@ private final class HarnessCompareModel {
         guard !rows.isEmpty else { return }
         let client = app.client
         let url = app.settings.rootURL
-        let key = app.settings.apiKey
+        let key = app.settings.connectionAPIKey
         task = Task {
             defer {
                 for row in rows where row.status == .queued { row.status = .stopped }

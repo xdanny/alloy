@@ -232,7 +232,13 @@ final class TelemetryStore {
             return
         } catch {
             guard gen == connectionGeneration, !Task.isCancelled else { return }
-            let message = error.localizedDescription
+            let message: String
+            if (error as? OMLXError)?.status == 401 {
+                hasLoadedModels = false
+                message = "HTTP 401: \(error.localizedDescription)"
+            } else {
+                message = error.localizedDescription
+            }
             modelsError = message
             if reachable { lastError = message }
         }

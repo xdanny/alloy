@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ from unittest.mock import patch
 import urllib.error
 import urllib.request
 
-from alloy import studio
+from alloy import cli, mcp_server, studio
+from bench.serving.api import Client
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = json.loads((ROOT / "locks/manifest.json").read_text())
@@ -151,6 +153,78 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertTrue(res["shell"])
                 self.assertIn("qwen4-35b-oq6e-mtp", res["shell"])
 
+    def test_local_key_authenticates_python_callers(self) -> None:
+        base_url = "http://127.0.0.1:8000"
+        with tempfile.TemporaryDirectory() as tmp:
+            key = cli._ensure_loopback_admin_auth(tmp, "localhost", {})
+            env = {"OMLX_BASE_PATH": tmp, "OMLX_API_KEY": "", "OMLX_BASE_URL": base_url}
+            payload = b'{"models": [{"id": "test-model"}]}'
+            with patch.dict(os.environ, env):
+                with patch.object(studio, "urlopen", return_value=io.BytesIO(payload)) as http:
+                    result = studio.discover_local_models(base_url, manifest=MANIFEST)
+                    self.assertEqual(result["models"][0]["id"], "test-model")
+                    self.assertEqual(http.call_args.args[0].get_header("Authorization"), f"Bearer {key}")
+                with patch.object(mcp_server, "urlopen", return_value=io.BytesIO(payload)) as http:
+                    mcp_server._omlx("GET", "/admin/api/models")
+                    self.assertEqual(http.call_args.args[0].get_header("Authorization"), f"Bearer {key}")
+                self.assertEqual(Client(base_url).api_key, key)
+                command = studio._build_command(MANIFEST, client="claude", model="test-model", base_url=base_url)
+                self.assertEqual(command["env"]["ANTHROPIC_AUTH_TOKEN"], key)
+                self.assertNotIn(key, command["shell"])
+                self.assertNotIn(key, command["raw_shell"])
+
+    def test_key_drift_sync_and_preview_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pi_dir = root / "pi"
+            pi_dir.mkdir()
+            pi_path = pi_dir / "models.json"
+            oc_path = root / "opencode.json"
+            pi_path.write_text(json.dumps({"providers": {"omlx": {
+                "apiKey": "omlx-local", "models": [{"id": "test-model", "contextWindow": 8000}],
+            }}}))
+            oc_path.write_text(json.dumps({"provider": {"omlx": {
+                "options": {"apiKey": "omlx-local"}, "models": {"test-model": {"limit": {"context": 8000}}},
+            }}}))
+            settings_path = root / "settings.json"
+            settings_path.write_text(json.dumps({"auth": {"api_key": "alloy_current"}}))
+            env = {
+                "OMLX_BASE_PATH": tmp, "OMLX_API_KEY": "", "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path), "CODEX_HOME": str(root / "codex"),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            discovery = {"source": "test", "models": [{
+                "id": "test-model", "context_window": 8000, "max_tokens": 1024,
+                "supports_images": False, "supports_reasoning": False,
+            }]}
+            clients = ["pi", "opencode"]
+            with patch.dict(os.environ, env), patch.object(studio, "discover_local_models", return_value=discovery):
+                before = studio._collect_clients(MANIFEST, only_clients=clients)
+                for client in clients:
+                    drift = before["clients"][client]["catalog_drift"]
+                    self.assertTrue(drift["auth_drift"])
+                    self.assertTrue(drift["has_drift"])
+                    self.assertEqual(drift["added"] + drift["removed"] + drift["updated"], [])
+
+                preview = studio.sync_clients(MANIFEST, clients=clients, dry_run=True)
+                self.assertNotIn("alloy_current", json.dumps(preview))
+                settings_path.write_text(json.dumps({"auth": {"api_key": "alloy_rotated"}}))
+                with self.assertRaises(studio.ConfigurationPreviewChanged):
+                    studio.sync_clients(MANIFEST, clients=clients, expected_hash=preview["preview_hash"])
+                self.assertIn("omlx-local", pi_path.read_text())
+                self.assertIn("omlx-local", oc_path.read_text())
+
+                applied = studio.sync_clients(MANIFEST, clients=clients)
+                self.assertNotIn("alloy_rotated", json.dumps(applied))
+                self.assertEqual(json.loads(pi_path.read_text())["providers"]["omlx"]["apiKey"], "alloy_rotated")
+                self.assertEqual(json.loads(oc_path.read_text())["provider"]["omlx"]["options"]["apiKey"], "alloy_rotated")
+                for path in (pi_path, oc_path):
+                    for secured in (path, Path(f"{path}.pre-alloy.bak"), Path(f"{path}.alloy.bak")):
+                        self.assertEqual(secured.stat().st_mode & 0o777, 0o600)
+                after = studio._collect_clients(MANIFEST, only_clients=clients)
+                for client in clients:
+                    self.assertFalse(after["clients"][client]["catalog_drift"]["has_drift"])
+
     def test_live_omlx_server_endpoints_when_running(self) -> None:
         base = os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
         try:
@@ -160,8 +234,7 @@ class HarnessIntegrationTests(unittest.TestCase):
             self.skipTest(f"oMLX not running at {base}")
 
         self.assertIn(health.get("status"), ("ok", "healthy"))
-        with urllib.request.urlopen(f"{base}/v1/models/status", timeout=5) as resp:
-            status = json.loads(resp.read().decode("utf-8"))
+        status = Client(base, timeout=5).json("/v1/models/status")
         self.assertGreater(status.get("model_count", 0), 0)
 
         # Verify live MCP handshake against running oMLX
@@ -343,6 +416,60 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertFalse(t3_after["providerInstances"]["pi"]["enabled"])
                 self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
                 self.assertEqual(t3_after["providerInstances"]["codex"]["usageAccess"], "allowed")
+
+    def test_switching_to_remote_endpoint_clears_managed_local_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            (models_dir / "qwen4-35b-oq6e-mtp").mkdir(parents=True)
+            (models_dir / "qwen4-35b-oq6e-mtp" / "config.json").write_text(
+                json.dumps({"model_type": "qwen4_moe", "max_position_embeddings": 1_048_576})
+            )
+            base_dir = root / "omlx-base"
+            base_dir.mkdir()
+            local_key = "alloy_local_secret_1234567890"
+            (base_dir / "settings.json").write_text(json.dumps({"auth": {"api_key": local_key}}))
+
+            pi_dir = root / "pi-agent"
+            oc_path = root / "opencode.json"
+            env = {
+                "OMLX_BASE_PATH": str(base_dir),
+                "OMLX_MODEL_DIR": str(models_dir),
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with patch.dict(studio.os.environ, env, clear=False):
+                studio.os.environ.pop("OMLX_API_KEY", None)
+                # 1. Configure Pi and OpenCode against loopback -> both receive local managed key
+                studio.configure_pi(MANIFEST, base_url="http://127.0.0.1:8000", dry_run=False)
+                studio.configure_opencode(MANIFEST, base_url="http://127.0.0.1:8000", dry_run=False)
+                self.assertEqual(json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["apiKey"], local_key)
+                self.assertEqual(json.loads(oc_path.read_text())["provider"]["omlx"]["options"]["apiKey"], local_key)
+
+                # 2. Inspecting against a remote endpoint flags auth_drift for the lingering local key
+                with (
+                    patch.object(studio, "_find_binary", return_value=None),
+                    patch.object(studio, "_detect_t3_app", return_value=None),
+                ):
+                    remote_status = studio._collect_clients(MANIFEST, base_url="https://remote.example")
+                self.assertTrue(remote_status["clients"]["pi"]["catalog_drift"]["auth_drift"])
+                self.assertTrue(remote_status["clients"]["opencode"]["catalog_drift"]["auth_drift"])
+
+                # 3. Syncing to remote without OMLX_API_KEY clears the managed local key in both clients
+                studio.sync_clients(MANIFEST, clients=["pi", "opencode"], base_url="https://remote.example", dry_run=False)
+                pi_remote = json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]
+                oc_remote = json.loads(oc_path.read_text())["provider"]["omlx"]["options"]
+                self.assertEqual(pi_remote["baseUrl"], "https://remote.example/v1")
+                self.assertEqual(pi_remote["apiKey"], "omlx-local")
+                self.assertEqual(oc_remote["baseURL"], "https://remote.example/v1")
+                self.assertNotIn("apiKey", oc_remote)
+
+                # 4. Explicit OMLX_API_KEY for the remote endpoint is applied cleanly
+                with patch.dict(studio.os.environ, {"OMLX_API_KEY": "remote-secret"}, clear=False):
+                    studio.sync_clients(MANIFEST, clients=["pi", "opencode"], base_url="https://remote.example", dry_run=False)
+                self.assertEqual(json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["apiKey"], "remote-secret")
+                self.assertEqual(json.loads(oc_path.read_text())["provider"]["omlx"]["options"]["apiKey"], "remote-secret")
 
 
 if __name__ == "__main__":

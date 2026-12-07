@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 nonisolated struct LaunchConfig: Sendable, Equatable {
     var omlxBin: String
@@ -54,114 +55,173 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         return env
     }
 
+    static let alloyKeyPrefix = "alloy_"
     private static let autoLoopbackAuthMarker = ".alloy-auto-loopback-auth"
 
     static func isLoopbackHost(_ host: String) -> Bool {
         let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+        return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(normalized)
     }
 
-    static func canEnableLoopbackAdminAuth(basePath: String, host: String, environment: [String: String]) -> Bool {
-        guard isLoopbackHost(host) else { return false }
-        if let envKey = environment["OMLX_API_KEY"], !envKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return false
+    static func generateAlloyAPIKey() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        precondition(status == errSecSuccess, "Could not generate an oMLX API key")
+        let encoded = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return alloyKeyPrefix + encoded
+    }
+
+    private static func readSettings(_ url: URL) throws -> [String: Any] {
+        do {
+            let data = try Data(contentsOf: url)
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  root["auth"] == nil || root["auth"] is NSNull || root["auth"] is [String: Any] else {
+                throw OMLXError.invalidResponse("Invalid settings in \(url.path)")
+            }
+            return root
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return [:]
         }
-        let settingsURL = URL(fileURLWithPath: basePath, isDirectory: true).appendingPathComponent("settings.json")
-        guard FileManager.default.fileExists(atPath: settingsURL.path) else { return true }
-        guard let data = try? Data(contentsOf: settingsURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
-        }
-        if let serverCfg = root["server"] as? [String: Any],
-           let configuredHost = serverCfg["host"] as? String,
+    }
+
+    static func readAlloyManagedAPIKey(basePath: String, host: String) -> String? {
+        guard isLoopbackHost(host),
+              let root = try? readSettings(URL(fileURLWithPath: basePath).appendingPathComponent("settings.json")),
+              let auth = root["auth"] as? [String: Any],
+              let key = auth["api_key"] as? String, key.hasPrefix(alloyKeyPrefix) else { return nil }
+        return key
+    }
+
+    private static func hasEnvKey(_ environment: [String: String]) -> Bool {
+        !(environment["OMLX_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private static func canProvision(_ root: [String: Any], auth: [String: Any]) -> Bool {
+        if let configuredHost = (root["server"] as? [String: Any])?["host"] as? String,
            !configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !isLoopbackHost(configuredHost) {
-            return false
-        }
-        guard let existing = root["auth"] else { return true }
-        guard let auth = existing as? [String: Any] else { return false }
-        if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return false
-        }
-        if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
-            return false
-        }
+           !isLoopbackHost(configuredHost) { return false }
+        if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty { return false }
         return true
     }
 
-    /// Keeps automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.
-    /// Revokes any Alloy-managed bypass before non-loopback or keyed launches.
+    static func canEnableLoopbackAdminAuth(basePath: String, host: String, environment: [String: String]) -> Bool {
+        guard isLoopbackHost(host), !hasEnvKey(environment),
+              let root = try? readSettings(URL(fileURLWithPath: basePath).appendingPathComponent("settings.json"))
+        else { return false }
+        let auth = root["auth"] as? [String: Any] ?? [:]
+        let key = auth["api_key"] as? String ?? ""
+        return canProvision(root, auth: auth)
+            && (key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || key.hasPrefix(alloyKeyPrefix))
+    }
+
+    private static func narrowWildcardCORS(_ root: inout [String: Any], provisioning: Bool) -> Bool {
+        if root["server"] == nil || root["server"] is NSNull {
+            guard provisioning else { return false }
+            root["server"] = ["cors_origins": [String]()]
+            return true
+        }
+        guard var server = root["server"] as? [String: Any],
+              (server["cors_origins"] as? [String]) == ["*"] || (provisioning && server["cors_origins"] == nil)
+        else { return false }
+        server["cors_origins"] = [String]()
+        root["server"] = server
+        return true
+    }
+
+    private static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private static func writeSettings(_ root: [String: Any], to url: URL) throws {
+        var data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        data.append(0x0A)
+        let template = url.deletingLastPathComponent().appendingPathComponent(".alloy-settings-XXXXXX").path
+        var tmpPath = Array(template.utf8CString)
+        let fd = mkstemp(&tmpPath)
+        guard fd >= 0 else { throw posixError() }
+        let path = tmpPath.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        defer { _ = unlink(path) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard fchmod(fd, 0o600) == 0 else { throw posixError() }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(path, url.path) == 0 else { throw posixError() }
+    }
+
     @discardableResult
-    static func ensureLoopbackAdminAuthIfUnconfigured(basePath: String, host: String, environment: [String: String]) -> Bool {
+    static func ensureLoopbackAdminAuthIfUnconfigured(basePath: String, host: String, environment: [String: String]) -> String? {
+        try? prepareLoopbackAdminAuth(basePath: basePath, host: host, environment: environment)
+    }
+
+    fileprivate static func prepareLoopbackAdminAuth(basePath: String, host: String, environment: [String: String]) throws -> String? {
         let fm = FileManager.default
         let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
         let settingsURL = baseURL.appendingPathComponent("settings.json")
         let markerURL = baseURL.appendingPathComponent(autoLoopbackAuthMarker)
-
-        var root: [String: Any] = [:]
-        if fm.fileExists(atPath: settingsURL.path) {
-            guard let data = try? Data(contentsOf: settingsURL),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return false
-            }
-            root = obj
+        let localUnkeyed = isLoopbackHost(host) && !hasEnvKey(environment)
+        if !fm.fileExists(atPath: baseURL.path) {
+            guard localUnkeyed else { return nil }
+            try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
         }
-        if let existingAuth = root["auth"], !(existingAuth is [String: Any]) {
-            return false
-        }
-        var auth = (root["auth"] as? [String: Any]) ?? [:]
-        let hasEnvKey = !(environment["OMLX_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let hasNonLoopbackCfg: Bool = {
-            guard let serverCfg = root["server"] as? [String: Any],
-                  let configuredHost = serverCfg["host"] as? String,
-                  !configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-            return !isLoopbackHost(configuredHost)
-        }()
-        let hasPersistedKeys: Bool = {
-            if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return true
-            }
-            if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
-                return true
-            }
-            return false
-        }()
 
-        if !isLoopbackHost(host) || hasEnvKey || hasNonLoopbackCfg || hasPersistedKeys {
-            guard fm.fileExists(atPath: markerURL.path) else { return false }
-            if (auth["skip_api_key_verification"] as? Bool) == true {
+        // The CLI holds the same directory lock while it reads and provisions settings.
+        let fd = open(baseURL.path, O_RDONLY)
+        guard fd >= 0 else { throw posixError() }
+        defer { _ = close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw posixError() }
+
+        let legacyBypass = fm.fileExists(atPath: markerURL.path)
+        var root: [String: Any]
+        do {
+            root = try readSettings(settingsURL)
+        } catch {
+            if legacyBypass { throw error }
+            return nil
+        }
+        var auth = root["auth"] as? [String: Any] ?? [:]
+        var key: String?
+        var changed = false
+        if legacyBypass && (auth["skip_api_key_verification"] as? Bool) != false {
+            auth["skip_api_key_verification"] = false
+            changed = true
+        }
+        if localUnkeyed && canProvision(root, auth: auth) {
+            let apiKey = auth["api_key"] as? String ?? ""
+            if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let newKey = generateAlloyAPIKey()
+                key = newKey
+                auth["api_key"] = newKey
                 auth["skip_api_key_verification"] = false
-                root["auth"] = auth
-                if let encoded = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
-                    var out = encoded
-                    out.append(0x0A)
-                    try? out.write(to: settingsURL, options: .atomic)
+                auth["allow_unauthenticated_inference"] = false
+                _ = narrowWildcardCORS(&root, provisioning: true)
+                changed = true
+            } else if apiKey.hasPrefix(alloyKeyPrefix) {
+                key = apiKey
+                changed = narrowWildcardCORS(&root, provisioning: false) || changed
+                if (auth["skip_api_key_verification"] as? Bool) == true {
+                    auth["skip_api_key_verification"] = false
+                    changed = true
                 }
             }
-            try? fm.removeItem(at: markerURL)
-            return false
         }
-
-        if (auth["skip_api_key_verification"] as? Bool) == true {
-            return false
+        if changed {
+            root["auth"] = auth
+            try writeSettings(root, to: settingsURL)
+        } else if key != nil {
+            let attrs = try fm.attributesOfItem(atPath: settingsURL.path)
+            if (attrs[.posixPermissions] as? Int) != 0o600, chmod(settingsURL.path, 0o600) != 0 {
+                throw posixError()
+            }
         }
-        auth["skip_api_key_verification"] = true
-        root["auth"] = auth
-        do {
-            try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
-            let encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-            var out = encoded
-            out.append(0x0A)
-            try out.write(to: settingsURL, options: .atomic)
-            try Data("managed-by-alloy\n".utf8).write(to: markerURL, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        if legacyBypass { try fm.removeItem(at: markerURL) }
+        return key
     }
 
     @discardableResult
-    func ensureLoopbackAdminAuthIfUnconfigured() -> Bool {
+    func ensureLoopbackAdminAuthIfUnconfigured() -> String? {
         Self.ensureLoopbackAdminAuthIfUnconfigured(basePath: basePath, host: host, environment: environment)
     }
 }
@@ -182,11 +242,11 @@ actor ServerSupervisor {
     private var lastConfig: LaunchConfig?
     private let onOutput: @Sendable (String, Bool) -> Void
     private let onExit: @Sendable (SupervisorExit) -> Void
-    private let onSpawn: @Sendable (Int32) -> Void
+    private let onSpawn: @Sendable (Int32, String?) -> Void
 
     init(onOutput: @escaping @Sendable (String, Bool) -> Void,
          onExit: @escaping @Sendable (SupervisorExit) -> Void,
-         onSpawn: @escaping @Sendable (Int32) -> Void) {
+         onSpawn: @escaping @Sendable (Int32, String?) -> Void) {
         self.onOutput = onOutput
         self.onExit = onExit
         self.onSpawn = onSpawn
@@ -231,9 +291,9 @@ actor ServerSupervisor {
         guard FileManager.default.isExecutableFile(atPath: config.omlxBin) else {
             throw OMLXError.invalidResponse("oMLX binary not found at \(config.omlxBin). Run `alloy setup --no-download` first.")
         }
-        if config.ensureLoopbackAdminAuthIfUnconfigured() {
-            onOutput("[alloy] enabled loopback admin access in \(config.basePath)/settings.json (no API key configured)\n", false)
-        }
+        let managedKey = try LaunchConfig.prepareLoopbackAdminAuth(
+            basePath: config.basePath, host: config.host, environment: config.environment
+        )
         launchGeneration &+= 1
         let gen = launchGeneration
         let p = Process()
@@ -265,7 +325,7 @@ actor ServerSupervisor {
         lastConfig = config
         stopping = false
         restarting = false
-        onSpawn(p.processIdentifier)
+        onSpawn(p.processIdentifier, managedKey)
         onOutput("[alloy] spawned omlx serve (pid \(p.processIdentifier)) · :\(config.port) · guard \(config.guardString) GB · hot \(config.hotCacheMaxSize) / ssd \(config.ssdCacheMaxSize)\n", false)
         return p.processIdentifier
     }

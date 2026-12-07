@@ -19,18 +19,18 @@ struct ServeView: View {
                     let isAuth401 = error.contains("401") || error.localizedCaseInsensitiveContains("Admin authentication required")
                     let canEnableLocal = isAuth401 && app.canEnableLoopbackAdminAuth
                     let displayMessage: String = if canEnableLocal {
-                        "oMLX is running on \(app.settings.host) with no API key configured and admin verification still on. Enable local loopback access in ~/.omlx/settings.json and restart oMLX, or enter an API key in Settings."
+                        "Alloy can configure a local API key and restart oMLX if needed."
                     } else if isAuth401 {
                         "oMLX rejected admin access (HTTP 401). Add your oMLX API key in Settings → Connection (⌘,), then retry.\n\n\(error)"
                     } else {
                         error
                     }
                     EmptyState(symbol: isAuth401 ? "lock.shield" : "exclamationmark.triangle",
-                               title: isAuth401 ? "oMLX requires admin authentication" : "Couldn't load model library",
+                               title: isAuth401 ? "oMLX requires an API key" : "Couldn't load model library",
                                message: displayMessage) {
                         HStack(spacing: Space.s) {
                             if canEnableLocal {
-                                Button(retryingLibraryScan ? "Enabling & Restarting…" : "Enable Local Access & Restart") {
+                                Button(retryingLibraryScan ? "Configuring Local Key…" : "Configure Local Key & Restart") {
                                     retryingLibraryScan = true
                                     Task {
                                         defer { retryingLibraryScan = false }

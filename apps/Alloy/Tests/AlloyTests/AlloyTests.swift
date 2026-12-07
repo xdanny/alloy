@@ -17,9 +17,24 @@ struct AlloyTests {
         }
     }
 
+    @Test("Managed keys are available to IPv6 loopback but stay local when switching hosts")
+    func managedConnectionKeyStaysLocal() async throws {
+        let settings = StudioSettings(defaults: nil, usesKeychain: false)
+        settings.host = "::1"
+        settings.apiKey = "alloy_test"
+        let client = OMLXClient(baseURL: settings.rootURL, apiKey: settings.connectionAPIKey)
+        #expect(await client.isLocalHost)
+        let request = await client.makeRequest("GET", "/admin/api/models")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer alloy_test")
+        settings.host = "192.0.2.1"
+        #expect(settings.connectionAPIKey == nil)
+        settings.apiKey = "user-supplied"
+        #expect(settings.connectionAPIKey == "user-supplied")
+    }
+
     @Test("Applying connection settings increments the endpoint generation")
     func endpointGenerationIncrements() {
-        let app = AppModel()
+        let app = AppModel(settings: StudioSettings(defaults: nil, usesKeychain: false))
         #expect(app.endpointGeneration == 0)
         app.applyConnectionSettings()
         #expect(app.endpointGeneration == 1)
@@ -29,7 +44,7 @@ struct AlloyTests {
 
     @Test("Opening Diagnostics for a startup failure selects Cache & Logs")
     func openDiagnosticsOnLogs() {
-        let app = AppModel()
+        let app = AppModel(settings: StudioSettings(defaults: nil, usesKeychain: false))
         app.openDiagnostics(tab: "logs")
         #expect(app.diagnosticsInitialTab == "logs")
         #expect(app.showDiagnostics)
@@ -439,12 +454,15 @@ struct AlloyTests {
     func catalogDriftAndT3BridgeDecoding() {
         let drift = CatalogDrift(json: .object([
             "has_drift": .bool(true),
+            "auth_drift": .bool(true),
             "added": .array([.string("new-model")]),
             "removed": .array([.string("old-1"), .string("old-2")]),
             "updated": .array([]),
         ]))
         #expect(drift.hasDrift)
-        #expect(drift.shortSummary == "+1 / -2")
+        #expect(drift.authDrift)
+        #expect(drift.shortSummary == "+1 / -2 / API key updated")
+        #expect(!CatalogDrift(json: .object([:])).authDrift)
 
         let inst = T3ProviderInstance(json: .object([
             "id": .string("pi"),
@@ -569,7 +587,7 @@ struct AlloyTests {
         #expect(ModelEntry.pythonFiles(in: tmp.appendingPathComponent("missing").path) == [])
     }
 
-    @Test("LaunchConfig enables loopback admin auth only when unconfigured on localhost")
+    @Test("LaunchConfig provisions private loopback keys and revokes legacy bypasses")
     func loopbackAdminAuthBootstrapping() throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alloy-auth-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -583,51 +601,83 @@ struct AlloyTests {
             )
         }
 
-        // Non-loopback host never modifies settings.json
-        #expect(!makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured())
         let settingsURL = tmp.appendingPathComponent("settings.json")
+        let markerURL = tmp.appendingPathComponent(".alloy-auto-loopback-auth")
+        #expect(makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured() == nil)
+        #expect(makeConfig(env: ["OMLX_API_KEY": "secret"]).ensureLoopbackAdminAuthIfUnconfigured() == nil)
         #expect(!FileManager.default.fileExists(atPath: settingsURL.path))
 
-        // OMLX_API_KEY env var never bypasses auth
-        #expect(!makeConfig(env: ["OMLX_API_KEY": "secret"]).ensureLoopbackAdminAuthIfUnconfigured())
-        #expect(!FileManager.default.fileExists(atPath: settingsURL.path))
+        let generated = LaunchConfig.generateAlloyAPIKey()
+        #expect(generated.range(of: #"^alloy_[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil)
+        let base64 = generated.dropFirst(LaunchConfig.alloyKeyPrefix.count)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        #expect(Data(base64Encoded: base64 + "=")?.count == 32)
+        #expect(generated != LaunchConfig.generateAlloyAPIKey())
 
-        // Existing explicit api_key is never touched
-        let keyed = #"{"auth":{"api_key":"real-key","skip_api_key_verification":false},"server":{"port":8000}}"#
-        try Data(keyed.utf8).write(to: settingsURL)
-        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let fresh = tmp.appendingPathComponent("fresh", isDirectory: true)
+        let freshKey = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(basePath: fresh.path, host: "localhost", environment: [:])
+        #expect(freshKey?.hasPrefix(LaunchConfig.alloyKeyPrefix) == true)
+        let freshData = try Data(contentsOf: fresh.appendingPathComponent("settings.json"))
+        let freshSettings = try JSONSerialization.jsonObject(with: freshData) as? [String: Any]
+        #expect(((freshSettings?["server"] as? [String: Any])?["cors_origins"] as? [String]) == [])
 
-        // Persisted non-loopback server.host in settings.json must never disable auth even when caller passes 127.0.0.1
-        let nonLoopbackCfg = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"host":"0.0.0.0","port":8000}}"#
-        try Data(nonLoopbackCfg.utf8).write(to: settingsURL)
-        #expect(!makeConfig(host: "127.0.0.1").ensureLoopbackAdminAuthIfUnconfigured())
-
-        // Fresh unconfigured loopback settings.json gets skip_api_key_verification=true while preserving sibling keys
-        let fresh = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"port":8000}}"#
-        try Data(fresh.utf8).write(to: settingsURL)
-        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let legacy = #"{"auth":{"api_key":null,"skip_api_key_verification":true},"server":{"port":8000,"cors_origins":["*"]}}"#
+        try Data(legacy.utf8).write(to: settingsURL)
+        try Data().write(to: markerURL)
+        let key = try #require(makeConfig(host: "::1").ensureLoopbackAdminAuthIfUnconfigured())
+        #expect(key.hasPrefix(LaunchConfig.alloyKeyPrefix))
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
         let updated = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
         let auth = updated?["auth"] as? [String: Any]
         let server = updated?["server"] as? [String: Any]
-        #expect((auth?["skip_api_key_verification"] as? Bool) == true)
+        #expect((auth?["api_key"] as? String) == key)
+        #expect((auth?["skip_api_key_verification"] as? Bool) == false)
+        #expect((auth?["allow_unauthenticated_inference"] as? Bool) == false)
         #expect((server?["port"] as? Int) == 8000)
-        // Restart recovery stays eligible even when skip_api_key_verification is already persisted on disk
+        #expect((server?["cors_origins"] as? [String]) == [])
+        let attrs = try FileManager.default.attributesOfItem(atPath: settingsURL.path)
+        #expect((attrs[.posixPermissions] as? Int) == 0o600)
         #expect(LaunchConfig.canEnableLoopbackAdminAuth(basePath: tmp.path, host: "127.0.0.1", environment: [:]))
-        // Idempotent second write call
-        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured() == key)
+        #expect(LaunchConfig.readAlloyManagedAPIKey(basePath: tmp.path, host: "localhost") == key)
+        #expect(LaunchConfig.readAlloyManagedAPIKey(basePath: tmp.path, host: "192.0.2.1") == nil)
 
-        // Subsequent non-loopback launch revokes the Alloy-managed bypass so network clients never get unauthenticated access
-        #expect(!makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured())
-        let revoked = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
-        #expect(((revoked?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+        let custom = #"{"auth":{"api_key":"alloy_existing","skip_api_key_verification":true},"server":{"cors_origins":["https://example.test"]}}"#
+        try Data(custom.utf8).write(to: settingsURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: settingsURL.path)
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured() == "alloy_existing")
+        let preserved = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        #expect(((preserved?["server"] as? [String: Any])?["cors_origins"] as? [String]) == ["https://example.test"])
+        #expect(((preserved?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: settingsURL.path)
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured() == "alloy_existing")
+        let hardened = try FileManager.default.attributesOfItem(atPath: settingsURL.path)
+        #expect((hardened[.posixPermissions] as? Int) == 0o600)
 
-        // Adding a persisted API key after Alloy enabled loopback bypass also revokes the bypass on the next launch
-        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
-        let withNewKey = #"{"auth":{"api_key":"added-later","skip_api_key_verification":true},"server":{"port":8000}}"#
-        try Data(withNewKey.utf8).write(to: settingsURL)
-        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
-        let revokedKeyed = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
-        #expect(((revokedKeyed?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+        let keyed = #"{"auth":{"api_key":"user-key","skip_api_key_verification":true}}"#
+        let nonLoopback = #"{"auth":{"skip_api_key_verification":true},"server":{"host":"0.0.0.0"}}"#
+        let subKey = #"{"auth":{"sub_keys":[{"key":"other"}],"skip_api_key_verification":true}}"#
+        for (contents, config, expectedKey) in [
+            (keyed, makeConfig(), "user-key" as String?),
+            (legacy, makeConfig(host: "0.0.0.0"), nil),
+            (legacy, makeConfig(env: ["OMLX_API_KEY": "explicit"]), nil),
+            (nonLoopback, makeConfig(), nil),
+            (subKey, makeConfig(), nil),
+        ] {
+            try Data(contents.utf8).write(to: settingsURL)
+            try Data().write(to: markerURL)
+            #expect(!LaunchConfig.canEnableLoopbackAdminAuth(
+                basePath: tmp.path, host: config.host, environment: config.environment
+            ))
+            #expect(config.ensureLoopbackAdminAuthIfUnconfigured() == nil)
+            #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+            let revoked = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+            let auth = revoked?["auth"] as? [String: Any]
+            #expect((auth?["skip_api_key_verification"] as? Bool) == false)
+            #expect((auth?["api_key"] as? String) == expectedKey)
+            #expect(LaunchConfig.readAlloyManagedAPIKey(basePath: tmp.path, host: "127.0.0.1") == nil)
+        }
 
         // Parsing NUL-delimited argv (preserving spaces in --base-path and --model-dir)
         let spacedArgv = ["/opt/homebrew/bin/omlx", "serve", "--base-path", "/tmp/Application Support/oMLX", "--model-dir=/tmp/My Models", "--port", "8000"]

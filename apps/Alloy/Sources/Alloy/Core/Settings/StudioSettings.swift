@@ -39,68 +39,81 @@ nonisolated enum ServerProfile: String, CaseIterable, Identifiable, Sendable, Co
 /// User preferences persisted to UserDefaults (API key lives in the Keychain, see `Keychain`).
 @Observable
 final class StudioSettings {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults?
+    private let usesKeychain: Bool
 
-    var repoPath: String { didSet { defaults.set(repoPath, forKey: "repoPath") } }
-    var host: String { didSet { defaults.set(host, forKey: "host") } }
+    var repoPath: String { didSet { defaults?.set(repoPath, forKey: "repoPath") } }
+    var host: String { didSet { defaults?.set(host, forKey: "host") } }
     var port: Int {
         didSet {
             let clamped = StudioSettings.clampPort(port)
             if port != clamped { port = clamped; return }
-            defaults.set(port, forKey: "port")
+            defaults?.set(port, forKey: "port")
         }
     }
-    var terminal: TerminalApp { didSet { defaults.set(terminal.rawValue, forKey: "terminal") } }
-    var projectDirectory: String { didSet { defaults.set(projectDirectory, forKey: "projectDirectory") } }
-    var serverProfile: ServerProfile { didSet { defaults.set(serverProfile.rawValue, forKey: "serverProfile") } }
+    var terminal: TerminalApp { didSet { defaults?.set(terminal.rawValue, forKey: "terminal") } }
+    var projectDirectory: String { didSet { defaults?.set(projectDirectory, forKey: "projectDirectory") } }
+    var serverProfile: ServerProfile { didSet { defaults?.set(serverProfile.rawValue, forKey: "serverProfile") } }
     /// Optional custom memory guard in GB; nil = hardware-proportional Auto (~75% of physical RAM).
-    var customGuardGB: Double? { didSet { defaults.set(customGuardGB, forKey: "customGuardGB") } }
-    var ramBudgetGB: Double { didSet { defaults.set(ramBudgetGB, forKey: "ramBudgetGB") } }
-    var autoSaveSpeedChecks: Bool { didSet { defaults.set(autoSaveSpeedChecks, forKey: "autoSaveSpeedChecks") } }
-    var autoSyncHarnesses: Bool { didSet { defaults.set(autoSyncHarnesses, forKey: "autoSyncHarnesses") } }
-    var confirmBeforeRestart: Bool { didSet { defaults.set(confirmBeforeRestart, forKey: "confirmBeforeRestart") } }
-    var showLogOnFailure: Bool { didSet { defaults.set(showLogOnFailure, forKey: "showLogOnFailure") } }
+    var customGuardGB: Double? { didSet { defaults?.set(customGuardGB, forKey: "customGuardGB") } }
+    var ramBudgetGB: Double { didSet { defaults?.set(ramBudgetGB, forKey: "ramBudgetGB") } }
+    var autoSaveSpeedChecks: Bool { didSet { defaults?.set(autoSaveSpeedChecks, forKey: "autoSaveSpeedChecks") } }
+    var autoSyncHarnesses: Bool { didSet { defaults?.set(autoSyncHarnesses, forKey: "autoSyncHarnesses") } }
+    var confirmBeforeRestart: Bool { didSet { defaults?.set(confirmBeforeRestart, forKey: "confirmBeforeRestart") } }
+    var showLogOnFailure: Bool { didSet { defaults?.set(showLogOnFailure, forKey: "showLogOnFailure") } }
     var apiKey: String? {
-        didSet { Keychain.write(apiKey) }
+        didSet { if usesKeychain { Keychain.write(apiKey) } }
     }
 
-    init() {
-        let savedRepo = defaults.string(forKey: "repoPath")
+    init(defaults: UserDefaults? = .standard, usesKeychain: Bool = true) {
+        self.defaults = defaults
+        self.usesKeychain = usesKeychain
+        let savedRepo = defaults?.string(forKey: "repoPath")
         if let savedRepo,
            StudioSettings.isProtectedFolder(savedRepo),
            let bundled = StudioSettings.bundledRuntimePath(),
            !StudioSettings.isProtectedFolder(bundled),
            StudioSettings.isValidRepo(bundled) {
             repoPath = bundled
-            defaults.set(bundled, forKey: "repoPath")
+            defaults?.set(bundled, forKey: "repoPath")
         } else if let savedRepo, StudioSettings.isValidRepo(savedRepo) {
             repoPath = savedRepo
         } else {
             repoPath = StudioSettings.detectRepoPath()
         }
-        host = defaults.string(forKey: "host") ?? "127.0.0.1"
-        let storedPort = defaults.integer(forKey: "port")
+        host = defaults?.string(forKey: "host") ?? "127.0.0.1"
+        let storedPort = defaults?.integer(forKey: "port") ?? 0
         port = StudioSettings.clampPort(storedPort == 0 ? 8000 : storedPort)
-        terminal = TerminalApp(rawValue: defaults.string(forKey: "terminal") ?? "") ?? .terminal
-        projectDirectory = defaults.string(forKey: "projectDirectory") ?? NSHomeDirectory()
+        terminal = TerminalApp(rawValue: defaults?.string(forKey: "terminal") ?? "") ?? .terminal
+        projectDirectory = defaults?.string(forKey: "projectDirectory") ?? NSHomeDirectory()
         let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
         let detectedProfile: ServerProfile = physicalGB <= 42.0 ? .codex36 : .codex64
-        serverProfile = ServerProfile(rawValue: defaults.string(forKey: "serverProfile") ?? "") ?? detectedProfile
-        customGuardGB = defaults.object(forKey: "customGuardGB") as? Double
+        serverProfile = ServerProfile(rawValue: defaults?.string(forKey: "serverProfile") ?? "") ?? detectedProfile
+        customGuardGB = defaults?.object(forKey: "customGuardGB") as? Double
         let autoGuard = StudioSettings.autoMemoryGuardGB(forPhysicalGB: physicalGB)
-        let budget = defaults.double(forKey: "ramBudgetGB")
+        let budget = defaults?.double(forKey: "ramBudgetGB") ?? 0
         ramBudgetGB = budget == 0 ? autoGuard : budget
-        autoSaveSpeedChecks = defaults.object(forKey: "autoSaveSpeedChecks") as? Bool ?? true
-        autoSyncHarnesses = defaults.object(forKey: "autoSyncHarnesses") as? Bool ?? true
-        confirmBeforeRestart = defaults.object(forKey: "confirmBeforeRestart") as? Bool ?? true
-        showLogOnFailure = defaults.object(forKey: "showLogOnFailure") as? Bool ?? true
-        apiKey = Keychain.read()
+        autoSaveSpeedChecks = defaults?.object(forKey: "autoSaveSpeedChecks") as? Bool ?? true
+        autoSyncHarnesses = defaults?.object(forKey: "autoSyncHarnesses") as? Bool ?? true
+        confirmBeforeRestart = defaults?.object(forKey: "confirmBeforeRestart") as? Bool ?? true
+        showLogOnFailure = defaults?.object(forKey: "showLogOnFailure") as? Bool ?? true
+        apiKey = usesKeychain ? Keychain.read() : nil
     }
 
-    var rootURL: URL { URL(string: "http://\(host):\(port)") ?? URL(string: "http://127.0.0.1:8000")! }
-    var openAIBase: String { "http://\(host):\(port)/v1" }
-    var anthropicBase: String { "http://\(host):\(port)" }
-    var hostPort: String { "\(host):\(port)" }
+    var rootURL: URL { URL(string: "http://\(hostPort)") ?? URL(string: "http://127.0.0.1:8000")! }
+    var openAIBase: String { "http://\(hostPort)/v1" }
+    var anthropicBase: String { "http://\(hostPort)" }
+    var hostPort: String {
+        let address = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(address):\(port)"
+    }
+
+    var connectionAPIKey: String? {
+        if apiKey?.hasPrefix(LaunchConfig.alloyKeyPrefix) == true && !LaunchConfig.isLoopbackHost(host) {
+            return nil
+        }
+        return apiKey
+    }
 
     var physicalMemoryGB: Double { Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0 }
     var autoMemoryGuardGB: Double { StudioSettings.autoMemoryGuardGB(forPhysicalGB: physicalMemoryGB) }

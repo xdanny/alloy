@@ -22,7 +22,14 @@ nonisolated enum BridgeRunner {
         }
         var env = await ShellEnvironment.shared.environment()
         env["PYTHONPATH"] = repo
-        if let key = Keychain.read() { env["OMLX_API_KEY"] = key }
+        let baseURL = args.firstIndex(of: "--base-url").flatMap { args.dropFirst($0 + 1).first }
+            ?? env["OMLX_BASE_URL"] ?? "http://127.0.0.1"
+        if let key = Keychain.read() {
+            let isLoopback = LaunchConfig.isLoopbackHost(URL(string: baseURL)?.host() ?? "")
+            if !key.hasPrefix(LaunchConfig.alloyKeyPrefix) || isLoopback {
+                env["OMLX_API_KEY"] = key
+            }
+        }
         let result = await ProcessRunner.run(exe, argv, environment: env, cwd: repo, timeout: timeout)
         if result.timedOut {
             throw BridgeError(code: "timeout", message: "Bridge call timed out after \(Int(timeout)) s: studio \(args.first ?? "")", hint: "")

@@ -1,3 +1,5 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -5,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from alloy import studio
+from alloy import cli, studio
 
 
 class ConfigurationPreviewTests(unittest.TestCase):
@@ -18,6 +20,8 @@ class ConfigurationPreviewTests(unittest.TestCase):
             settings.write_text(original)
             env = {
                 "PI_CODING_AGENT_DIR": str(root / "pi"),
+                "OMLX_BASE_PATH": str(root / "omlx"),
+                "OMLX_API_KEY": "",
                 "T3_SETTINGS_PATH": str(settings),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
@@ -54,47 +58,84 @@ class ConfigurationPreviewTests(unittest.TestCase):
                     studio.configure_client(manifest, expected_hash=preview["preview_hash"], **options)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_ensure_loopback_admin_auth_guards_non_loopback_and_existing_keys(self) -> None:
-        from alloy import cli
-
+    def test_provisions_one_random_private_key_for_concurrent_local_starts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            settings_path = Path(tmp) / "settings.json"
-            # Non-loopback or env API key must never modify settings.json
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "0.0.0.0", {}))
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {"OMLX_API_KEY": "secret"}))
-            self.assertFalse(settings_path.exists())
+            root = Path(tmp)
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"server": {"port": 8000, "cors_origins": ["*"]}}))
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                keys = list(pool.map(lambda host: cli._ensure_loopback_admin_auth(tmp, host, {}),
+                                     ("localhost", "127.0.0.1", "::1", "localhost")))
+            key = keys[0]
+            self.assertRegex(key, r"^alloy_[A-Za-z0-9_-]{43}$")
+            self.assertEqual(len(base64.urlsafe_b64decode(key.removeprefix("alloy_") + "=")), 32)
+            self.assertEqual(keys, [key] * 4)
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            data = json.loads(settings.read_text())
+            self.assertEqual(data["server"], {"port": 8000, "cors_origins": []})
+            self.assertEqual(data["auth"], {
+                "api_key": key, "skip_api_key_verification": False, "allow_unauthenticated_inference": False,
+            })
 
-            # Existing API key must stay untouched
-            settings_path.write_text(json.dumps({"auth": {"api_key": "real-key", "skip_api_key_verification": False}}))
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            fresh = root / "fresh"
+            self.assertNotEqual(cli._ensure_loopback_admin_auth(str(fresh), "localhost", {}), key)
+            self.assertEqual(json.loads((fresh / "settings.json").read_text())["server"]["cors_origins"], [])
 
-            # Non-loopback server.host persisted in settings.json must never disable auth
-            settings_path.write_text(
-                json.dumps({"auth": {"api_key": None, "skip_api_key_verification": False}, "server": {"host": "0.0.0.0"}})
-            )
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            custom = ["https://example.test"]
+            data["server"]["cors_origins"] = custom
+            settings.write_text(json.dumps(data))
+            settings.chmod(0o644)
+            self.assertEqual(cli._ensure_loopback_admin_auth(tmp, "localhost", {}), key)
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(settings.read_text())["server"]["cors_origins"], custom)
 
-            # Unconfigured loopback settings.json enables skip_api_key_verification while preserving sibling keys
-            settings_path.write_text(
-                json.dumps({"auth": {"api_key": None, "skip_api_key_verification": False}, "server": {"port": 8000}})
-            )
-            self.assertTrue(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
-            updated = json.loads(settings_path.read_text(encoding="utf-8"))
-            self.assertTrue(updated["auth"]["skip_api_key_verification"])
-            self.assertEqual(updated["server"]["port"], 8000)
-            # Second call is idempotent
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+    def test_legacy_marker_is_revoked_for_every_auth_branch(self) -> None:
+        cases = (
+            ("localhost", {}, {}, {}, True),
+            ("0.0.0.0", {}, {}, {}, False),
+            ("localhost", {"OMLX_API_KEY": "explicit"}, {}, {}, False),
+            ("localhost", {}, {}, {"host": "0.0.0.0"}, False),
+            ("localhost", {}, {"api_key": "user-key"}, {}, False),
+            ("localhost", {}, {"sub_keys": [{"key": "other"}]}, {}, False),
+        )
+        for host, env, auth, server, provisions in cases:
+            with self.subTest(host=host, env=env, auth=auth, server=server), tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                marker = Path(tmp) / ".alloy-auto-loopback-auth"
+                auth = {"skip_api_key_verification": True} | auth
+                settings.write_text(json.dumps({"auth": auth, "server": server}))
+                marker.touch()
+                key = cli._ensure_loopback_admin_auth(tmp, host, env)
+                self.assertEqual(key is not None, provisions)
+                self.assertFalse(marker.exists())
+                data = json.loads(settings.read_text())
+                self.assertIs(data["auth"]["skip_api_key_verification"], False)
+                if provisions:
+                    self.assertEqual(data["auth"]["api_key"], key)
+                    self.assertEqual(data["server"]["cors_origins"], [])
+                else:
+                    self.assertEqual(data["auth"], auth | {"skip_api_key_verification": False})
 
-            # Subsequent non-loopback launch revokes the Alloy-managed bypass
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "0.0.0.0", {}))
-            revoked = json.loads(settings_path.read_text(encoding="utf-8"))
-            self.assertFalse(revoked["auth"]["skip_api_key_verification"])
+    def test_existing_managed_key_hardens_without_legacy_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            settings.write_text(json.dumps({
+                "auth": {"api_key": "alloy_existing", "skip_api_key_verification": True},
+                "server": {"cors_origins": ["*"]},
+            }))
+            self.assertEqual(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}), "alloy_existing")
+            data = json.loads(settings.read_text())
+            self.assertIs(data["auth"]["skip_api_key_verification"], False)
+            self.assertEqual(data["server"]["cors_origins"], [])
 
-            # Adding a persisted API key after Alloy enabled bypass also revokes it on next loopback launch
-            self.assertTrue(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
-            settings_path.write_text(
-                json.dumps({"auth": {"api_key": "added-later", "skip_api_key_verification": True}})
-            )
-            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
-            revoked_keyed = json.loads(settings_path.read_text(encoding="utf-8"))
-            self.assertFalse(revoked_keyed["auth"]["skip_api_key_verification"])
+    def test_resolve_local_api_key_honors_env_and_loopback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "settings.json").write_text(json.dumps({"auth": {"api_key": "alloy_test"}}))
+            env = {"OMLX_BASE_PATH": tmp}
+            for url in ("http://127.0.0.1:8000", "http://localhost/v1", "http://[::1]:8000"):
+                self.assertEqual(cli.resolve_local_api_key(url, env=env), "alloy_test")
+            for url in ("https://example.invalid", "http://localhost@example.invalid", "http://[bad", "localhost"):
+                self.assertIsNone(cli.resolve_local_api_key(url, base_path=tmp, env={}))
+            self.assertEqual(cli.resolve_local_api_key("http://localhost", base_path=tmp, env={}), "alloy_test")
+            self.assertEqual(cli.resolve_local_api_key("http://localhost", env=env | {"OMLX_API_KEY": "override"}), "override")
+            self.assertEqual(cli.resolve_local_api_key("https://example.invalid", env={"OMLX_API_KEY": "explicit"}), "explicit")

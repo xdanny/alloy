@@ -135,10 +135,14 @@ class CoreSuiteTests(unittest.TestCase):
             fake_omlx = Path(tmp) / "omlx"
             fake_omlx.write_text("#!/bin/sh\n")
             fake_omlx.chmod(0o755)
-            with patch.dict(cli.os.environ, {"OMLX_BIN": str(fake_omlx)}, clear=False), \
+            env = {"OMLX_BIN": str(fake_omlx), "OMLX_BASE_PATH": tmp, "OMLX_API_KEY": ""}
+            with patch.dict(cli.os.environ, env), \
                  patch.object(cli.os, "execvpe") as exec_mock, \
                  patch.object(cli.socket, "create_connection", side_effect=ConnectionRefusedError):
                 cli.main(["serve", "--port", "8123", "--memory-guard-gb", "40"])
+            settings = json.loads((Path(tmp) / "settings.json").read_text())
+            self.assertTrue(settings["auth"]["api_key"].startswith("alloy_"))
+            self.assertFalse(settings["auth"]["skip_api_key_verification"])
             exec_cmd = exec_mock.call_args.args[1]
             self.assertEqual(exec_cmd[0], str(fake_omlx))
             self.assertEqual(exec_cmd[1], "serve")
