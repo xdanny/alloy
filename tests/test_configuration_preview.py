@@ -84,3 +84,8 @@ class ConfigurationPreviewTests(unittest.TestCase):
             self.assertEqual(updated["server"]["port"], 8000)
             # Second call is idempotent
             self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+
+            # Subsequent non-loopback launch revokes the Alloy-managed bypass
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "0.0.0.0", {}))
+            revoked = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertFalse(revoked["auth"]["skip_api_key_verification"])

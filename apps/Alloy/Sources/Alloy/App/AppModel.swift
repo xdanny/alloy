@@ -528,10 +528,18 @@ final class AppModel {
         }
     }
 
+    private var defaultLocalBasePath: String {
+        if let raw = ProcessInfo.processInfo.environment["OMLX_BASE_PATH"],
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (raw as NSString).expandingTildeInPath
+        }
+        return "\(NSHomeDirectory())/.omlx"
+    }
+
     var canEnableLoopbackAdminAuth: Bool {
         guard (settings.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return LaunchConfig.canEnableLoopbackAdminAuth(
-            basePath: "\(NSHomeDirectory())/.omlx",
+            basePath: defaultLocalBasePath,
             host: settings.host,
             environment: ProcessInfo.processInfo.environment
         )
@@ -539,17 +547,38 @@ final class AppModel {
 
     func enableLoopbackAdminAuthAndRestart() async {
         let generation = endpointGeneration
-        let basePath = "\(NSHomeDirectory())/.omlx"
         let host = settings.host
         let env = await ShellEnvironment.shared.environment()
         guard generation == endpointGeneration else { return }
-        _ = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(basePath: basePath, host: host, environment: env)
+
+        let connectedPID: Int32?
+        let resolvedBasePath: String
+        if let childPID = telemetry.childPID {
+            connectedPID = childPID
+            resolvedBasePath = await supervisor.config?.basePath
+                ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+        } else {
+            connectedPID = (try? await client.health())?.pid
+            guard generation == endpointGeneration else { return }
+            let procPath: String? = if let pid = connectedPID {
+                await Task.detached { ServerSupervisor.processBasePath(pid: pid) }.value
+            } else {
+                nil
+            }
+            guard generation == endpointGeneration else { return }
+            resolvedBasePath = procPath
+                ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+        }
+
+        guard LaunchConfig.canEnableLoopbackAdminAuth(basePath: resolvedBasePath, host: host, environment: env) else {
+            toasts.show("This oMLX server uses an API key or non-loopback host. Configure your API key in Settings (⌘,).", kind: .warning, duration: .seconds(5))
+            return
+        }
+        _ = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(basePath: resolvedBasePath, host: host, environment: env)
 
         if telemetry.childPID != nil {
             restartServer()
         } else {
-            let connectedPID = (try? await client.health())?.pid
-            guard generation == endpointGeneration else { return }
             let brewPID = await Task.detached { ServerSupervisor.homebrewOMLXServicePID() }.value
             guard generation == endpointGeneration else { return }
             if let connectedPID, let brewPID, connectedPID == brewPID {

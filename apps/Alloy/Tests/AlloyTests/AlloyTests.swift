@@ -543,5 +543,15 @@ struct AlloyTests {
         #expect((server?["port"] as? Int) == 8000)
         // Idempotent second call
         #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+
+        // Subsequent non-loopback launch revokes the Alloy-managed bypass so network clients never get unauthenticated access
+        #expect(!makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured())
+        let revoked = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        #expect(((revoked?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+
+        // Parsing --base-path from live process command lines
+        #expect(ServerSupervisor.parseBasePath(fromCommandLine: "/opt/homebrew/bin/omlx serve --base-path /tmp/custom-omlx --port 8000") == "/tmp/custom-omlx")
+        #expect(ServerSupervisor.parseBasePath(fromCommandLine: "omlx serve --base-path=/tmp/eq-omlx") == "/tmp/eq-omlx")
+        #expect(ServerSupervisor.parseBasePath(fromCommandLine: "omlx serve --port 8000") == nil)
     }
 }

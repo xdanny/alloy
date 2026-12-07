@@ -176,17 +176,31 @@ def _is_loopback_host(host: str) -> bool:
     return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
 
 
+_AUTO_LOOPBACK_AUTH_MARKER = ".alloy-auto-loopback-auth"
+
+
+def _write_settings_atomic(settings_path: Path, data: dict[str, object]) -> None:
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = settings_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, settings_path)
+
+
 def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) -> bool:
-    """Enable oMLX loopback admin access only when binding locally with zero API keys configured.
+    """Keep automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.
 
     Fresh oMLX installs default to api_key=None and skip_api_key_verification=False,
     which causes every /admin/api/* call to return 401 even on 127.0.0.1.
-    Never modifies non-loopback configs, never overwrites an existing API key, and never
-    touches model_settings.json.
+    - On loopback with zero API keys configured (and no persisted non-loopback server.host),
+      enables auth.skip_api_key_verification=True and records a marker file.
+    - On non-loopback launches or when OMLX_API_KEY is supplied, revokes any Alloy-managed
+      skip_api_key_verification=True back to False and removes the marker file.
+    Never modifies user-managed auth settings or model_settings.json.
     """
-    if not _is_loopback_host(host) or (env.get("OMLX_API_KEY") or "").strip():
-        return False
-    settings_path = Path(base_path) / "settings.json"
+    base = Path(base_path)
+    settings_path = base / "settings.json"
+    marker_path = base / _AUTO_LOOPBACK_AUTH_MARKER
+
     data: dict[str, object] = {}
     if settings_path.exists():
         try:
@@ -196,6 +210,24 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
         if not isinstance(parsed, dict):
             return False
         data = parsed
+
+    is_loopback = _is_loopback_host(host)
+    has_env_key = bool((env.get("OMLX_API_KEY") or "").strip())
+    if not is_loopback or has_env_key:
+        if not marker_path.exists():
+            return False
+        auth = data.get("auth")
+        if isinstance(auth, dict) and auth.get("skip_api_key_verification") is True:
+            auth_dict = dict(auth)
+            auth_dict["skip_api_key_verification"] = False
+            data["auth"] = auth_dict
+            _write_settings_atomic(settings_path, data)
+        try:
+            marker_path.unlink()
+        except OSError:
+            pass
+        return False
+
     server_cfg = data.get("server")
     if isinstance(server_cfg, dict):
         configured_host = server_cfg.get("host")
@@ -203,7 +235,7 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
             return False
     auth = data.get("auth")
     if auth is None:
-        auth_dict: dict[str, object] = {}
+        auth_dict = {}
     elif isinstance(auth, dict):
         auth_dict = dict(auth)
     else:
@@ -216,10 +248,8 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
         return False
     auth_dict["skip_api_key_verification"] = True
     data["auth"] = auth_dict
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = settings_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, settings_path)
+    _write_settings_atomic(settings_path, data)
+    marker_path.write_text("managed-by-alloy\n", encoding="utf-8")
     return True
 
 

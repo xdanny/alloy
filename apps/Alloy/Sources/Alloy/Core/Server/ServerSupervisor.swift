@@ -54,6 +54,8 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         return env
     }
 
+    private static let autoLoopbackAuthMarker = ".alloy-auto-loopback-auth"
+
     static func isLoopbackHost(_ host: String) -> Bool {
         let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
@@ -87,17 +89,38 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         return (auth["skip_api_key_verification"] as? Bool) != true
     }
 
-    /// Fresh oMLX installs default to `api_key: null` and `skip_api_key_verification: false`,
-    /// which returns HTTP 401 on every `/admin/api/*` call even on loopback. Enable loopback
-    /// verification skip ONLY when binding to localhost and zero API keys are configured.
+    /// Keeps automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.
+    /// Revokes any Alloy-managed bypass before non-loopback or keyed launches.
     @discardableResult
     static func ensureLoopbackAdminAuthIfUnconfigured(basePath: String, host: String, environment: [String: String]) -> Bool {
-        guard canEnableLoopbackAdminAuth(basePath: basePath, host: host, environment: environment) else {
-            return false
-        }
         let fm = FileManager.default
         let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
         let settingsURL = baseURL.appendingPathComponent("settings.json")
+        let markerURL = baseURL.appendingPathComponent(autoLoopbackAuthMarker)
+
+        let hasEnvKey = !(environment["OMLX_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if !isLoopbackHost(host) || hasEnvKey {
+            guard fm.fileExists(atPath: markerURL.path) else { return false }
+            if fm.fileExists(atPath: settingsURL.path),
+               let data = try? Data(contentsOf: settingsURL),
+               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               var auth = root["auth"] as? [String: Any],
+               (auth["skip_api_key_verification"] as? Bool) == true {
+                auth["skip_api_key_verification"] = false
+                root["auth"] = auth
+                if let encoded = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
+                    var out = encoded
+                    out.append(0x0A)
+                    try? out.write(to: settingsURL, options: .atomic)
+                }
+            }
+            try? fm.removeItem(at: markerURL)
+            return false
+        }
+
+        guard canEnableLoopbackAdminAuth(basePath: basePath, host: host, environment: environment) else {
+            return false
+        }
         var root: [String: Any] = [:]
         if fm.fileExists(atPath: settingsURL.path) {
             guard let data = try? Data(contentsOf: settingsURL),
@@ -115,6 +138,7 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
             var out = encoded
             out.append(0x0A)
             try out.write(to: settingsURL, options: .atomic)
+            try Data("managed-by-alloy\n".utf8).write(to: markerURL, options: .atomic)
             return true
         } catch {
             return false
@@ -269,6 +293,41 @@ actor ServerSupervisor {
         if await Self.waitForExit(pid: pid, timeout: 10) { return true }
         kill(pid, SIGKILL)
         return await Self.waitForExit(pid: pid, timeout: 3)
+    }
+
+    /// Extracts `--base-path` from a running local oMLX process's command line (or nil if default).
+    nonisolated static func processBasePath(pid: Int32) -> String? {
+        guard pid > 1 else { return nil }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-p", String(pid), "-o", "args="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0, !output.isEmpty else { return nil }
+            return parseBasePath(fromCommandLine: output)
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func parseBasePath(fromCommandLine cmd: String) -> String? {
+        let tokens = cmd.split(whereSeparator: \.isWhitespace).map(String.init)
+        for (idx, tok) in tokens.enumerated() {
+            if tok == "--base-path", tokens.indices.contains(idx + 1) {
+                return (tokens[idx + 1] as NSString).expandingTildeInPath
+            }
+            if tok.hasPrefix("--base-path=") {
+                let raw = String(tok.dropFirst("--base-path=".count))
+                if !raw.isEmpty { return (raw as NSString).expandingTildeInPath }
+            }
+        }
+        return nil
     }
 
     /// Returns the live PID of Homebrew's `homebrew.mxcl.omlx` LaunchAgent if loaded and running.
