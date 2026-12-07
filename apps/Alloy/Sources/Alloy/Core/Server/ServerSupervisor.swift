@@ -98,14 +98,38 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         let settingsURL = baseURL.appendingPathComponent("settings.json")
         let markerURL = baseURL.appendingPathComponent(autoLoopbackAuthMarker)
 
+        var root: [String: Any] = [:]
+        if fm.fileExists(atPath: settingsURL.path) {
+            guard let data = try? Data(contentsOf: settingsURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return false
+            }
+            root = obj
+        }
+        if let existingAuth = root["auth"], !(existingAuth is [String: Any]) {
+            return false
+        }
+        var auth = (root["auth"] as? [String: Any]) ?? [:]
         let hasEnvKey = !(environment["OMLX_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        if !isLoopbackHost(host) || hasEnvKey {
+        let hasNonLoopbackCfg: Bool = {
+            guard let serverCfg = root["server"] as? [String: Any],
+                  let configuredHost = serverCfg["host"] as? String,
+                  !configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            return !isLoopbackHost(configuredHost)
+        }()
+        let hasPersistedKeys: Bool = {
+            if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
+                return true
+            }
+            return false
+        }()
+
+        if !isLoopbackHost(host) || hasEnvKey || hasNonLoopbackCfg || hasPersistedKeys {
             guard fm.fileExists(atPath: markerURL.path) else { return false }
-            if fm.fileExists(atPath: settingsURL.path),
-               let data = try? Data(contentsOf: settingsURL),
-               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               var auth = root["auth"] as? [String: Any],
-               (auth["skip_api_key_verification"] as? Bool) == true {
+            if (auth["skip_api_key_verification"] as? Bool) == true {
                 auth["skip_api_key_verification"] = false
                 root["auth"] = auth
                 if let encoded = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
@@ -118,18 +142,9 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
             return false
         }
 
-        guard canEnableLoopbackAdminAuth(basePath: basePath, host: host, environment: environment) else {
+        if (auth["skip_api_key_verification"] as? Bool) == true {
             return false
         }
-        var root: [String: Any] = [:]
-        if fm.fileExists(atPath: settingsURL.path) {
-            guard let data = try? Data(contentsOf: settingsURL),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return false
-            }
-            root = obj
-        }
-        var auth = (root["auth"] as? [String: Any]) ?? [:]
         auth["skip_api_key_verification"] = true
         root["auth"] = auth
         do {

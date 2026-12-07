@@ -89,3 +89,12 @@ class ConfigurationPreviewTests(unittest.TestCase):
             self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "0.0.0.0", {}))
             revoked = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertFalse(revoked["auth"]["skip_api_key_verification"])
+
+            # Adding a persisted API key after Alloy enabled bypass also revokes it on next loopback launch
+            self.assertTrue(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            settings_path.write_text(
+                json.dumps({"auth": {"api_key": "added-later", "skip_api_key_verification": True}})
+            )
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            revoked_keyed = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertFalse(revoked_keyed["auth"]["skip_api_key_verification"])

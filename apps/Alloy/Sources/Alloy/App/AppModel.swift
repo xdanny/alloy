@@ -195,7 +195,7 @@ final class AppModel {
         return settings.memoryLimitDisplayLabel
     }
 
-    func startServer(guardGB: Double? = nil) {
+    func startServer(guardGB: Double? = nil, basePathOverride: String? = nil) {
         guard !phase.isStarting else { return }
         if telemetry.reachable {
             toasts.show("oMLX is already running on :\(String(settings.port)) — attached.", kind: .info)
@@ -231,7 +231,7 @@ final class AppModel {
                 return
             }
             let home = NSHomeDirectory()
-            let basePath = (env["OMLX_BASE_PATH"] ?? "\(home)/.omlx")
+            let basePath = basePathOverride ?? (env["OMLX_BASE_PATH"] ?? "\(home)/.omlx")
             let cacheDir = (env["OMLX_CACHE_DIR"] ?? "\(basePath)/cache")
             let config = LaunchConfig(
                 omlxBin: omlxBin,
@@ -589,7 +589,7 @@ final class AppModel {
                 guard generation == endpointGeneration, stopped else { return }
                 await telemetry.refreshNow()
                 guard generation == endpointGeneration, !telemetry.reachable else { return }
-                startServer()
+                startServer(basePathOverride: resolvedBasePath)
             }
         }
 

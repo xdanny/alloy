@@ -213,12 +213,27 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
 
     is_loopback = _is_loopback_host(host)
     has_env_key = bool((env.get("OMLX_API_KEY") or "").strip())
-    if not is_loopback or has_env_key:
+    server_cfg = data.get("server")
+    has_non_loopback_cfg = (
+        isinstance(server_cfg, dict)
+        and isinstance(server_cfg.get("host"), str)
+        and bool(server_cfg["host"].strip())
+        and not _is_loopback_host(server_cfg["host"])
+    )
+    auth = data.get("auth")
+    if auth is not None and not isinstance(auth, dict):
+        return False
+    auth_dict = dict(auth) if isinstance(auth, dict) else {}
+    api_key = auth_dict.get("api_key")
+    sub_keys = auth_dict.get("sub_keys")
+    has_persisted_keys = (isinstance(api_key, str) and bool(api_key.strip())) or (
+        isinstance(sub_keys, list) and len(sub_keys) > 0
+    )
+
+    if not is_loopback or has_env_key or has_non_loopback_cfg or has_persisted_keys:
         if not marker_path.exists():
             return False
-        auth = data.get("auth")
-        if isinstance(auth, dict) and auth.get("skip_api_key_verification") is True:
-            auth_dict = dict(auth)
+        if auth_dict.get("skip_api_key_verification") is True:
             auth_dict["skip_api_key_verification"] = False
             data["auth"] = auth_dict
             _write_settings_atomic(settings_path, data)
@@ -228,22 +243,6 @@ def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) 
             pass
         return False
 
-    server_cfg = data.get("server")
-    if isinstance(server_cfg, dict):
-        configured_host = server_cfg.get("host")
-        if isinstance(configured_host, str) and configured_host.strip() and not _is_loopback_host(configured_host):
-            return False
-    auth = data.get("auth")
-    if auth is None:
-        auth_dict = {}
-    elif isinstance(auth, dict):
-        auth_dict = dict(auth)
-    else:
-        return False
-    api_key = auth_dict.get("api_key")
-    sub_keys = auth_dict.get("sub_keys")
-    if (isinstance(api_key, str) and api_key.strip()) or (isinstance(sub_keys, list) and len(sub_keys) > 0):
-        return False
     if auth_dict.get("skip_api_key_verification") is True:
         return False
     auth_dict["skip_api_key_verification"] = True

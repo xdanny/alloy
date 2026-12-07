@@ -549,6 +549,14 @@ struct AlloyTests {
         let revoked = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
         #expect(((revoked?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
 
+        // Adding a persisted API key after Alloy enabled loopback bypass also revokes the bypass on the next launch
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let withNewKey = #"{"auth":{"api_key":"added-later","skip_api_key_verification":true},"server":{"port":8000}}"#
+        try Data(withNewKey.utf8).write(to: settingsURL)
+        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let revokedKeyed = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        #expect(((revokedKeyed?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+
         // Parsing --base-path from live process command lines
         #expect(ServerSupervisor.parseBasePath(fromCommandLine: "/opt/homebrew/bin/omlx serve --base-path /tmp/custom-omlx --port 8000") == "/tmp/custom-omlx")
         #expect(ServerSupervisor.parseBasePath(fromCommandLine: "omlx serve --base-path=/tmp/eq-omlx") == "/tmp/eq-omlx")
