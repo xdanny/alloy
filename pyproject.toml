@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "alloy-mlx"
 version = "0.3.0"
-description = "Alloy: native macOS app, CLI, and 13-tool MCP server for local MLX coding models on Apple Silicon"
+description = "Alloy: CLI, 13-tool MCP server, harness sync, and coding benchmarks for local oMLX models on Apple Silicon"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.14"

@@ -173,6 +173,22 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertNotIn(key, command["shell"])
                 self.assertNotIn(key, command["raw_shell"])
 
+    def test_discover_local_models_filters_omlx_virtual_helper_and_non_chat_entries(self) -> None:
+        base_url = "http://127.0.0.1:8000"
+        payload = json.dumps({
+            "models": [
+                {"id": "qwen4-35b-oq6e-mtp", "model_type": "llm", "model_path": "/models/qwen4"},
+                {"id": "markitdown", "virtual": True, "model_path": "builtin://markitdown", "model_type": "llm"},
+                {"id": "draft-helper", "is_helper": True, "model_path": "/models/draft", "model_type": "llm"},
+                {"id": "hidden-model", "is_hidden": True, "model_path": "/models/hidden", "model_type": "llm"},
+                {"id": "bge-embed", "model_type": "embedding", "model_path": "/models/bge"},
+                {"id": "whisper-v3", "model_type": "asr", "model_path": "/models/whisper"},
+            ]
+        }).encode("utf-8")
+        with patch.object(studio, "urlopen", return_value=io.BytesIO(payload)):
+            result = studio.discover_local_models(base_url, manifest=MANIFEST)
+        self.assertEqual([m["id"] for m in result["models"]], ["qwen4-35b-oq6e-mtp"])
+
     def test_key_drift_sync_and_preview_hash(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

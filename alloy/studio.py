@@ -1,4 +1,4 @@
-"""JSON bridge and persistent template worker for Alloy (macOS SwiftUI app)."""
+"""JSON harness sync, MCP setup/verification, and prompt template helpers for Alloy."""
 
 from __future__ import annotations
 
@@ -734,7 +734,7 @@ def discover_local_models(
         for m in raw_models:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
-            if m.get("is_hidden") or m.get("is_helper"):
+            if m.get("is_hidden") or m.get("is_helper") or m.get("virtual") or str(m.get("model_path") or "").startswith("builtin://"):
                 continue
             mtype = str(m.get("model_type") or m.get("engine_type") or "").lower()
             if mtype in NON_CHAT_MODEL_TYPES:
@@ -1698,8 +1698,8 @@ def _collect_clients(
         "mcp_supports_auto": False,
         "install_steps": [
             "1. Install the Pi coding agent harness: `npm install -g @earendil-works/pi-coding-agent`",
-            "2. Click Configure (or run `uv run alloy pi`) to sync local oMLX models into `~/.pi/agent/models.json`.",
-            "3. Optionally enable the Pi provider bridge on the T3 Code tab so T3 Code picks up your local models automatically.",
+            "2. Run `alloy pi` (or `alloy sync --clients pi`) to sync local oMLX models into `~/.pi/agent/models.json`.",
+            "3. Optionally pass `--configure-t3` (or `alloy sync --clients pi t3`) so T3 Code picks up your local models automatically.",
         ],
     }
 
@@ -2343,7 +2343,7 @@ def verify_mcp(*, base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
 
 def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
     """Register `alloy studio ...` subcommands."""
-    studio = subparsers.add_parser("studio", help="JSON bridge for Alloy macOS app")
+    studio = subparsers.add_parser("studio", help="JSON harness sync, MCP verification, and update-check commands")
     sc = studio.add_subparsers(dest="studio_command", required=True)
 
     info = sc.add_parser("info", help="Return manifest, profiles, drafts, and paths as JSON")
