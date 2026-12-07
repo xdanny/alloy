@@ -172,6 +172,86 @@ def _download(args: argparse.Namespace) -> None:
     _exec_script("download.sh", *models, OMLX_PYTHON=sys.executable)
 
 
+def _is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+_AUTO_LOOPBACK_AUTH_MARKER = ".alloy-auto-loopback-auth"
+
+
+def _write_settings_atomic(settings_path: Path, data: dict[str, object]) -> None:
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = settings_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, settings_path)
+
+
+def _ensure_loopback_admin_auth(base_path: str, host: str, env: dict[str, str]) -> bool:
+    """Keep automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.
+
+    Fresh oMLX installs default to api_key=None and skip_api_key_verification=False,
+    which causes every /admin/api/* call to return 401 even on 127.0.0.1.
+    - On loopback with zero API keys configured (and no persisted non-loopback server.host),
+      enables auth.skip_api_key_verification=True and records a marker file.
+    - On non-loopback launches or when OMLX_API_KEY is supplied, revokes any Alloy-managed
+      skip_api_key_verification=True back to False and removes the marker file.
+    Never modifies user-managed auth settings or model_settings.json.
+    """
+    base = Path(base_path)
+    settings_path = base / "settings.json"
+    marker_path = base / _AUTO_LOOPBACK_AUTH_MARKER
+
+    data: dict[str, object] = {}
+    if settings_path.exists():
+        try:
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        data = parsed
+
+    is_loopback = _is_loopback_host(host)
+    has_env_key = bool((env.get("OMLX_API_KEY") or "").strip())
+    server_cfg = data.get("server")
+    has_non_loopback_cfg = (
+        isinstance(server_cfg, dict)
+        and isinstance(server_cfg.get("host"), str)
+        and bool(server_cfg["host"].strip())
+        and not _is_loopback_host(server_cfg["host"])
+    )
+    auth = data.get("auth")
+    if auth is not None and not isinstance(auth, dict):
+        return False
+    auth_dict = dict(auth) if isinstance(auth, dict) else {}
+    api_key = auth_dict.get("api_key")
+    sub_keys = auth_dict.get("sub_keys")
+    has_persisted_keys = (isinstance(api_key, str) and bool(api_key.strip())) or (
+        isinstance(sub_keys, list) and len(sub_keys) > 0
+    )
+
+    if not is_loopback or has_env_key or has_non_loopback_cfg or has_persisted_keys:
+        if not marker_path.exists():
+            return False
+        if auth_dict.get("skip_api_key_verification") is True:
+            auth_dict["skip_api_key_verification"] = False
+            data["auth"] = auth_dict
+            _write_settings_atomic(settings_path, data)
+        try:
+            marker_path.unlink()
+        except OSError:
+            pass
+        return False
+
+    if auth_dict.get("skip_api_key_verification") is True:
+        return False
+    auth_dict["skip_api_key_verification"] = True
+    data["auth"] = auth_dict
+    _write_settings_atomic(settings_path, data)
+    marker_path.write_text("managed-by-alloy\n", encoding="utf-8")
+    return True
+
+
 def _serve(args: argparse.Namespace) -> None:
     try:
         conn = socket.create_connection(("127.0.0.1", args.port), timeout=0.5)
@@ -228,6 +308,7 @@ def _serve(args: argparse.Namespace) -> None:
         "--max-concurrent-requests", "4",
         "--sse-keepalive-mode", "chunk",
     ]
+    _ensure_loopback_admin_auth(base_path, args.host, env)
     os.execvpe(cmd[0], cmd, env)
 
 

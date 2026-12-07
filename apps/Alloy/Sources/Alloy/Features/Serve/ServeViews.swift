@@ -16,16 +16,61 @@ struct ServeView: View {
                 ServerOfflineEmptyState()
             } else if !t.hasLoadedModels {
                 if let error = t.modelsError {
-                    EmptyState(symbol: "exclamationmark.triangle", title: "Couldn't load model library", message: error) {
-                        Button("Retry library scan") {
-                            retryingLibraryScan = true
-                            Task {
-                                defer { retryingLibraryScan = false }
-                                await t.refreshModels()
+                    let isAuth401 = error.contains("401") || error.localizedCaseInsensitiveContains("Admin authentication required")
+                    let canEnableLocal = isAuth401 && app.canEnableLoopbackAdminAuth
+                    let displayMessage: String = if canEnableLocal {
+                        "oMLX is running on \(app.settings.host) with no API key configured and admin verification still on. Enable local loopback access in ~/.omlx/settings.json and restart oMLX, or enter an API key in Settings."
+                    } else if isAuth401 {
+                        "oMLX rejected admin access (HTTP 401). Add your oMLX API key in Settings → Connection (⌘,), then retry.\n\n\(error)"
+                    } else {
+                        error
+                    }
+                    EmptyState(symbol: isAuth401 ? "lock.shield" : "exclamationmark.triangle",
+                               title: isAuth401 ? "oMLX requires admin authentication" : "Couldn't load model library",
+                               message: displayMessage) {
+                        HStack(spacing: Space.s) {
+                            if canEnableLocal {
+                                Button(retryingLibraryScan ? "Enabling & Restarting…" : "Enable Local Access & Restart") {
+                                    retryingLibraryScan = true
+                                    Task {
+                                        defer { retryingLibraryScan = false }
+                                        await app.enableLoopbackAdminAuthAndRestart()
+                                    }
+                                }
+                                .buttonStyle(AlloyPrimaryButtonStyle())
+                                .disabled(retryingLibraryScan)
+                            }
+                            if isAuth401 {
+                                if canEnableLocal {
+                                    SettingsLink { Text("Open Settings…") }
+                                        .buttonStyle(AlloySecondaryButtonStyle())
+                                } else {
+                                    SettingsLink { Text("Open Settings…") }
+                                        .buttonStyle(AlloyPrimaryButtonStyle())
+                                }
+                            }
+                            if isAuth401 {
+                                Button("Retry library scan") {
+                                    retryingLibraryScan = true
+                                    Task {
+                                        defer { retryingLibraryScan = false }
+                                        await t.refreshModels()
+                                    }
+                                }
+                                .buttonStyle(AlloySecondaryButtonStyle())
+                                .disabled(retryingLibraryScan)
+                            } else {
+                                Button("Retry library scan") {
+                                    retryingLibraryScan = true
+                                    Task {
+                                        defer { retryingLibraryScan = false }
+                                        await t.refreshModels()
+                                    }
+                                }
+                                .buttonStyle(AlloyPrimaryButtonStyle())
+                                .disabled(retryingLibraryScan)
                             }
                         }
-                        .buttonStyle(AlloyPrimaryButtonStyle())
-                        .disabled(retryingLibraryScan)
                     }
                 } else {
                     VStack(spacing: Space.m) {
@@ -129,11 +174,43 @@ private struct ModelHeroCockpitCard: View {
                         }
                     }
 
-                    // Inline load error with 1-click swap if another model occupies RAM (HTTP 507)
+                    // Inline load error with targeted 1-click recovery (Trust Remote Code or HTTP 507 RAM swap)
                     if let loadErr = app.telemetry.loadErrors[model.id] {
+                        let needsTrust = !model.trustRemoteCode && ModelEntry.loadErrorRequiresTrustRemoteCode(loadErr)
                         VStack(alignment: .leading, spacing: Space.s) {
                             StatusLine(kind: .bad, text: loadErr)
-                            if let otherLoaded {
+                            if needsTrust {
+                                HStack(spacing: Space.s) {
+                                    Button {
+                                        let pyFiles = model.localPythonFiles
+                                        let filesNote: String
+                                        if pyFiles.isEmpty {
+                                            filesNote = "This checkpoint executes custom Python tokenizer or architecture modules."
+                                        } else if pyFiles.count > 6 {
+                                            filesNote = "Python files in this model folder: \(pyFiles.prefix(6).joined(separator: ", ")) (+\(pyFiles.count - 6) more)."
+                                        } else {
+                                            filesNote = "Python files in this model folder: \(pyFiles.joined(separator: ", "))."
+                                        }
+                                        app.confirmation = PendingConfirmation(
+                                            title: "Enable Trust Remote Code for \(model.alias)?",
+                                            message: "\(filesNote) Only enable this if you trust the checkpoint source.",
+                                            actionTitle: "Trust & Load",
+                                            destructive: false
+                                        ) {
+                                            app.trustRemoteCodeAndLoad(model.id)
+                                        }
+                                    } label: {
+                                        Label("Enable Trust Remote Code & Load", systemImage: "checkmark.shield")
+                                    }
+                                    .buttonStyle(AlloySecondaryButtonStyle(compact: true, tint: Palette.accent))
+                                    .disabled(busy)
+
+                                    if !model.modelPath.isEmpty {
+                                        Button("Reveal in Finder") { app.revealInFinder(model.modelPath) }
+                                            .buttonStyle(AlloySecondaryButtonStyle(compact: true))
+                                    }
+                                }
+                            } else if let otherLoaded {
                                 Button {
                                     unloadAndLoad(unloadID: otherLoaded.id)
                                 } label: {

@@ -476,4 +476,94 @@ struct AlloyTests {
             "mtp_fixed_depth": .number(2),
         ]) == "MTP d2")
     }
+
+    @Test("ModelEntry detects trust_remote_code load refusals and lists top-level Python files")
+    func trustRemoteCodeDetectionAndPythonFileListing() throws {
+        #expect(ModelEntry.loadErrorRequiresTrustRemoteCode("Enable Trust Remote Code for this model if you trust it."))
+        #expect(ModelEntry.loadErrorRequiresTrustRemoteCode("Loading requires you to pass trust_remote_code=True."))
+        #expect(!ModelEntry.loadErrorRequiresTrustRemoteCode("HTTP 507: Insufficient memory to load model"))
+        #expect(!ModelEntry.loadErrorRequiresTrustRemoteCode("Connection refused"))
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alloy-trust-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data().write(to: tmp.appendingPathComponent("tokenization_qwen4.py"))
+        try Data().write(to: tmp.appendingPathComponent("encoding_qwen4.py"))
+        try Data().write(to: tmp.appendingPathComponent("config.json"))
+        let sub = tmp.appendingPathComponent("subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data().write(to: sub.appendingPathComponent("nested.py"))
+
+        #expect(ModelEntry.pythonFiles(in: tmp.path) == ["encoding_qwen4.py", "tokenization_qwen4.py"])
+        #expect(ModelEntry.pythonFiles(in: "") == [])
+        #expect(ModelEntry.pythonFiles(in: tmp.appendingPathComponent("missing").path) == [])
+    }
+
+    @Test("LaunchConfig enables loopback admin auth only when unconfigured on localhost")
+    func loopbackAdminAuthBootstrapping() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alloy-auth-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func makeConfig(host: String = "127.0.0.1", env: [String: String] = [:]) -> LaunchConfig {
+            LaunchConfig(
+                omlxBin: "/usr/bin/true", basePath: tmp.path, modelDir: tmp.path, cacheDir: tmp.path,
+                host: host, port: 8000, guardGB: 48, hotCacheMaxSize: "4GB", ssdCacheMaxSize: "64GB",
+                environment: env
+            )
+        }
+
+        // Non-loopback host never modifies settings.json
+        #expect(!makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured())
+        let settingsURL = tmp.appendingPathComponent("settings.json")
+        #expect(!FileManager.default.fileExists(atPath: settingsURL.path))
+
+        // OMLX_API_KEY env var never bypasses auth
+        #expect(!makeConfig(env: ["OMLX_API_KEY": "secret"]).ensureLoopbackAdminAuthIfUnconfigured())
+        #expect(!FileManager.default.fileExists(atPath: settingsURL.path))
+
+        // Existing explicit api_key is never touched
+        let keyed = #"{"auth":{"api_key":"real-key","skip_api_key_verification":false},"server":{"port":8000}}"#
+        try Data(keyed.utf8).write(to: settingsURL)
+        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+
+        // Persisted non-loopback server.host in settings.json must never disable auth even when caller passes 127.0.0.1
+        let nonLoopbackCfg = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"host":"0.0.0.0","port":8000}}"#
+        try Data(nonLoopbackCfg.utf8).write(to: settingsURL)
+        #expect(!makeConfig(host: "127.0.0.1").ensureLoopbackAdminAuthIfUnconfigured())
+
+        // Fresh unconfigured loopback settings.json gets skip_api_key_verification=true while preserving sibling keys
+        let fresh = #"{"auth":{"api_key":null,"skip_api_key_verification":false},"server":{"port":8000}}"#
+        try Data(fresh.utf8).write(to: settingsURL)
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let updated = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        let auth = updated?["auth"] as? [String: Any]
+        let server = updated?["server"] as? [String: Any]
+        #expect((auth?["skip_api_key_verification"] as? Bool) == true)
+        #expect((server?["port"] as? Int) == 8000)
+        // Restart recovery stays eligible even when skip_api_key_verification is already persisted on disk
+        #expect(LaunchConfig.canEnableLoopbackAdminAuth(basePath: tmp.path, host: "127.0.0.1", environment: [:]))
+        // Idempotent second write call
+        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+
+        // Subsequent non-loopback launch revokes the Alloy-managed bypass so network clients never get unauthenticated access
+        #expect(!makeConfig(host: "0.0.0.0").ensureLoopbackAdminAuthIfUnconfigured())
+        let revoked = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        #expect(((revoked?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+
+        // Adding a persisted API key after Alloy enabled loopback bypass also revokes the bypass on the next launch
+        #expect(makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let withNewKey = #"{"auth":{"api_key":"added-later","skip_api_key_verification":true},"server":{"port":8000}}"#
+        try Data(withNewKey.utf8).write(to: settingsURL)
+        #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
+        let revokedKeyed = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        #expect(((revokedKeyed?["auth"] as? [String: Any])?["skip_api_key_verification"] as? Bool) == false)
+
+        // Parsing NUL-delimited argv (preserving spaces in --base-path and --model-dir)
+        let spacedArgv = ["/opt/homebrew/bin/omlx", "serve", "--base-path", "/tmp/Application Support/oMLX", "--model-dir=/tmp/My Models", "--port", "8000"]
+        #expect(ServerSupervisor.parseFlagPath("--base-path", from: spacedArgv) == "/tmp/Application Support/oMLX")
+        #expect(ServerSupervisor.parseFlagPath("--model-dir", from: spacedArgv) == "/tmp/My Models")
+        #expect(ServerSupervisor.parseFlagPath("--base-path", from: ["omlx", "serve", "--port", "8000"]) == nil)
+        #expect(ServerSupervisor.processArguments(pid: getpid())?.isEmpty == false)
+    }
 }

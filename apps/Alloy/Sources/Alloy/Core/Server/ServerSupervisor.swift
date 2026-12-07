@@ -53,6 +53,117 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         }
         return env
     }
+
+    private static let autoLoopbackAuthMarker = ".alloy-auto-loopback-auth"
+
+    static func isLoopbackHost(_ host: String) -> Bool {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+    }
+
+    static func canEnableLoopbackAdminAuth(basePath: String, host: String, environment: [String: String]) -> Bool {
+        guard isLoopbackHost(host) else { return false }
+        if let envKey = environment["OMLX_API_KEY"], !envKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        let settingsURL = URL(fileURLWithPath: basePath, isDirectory: true).appendingPathComponent("settings.json")
+        guard FileManager.default.fileExists(atPath: settingsURL.path) else { return true }
+        guard let data = try? Data(contentsOf: settingsURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let serverCfg = root["server"] as? [String: Any],
+           let configuredHost = serverCfg["host"] as? String,
+           !configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !isLoopbackHost(configuredHost) {
+            return false
+        }
+        guard let existing = root["auth"] else { return true }
+        guard let auth = existing as? [String: Any] else { return false }
+        if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    /// Keeps automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.
+    /// Revokes any Alloy-managed bypass before non-loopback or keyed launches.
+    @discardableResult
+    static func ensureLoopbackAdminAuthIfUnconfigured(basePath: String, host: String, environment: [String: String]) -> Bool {
+        let fm = FileManager.default
+        let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
+        let settingsURL = baseURL.appendingPathComponent("settings.json")
+        let markerURL = baseURL.appendingPathComponent(autoLoopbackAuthMarker)
+
+        var root: [String: Any] = [:]
+        if fm.fileExists(atPath: settingsURL.path) {
+            guard let data = try? Data(contentsOf: settingsURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return false
+            }
+            root = obj
+        }
+        if let existingAuth = root["auth"], !(existingAuth is [String: Any]) {
+            return false
+        }
+        var auth = (root["auth"] as? [String: Any]) ?? [:]
+        let hasEnvKey = !(environment["OMLX_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasNonLoopbackCfg: Bool = {
+            guard let serverCfg = root["server"] as? [String: Any],
+                  let configuredHost = serverCfg["host"] as? String,
+                  !configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            return !isLoopbackHost(configuredHost)
+        }()
+        let hasPersistedKeys: Bool = {
+            if let apiKey = auth["api_key"] as? String, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
+                return true
+            }
+            return false
+        }()
+
+        if !isLoopbackHost(host) || hasEnvKey || hasNonLoopbackCfg || hasPersistedKeys {
+            guard fm.fileExists(atPath: markerURL.path) else { return false }
+            if (auth["skip_api_key_verification"] as? Bool) == true {
+                auth["skip_api_key_verification"] = false
+                root["auth"] = auth
+                if let encoded = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
+                    var out = encoded
+                    out.append(0x0A)
+                    try? out.write(to: settingsURL, options: .atomic)
+                }
+            }
+            try? fm.removeItem(at: markerURL)
+            return false
+        }
+
+        if (auth["skip_api_key_verification"] as? Bool) == true {
+            return false
+        }
+        auth["skip_api_key_verification"] = true
+        root["auth"] = auth
+        do {
+            try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
+            let encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+            var out = encoded
+            out.append(0x0A)
+            try out.write(to: settingsURL, options: .atomic)
+            try Data("managed-by-alloy\n".utf8).write(to: markerURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func ensureLoopbackAdminAuthIfUnconfigured() -> Bool {
+        Self.ensureLoopbackAdminAuthIfUnconfigured(basePath: basePath, host: host, environment: environment)
+    }
 }
 
 nonisolated enum SupervisorExit: Sendable, Equatable {
@@ -119,6 +230,9 @@ actor ServerSupervisor {
         }
         guard FileManager.default.isExecutableFile(atPath: config.omlxBin) else {
             throw OMLXError.invalidResponse("oMLX binary not found at \(config.omlxBin). Run `alloy setup --no-download` first.")
+        }
+        if config.ensureLoopbackAdminAuthIfUnconfigured() {
+            onOutput("[alloy] enabled loopback admin access in \(config.basePath)/settings.json (no API key configured)\n", false)
         }
         launchGeneration &+= 1
         let gen = launchGeneration
@@ -194,6 +308,103 @@ actor ServerSupervisor {
         if await Self.waitForExit(pid: pid, timeout: 10) { return true }
         kill(pid, SIGKILL)
         return await Self.waitForExit(pid: pid, timeout: 3)
+    }
+
+    /// Reads the exact NUL-delimited `argv` array of a local process via `KERN_PROCARGS2`,
+    /// preserving spaces in paths without spawning `ps`.
+    nonisolated static func processArguments(pid: Int32) -> [String]? {
+        guard pid > 1 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        return parseKernProcArgs2(Data(buffer.prefix(size)))
+    }
+
+    nonisolated static func parseKernProcArgs2(_ data: Data) -> [String]? {
+        let intSize = MemoryLayout<Int32>.size
+        guard data.count > intSize else { return nil }
+        let argc = data.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0, argc < 4096 else { return nil }
+        var idx = intSize
+        // Skip exec_path (NUL-terminated) and trailing NUL padding before argv[0].
+        while idx < data.count && data[idx] != 0 { idx += 1 }
+        while idx < data.count && data[idx] == 0 { idx += 1 }
+        var args: [String] = []
+        args.reserveCapacity(Int(argc))
+        while idx < data.count && args.count < Int(argc) {
+            let start = idx
+            while idx < data.count && data[idx] != 0 { idx += 1 }
+            let arg = String(decoding: data[start..<idx], as: UTF8.self)
+            args.append(arg)
+            if idx < data.count { idx += 1 }
+        }
+        return args.count == Int(argc) ? args : nil
+    }
+
+    nonisolated static func parseFlagPath(_ flag: String, from arguments: [String]) -> String? {
+        let prefix = "\(flag)="
+        for (idx, tok) in arguments.enumerated() {
+            if tok == flag, arguments.indices.contains(idx + 1) {
+                let raw = arguments[idx + 1]
+                if !raw.isEmpty { return (raw as NSString).expandingTildeInPath }
+            } else if tok.hasPrefix(prefix) {
+                let raw = String(tok.dropFirst(prefix.count))
+                if !raw.isEmpty { return (raw as NSString).expandingTildeInPath }
+            }
+        }
+        return nil
+    }
+
+    /// Returns the live PID of Homebrew's `homebrew.mxcl.omlx` LaunchAgent if loaded and running.
+    nonisolated static func homebrewOMLXServicePID() -> Int32? {
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        check.arguments = ["list", "homebrew.mxcl.omlx"]
+        let pipe = Pipe()
+        check.standardOutput = pipe
+        check.standardError = FileHandle.nullDevice
+        do {
+            try check.run()
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            check.waitUntilExit()
+            guard check.terminationStatus == 0 else { return nil }
+            // `launchctl list <label>` prints `"PID" = 12345;`
+            for line in output.split(separator: "\n") where line.contains("\"PID\"") {
+                let digits = line.split(whereSeparator: { !$0.isNumber })
+                if let token = digits.first, let pid = Int32(token), pid > 1 {
+                    return pid
+                }
+            }
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    /// Restarts Homebrew's `omlx` service cleanly.
+    nonisolated static func restartHomebrewOMLXService() -> Bool {
+        let brewPaths = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        guard let brew = brewPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return false
+        }
+        let restart = Process()
+        restart.executableURL = URL(fileURLWithPath: brew)
+        restart.arguments = ["services", "restart", "omlx"]
+        restart.standardOutput = FileHandle.nullDevice
+        restart.standardError = FileHandle.nullDevice
+        do {
+            try restart.run()
+            restart.waitUntilExit()
+            return restart.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     /// Synchronous best-effort SIGTERM used from `applicationWillTerminate`.

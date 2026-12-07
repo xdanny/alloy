@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -52,3 +53,48 @@ class ConfigurationPreviewTests(unittest.TestCase):
                 with self.assertRaisesRegex(studio.ConfigurationPreviewChanged, "catalog changed since preview"):
                     studio.configure_client(manifest, expected_hash=preview["preview_hash"], **options)
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_ensure_loopback_admin_auth_guards_non_loopback_and_existing_keys(self) -> None:
+        from alloy import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            # Non-loopback or env API key must never modify settings.json
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "0.0.0.0", {}))
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {"OMLX_API_KEY": "secret"}))
+            self.assertFalse(settings_path.exists())
+
+            # Existing API key must stay untouched
+            settings_path.write_text(json.dumps({"auth": {"api_key": "real-key", "skip_api_key_verification": False}}))
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+
+            # Non-loopback server.host persisted in settings.json must never disable auth
+            settings_path.write_text(
+                json.dumps({"auth": {"api_key": None, "skip_api_key_verification": False}, "server": {"host": "0.0.0.0"}})
+            )
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+
+            # Unconfigured loopback settings.json enables skip_api_key_verification while preserving sibling keys
+            settings_path.write_text(
+                json.dumps({"auth": {"api_key": None, "skip_api_key_verification": False}, "server": {"port": 8000}})
+            )
+            self.assertTrue(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            updated = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["auth"]["skip_api_key_verification"])
+            self.assertEqual(updated["server"]["port"], 8000)
+            # Second call is idempotent
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+
+            # Subsequent non-loopback launch revokes the Alloy-managed bypass
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "0.0.0.0", {}))
+            revoked = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertFalse(revoked["auth"]["skip_api_key_verification"])
+
+            # Adding a persisted API key after Alloy enabled bypass also revokes it on next loopback launch
+            self.assertTrue(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            settings_path.write_text(
+                json.dumps({"auth": {"api_key": "added-later", "skip_api_key_verification": True}})
+            )
+            self.assertFalse(cli._ensure_loopback_admin_auth(tmp, "127.0.0.1", {}))
+            revoked_keyed = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertFalse(revoked_keyed["auth"]["skip_api_key_verification"])

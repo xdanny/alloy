@@ -47,6 +47,8 @@ elif [[ -n "${OMLX_MEMORY_GUARD:-}" ]]; then
     mem_args=(--memory-guard "$OMLX_MEMORY_GUARD")
 fi
 
+PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" "$python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$base_path" || true
+
 exec "$omlx" serve --base-path "$base_path" --host 127.0.0.1 \
     --port "${OMLX_PORT:-8000}" --model-dir "${OMLX_MODEL_DIR:-$HOME/.omlx/models}" \
     --paged-ssd-cache-dir "${OMLX_CACHE_DIR:-$HOME/.omlx/cache}" --no-hf-cache \

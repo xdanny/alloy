@@ -195,7 +195,7 @@ final class AppModel {
         return settings.memoryLimitDisplayLabel
     }
 
-    func startServer(guardGB: Double? = nil) {
+    func startServer(guardGB: Double? = nil, basePathOverride: String? = nil, modelDirOverride: String? = nil) {
         guard !phase.isStarting else { return }
         if telemetry.reachable {
             toasts.show("oMLX is already running on :\(String(settings.port)) — attached.", kind: .info)
@@ -231,12 +231,12 @@ final class AppModel {
                 return
             }
             let home = NSHomeDirectory()
-            let basePath = (env["OMLX_BASE_PATH"] ?? "\(home)/.omlx")
+            let basePath = basePathOverride ?? (env["OMLX_BASE_PATH"] ?? "\(home)/.omlx")
             let cacheDir = (env["OMLX_CACHE_DIR"] ?? "\(basePath)/cache")
             let config = LaunchConfig(
                 omlxBin: omlxBin,
                 basePath: basePath,
-                modelDir: modelsLibraryDir,
+                modelDir: modelDirOverride ?? modelsLibraryDir,
                 cacheDir: cacheDir,
                 host: "127.0.0.1",
                 port: targetPort,
@@ -528,8 +528,118 @@ final class AppModel {
         }
     }
 
+    private var defaultLocalBasePath: String {
+        if let raw = ProcessInfo.processInfo.environment["OMLX_BASE_PATH"],
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (raw as NSString).expandingTildeInPath
+        }
+        return "\(NSHomeDirectory())/.omlx"
+    }
+
+    var canEnableLoopbackAdminAuth: Bool {
+        guard (settings.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return LaunchConfig.canEnableLoopbackAdminAuth(
+            basePath: defaultLocalBasePath,
+            host: settings.host,
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
+
+    func enableLoopbackAdminAuthAndRestart() async {
+        let generation = endpointGeneration
+        let host = settings.host
+        let env = await ShellEnvironment.shared.environment()
+        guard generation == endpointGeneration else { return }
+
+        let connectedPID: Int32?
+        let resolvedBasePath: String
+        let resolvedModelDir: String?
+        if let childPID = telemetry.childPID {
+            connectedPID = childPID
+            let cfg = await supervisor.config
+            resolvedBasePath = cfg?.basePath
+                ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+            resolvedModelDir = cfg?.modelDir
+        } else {
+            connectedPID = (try? await client.health())?.pid
+            guard generation == endpointGeneration else { return }
+            guard let pid = connectedPID,
+                  let argv = await Task.detached(operation: { ServerSupervisor.processArguments(pid: pid) }).value else {
+                guard generation == endpointGeneration else { return }
+                toasts.show("Couldn't inspect the running oMLX process. Enter an API key in Settings (⌘,) or restart oMLX manually.", kind: .warning, duration: .seconds(5))
+                return
+            }
+            guard generation == endpointGeneration else { return }
+            resolvedBasePath = ServerSupervisor.parseFlagPath("--base-path", from: argv)
+                ?? (env["OMLX_BASE_PATH"].flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath } ?? defaultLocalBasePath)
+            resolvedModelDir = ServerSupervisor.parseFlagPath("--model-dir", from: argv)
+        }
+
+        guard LaunchConfig.canEnableLoopbackAdminAuth(basePath: resolvedBasePath, host: host, environment: env) else {
+            toasts.show("This oMLX server uses an API key or non-loopback host. Configure your API key in Settings (⌘,).", kind: .warning, duration: .seconds(5))
+            return
+        }
+        _ = LaunchConfig.ensureLoopbackAdminAuthIfUnconfigured(basePath: resolvedBasePath, host: host, environment: env)
+
+        if telemetry.childPID != nil {
+            restartServer()
+        } else {
+            let brewPID = await Task.detached { ServerSupervisor.homebrewOMLXServicePID() }.value
+            guard generation == endpointGeneration else { return }
+            if let connectedPID, let brewPID, connectedPID == brewPID {
+                _ = await Task.detached { ServerSupervisor.restartHomebrewOMLXService() }.value
+                guard generation == endpointGeneration else { return }
+            } else if let connectedPID {
+                let stopped = await supervisor.stopExternal(pid: connectedPID)
+                guard generation == endpointGeneration, stopped else { return }
+                await telemetry.refreshNow()
+                guard generation == endpointGeneration, !telemetry.reachable else { return }
+                startServer(basePathOverride: resolvedBasePath, modelDirOverride: resolvedModelDir)
+            }
+        }
+
+        // Wait up to 12 seconds for restarted oMLX to answer /admin/api/models cleanly
+        for _ in 0..<24 {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard generation == endpointGeneration else { return }
+            await telemetry.refreshNow()
+            if telemetry.hasLoadedModels {
+                toasts.show("Enabled local oMLX admin access", kind: .success)
+                return
+            }
+        }
+    }
+
     func load(_ id: String) {
         loadModel(id)
+    }
+
+    func trustRemoteCodeAndLoad(_ id: String) {
+        guard !telemetry.busyModels.contains(id) else { return }
+        let generation = endpointGeneration
+        telemetry.busyModels.insert(id)
+        telemetry.loadErrors[id] = nil
+        Task {
+            defer {
+                if generation == endpointGeneration { telemetry.busyModels.remove(id) }
+            }
+            guard generation == endpointGeneration else { return }
+            do {
+                _ = try await client.putSettings(id, patch: ModelSettingsPatch(["trust_remote_code": .bool(true)]))
+                guard generation == endpointGeneration else { return }
+                try await client.load(id)
+                guard generation == endpointGeneration else { return }
+                toasts.show("Enabled Trust Remote Code & loaded \(ModelAliases.alias(for: id))", kind: .success, duration: .seconds(3))
+            } catch {
+                guard generation == endpointGeneration else { return }
+                var message = error.localizedDescription
+                if (error as? OMLXError)?.status == 507 {
+                    message = "Refused: \(message). Enable PLE SSD Offload in Model Settings or raise the Memory Limit."
+                }
+                telemetry.loadErrors[id] = message
+            }
+            await telemetry.refreshNow()
+        }
     }
 
     private func loadModel(_ id: String, onLoaded: (@MainActor () -> Void)? = nil) {
