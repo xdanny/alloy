@@ -139,7 +139,14 @@ private struct Sidebar: View {
         let busy = app.telemetry.busyModels.contains(model.id) || model.isLoading
         let unavailable = busy || !app.phase.isRunning
         let action = model.loaded ? "Unload" : "Load"
-        let toggleLoad = { model.loaded ? app.unload(model.id) : app.load(model.id) }
+        let toggleLoad = {
+            if model.loaded {
+                app.unload(model.id)
+            } else {
+                app.selectModel(model.id)
+                app.load(model.id)
+            }
+        }
 
         return HStack(spacing: 6) {
             Button {
@@ -301,7 +308,9 @@ private struct CompanionBanner: View {
                 Button("Open oMLX") { app.openOMLX() }
                     .buttonStyle(AlloySecondaryButtonStyle(compact: true))
             }
-        } else if let model = app.selectedModel, let error = app.telemetry.loadErrors[model.id] {
+        } else if let failed = activeLoadError {
+            let model = failed.model
+            let error = failed.error
             if ModelEntry.loadErrorRequiresTrustRemoteCode(error) {
                 let files = ModelEntry.pythonFiles(in: model.modelPath).prefix(6).joined(separator: ", ")
                 panel("Loading \(model.alias) requires trust_remote_code", symbol: "exclamationmark.shield",
@@ -335,6 +344,18 @@ private struct CompanionBanner: View {
                 }
             }
         }
+    }
+
+    private var activeLoadError: (model: ModelEntry, error: String)? {
+        if let selected = app.selectedModel, let error = app.telemetry.loadErrors[selected.id] {
+            return (selected, error)
+        }
+        for model in app.telemetry.models {
+            if let error = app.telemetry.loadErrors[model.id] {
+                return (model, error)
+            }
+        }
+        return nil
     }
 
     private func panel<Actions: View>(
