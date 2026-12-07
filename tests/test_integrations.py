@@ -417,6 +417,60 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
                 self.assertEqual(t3_after["providerInstances"]["codex"]["usageAccess"], "allowed")
 
+    def test_switching_to_remote_endpoint_clears_managed_local_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            (models_dir / "qwen4-35b-oq6e-mtp").mkdir(parents=True)
+            (models_dir / "qwen4-35b-oq6e-mtp" / "config.json").write_text(
+                json.dumps({"model_type": "qwen4_moe", "max_position_embeddings": 1_048_576})
+            )
+            base_dir = root / "omlx-base"
+            base_dir.mkdir()
+            local_key = "alloy_local_secret_1234567890"
+            (base_dir / "settings.json").write_text(json.dumps({"auth": {"api_key": local_key}}))
+
+            pi_dir = root / "pi-agent"
+            oc_path = root / "opencode.json"
+            env = {
+                "OMLX_BASE_PATH": str(base_dir),
+                "OMLX_MODEL_DIR": str(models_dir),
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with patch.dict(studio.os.environ, env, clear=False):
+                studio.os.environ.pop("OMLX_API_KEY", None)
+                # 1. Configure Pi and OpenCode against loopback -> both receive local managed key
+                studio.configure_pi(MANIFEST, base_url="http://127.0.0.1:8000", dry_run=False)
+                studio.configure_opencode(MANIFEST, base_url="http://127.0.0.1:8000", dry_run=False)
+                self.assertEqual(json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["apiKey"], local_key)
+                self.assertEqual(json.loads(oc_path.read_text())["provider"]["omlx"]["options"]["apiKey"], local_key)
+
+                # 2. Inspecting against a remote endpoint flags auth_drift for the lingering local key
+                with (
+                    patch.object(studio, "_find_binary", return_value=None),
+                    patch.object(studio, "_detect_t3_app", return_value=None),
+                ):
+                    remote_status = studio._collect_clients(MANIFEST, base_url="https://remote.example")
+                self.assertTrue(remote_status["clients"]["pi"]["catalog_drift"]["auth_drift"])
+                self.assertTrue(remote_status["clients"]["opencode"]["catalog_drift"]["auth_drift"])
+
+                # 3. Syncing to remote without OMLX_API_KEY clears the managed local key in both clients
+                studio.sync_clients(MANIFEST, clients=["pi", "opencode"], base_url="https://remote.example", dry_run=False)
+                pi_remote = json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]
+                oc_remote = json.loads(oc_path.read_text())["provider"]["omlx"]["options"]
+                self.assertEqual(pi_remote["baseUrl"], "https://remote.example/v1")
+                self.assertEqual(pi_remote["apiKey"], "omlx-local")
+                self.assertEqual(oc_remote["baseURL"], "https://remote.example/v1")
+                self.assertNotIn("apiKey", oc_remote)
+
+                # 4. Explicit OMLX_API_KEY for the remote endpoint is applied cleanly
+                with patch.dict(studio.os.environ, {"OMLX_API_KEY": "remote-secret"}, clear=False):
+                    studio.sync_clients(MANIFEST, clients=["pi", "opencode"], base_url="https://remote.example", dry_run=False)
+                self.assertEqual(json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["apiKey"], "remote-secret")
+                self.assertEqual(json.loads(oc_path.read_text())["provider"]["omlx"]["options"]["apiKey"], "remote-secret")
+
 
 if __name__ == "__main__":
     unittest.main()

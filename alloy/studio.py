@@ -28,7 +28,7 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from alloy.cli import resolve_local_api_key
+from alloy.cli import _ALLOY_KEY_PREFIX, _is_loopback_host, resolve_local_api_key
 
 BRIDGE_VERSION = 1
 _PLACEHOLDER_API_KEY = "omlx-local"
@@ -106,6 +106,14 @@ def _models_dir() -> Path:
 
 def _drafts_dir() -> Path:
     return Path(os.getenv("OMLX_DRAFT_DIR", "~/.omlx/drafts")).expanduser()
+
+
+def _is_loopback_url(url: str) -> bool:
+    return _is_loopback_host(urlparse(url).hostname or "")
+
+
+def _is_managed_local_key(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(_ALLOY_KEY_PREFIX)
 
 
 def _normalize_urls(base_url: str) -> tuple[str, str, int]:
@@ -947,10 +955,17 @@ def configure_pi(
 
     resolved_key = resolve_local_api_key(base_url)
     omlx_provider = dict(existing_omlx)
+    existing_key = omlx_provider.get("apiKey")
+    if resolved_key:
+        effective_key = resolved_key
+    elif _is_managed_local_key(existing_key) and not _is_loopback_url(base_url):
+        effective_key = _PLACEHOLDER_API_KEY
+    else:
+        effective_key = existing_key or _PLACEHOLDER_API_KEY
     omlx_provider.update({
         "baseUrl": openai_url,
         "api": "openai-completions",
-        "apiKey": resolved_key or omlx_provider.get("apiKey") or _PLACEHOLDER_API_KEY,
+        "apiKey": effective_key,
         "authHeader": True,
         "models": list(by_id.values()),
     })
@@ -1033,14 +1048,18 @@ def configure_opencode(
     for mid, info in target_infos.items():
         models_map[mid] = _opencode_model_entry(info)
 
+    options = dict(existing_omlx.get("options")) if isinstance(existing_omlx.get("options"), dict) else {}
+    options["baseURL"] = openai_url
+    if resolved_key := resolve_local_api_key(base_url):
+        options["apiKey"] = resolved_key
+    elif _is_managed_local_key(options.get("apiKey")) and not _is_loopback_url(base_url):
+        options.pop("apiKey", None)
     provider_block: dict[str, Any] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "oMLX",
-        "options": {**(existing_omlx.get("options") if isinstance(existing_omlx.get("options"), dict) else {}), "baseURL": openai_url},
+        "options": options,
         "models": models_map,
     }
-    if resolved_key := resolve_local_api_key(base_url):
-        provider_block["options"]["apiKey"] = resolved_key
     updated["provider"]["omlx"] = provider_block
 
     if make_default and model:
@@ -1378,6 +1397,7 @@ def _compute_catalog_drift(
     default_omlx_slug: str | None = None,
     configured_api_key: str | None = None,
     expected_api_key: str | None = None,
+    is_loopback: bool = True,
 ) -> dict[str, Any]:
     added = sorted(mid for mid in discovered_by_id if mid not in configured_ctx)
     removed = sorted(mid for mid in configured_ctx if mid not in discovered_by_id and mid in managed_pool)
@@ -1392,7 +1412,10 @@ def _compute_catalog_drift(
         if (default_omlx_slug and discovered_by_id and default_omlx_slug not in discovered_by_id)
         else None
     )
-    auth_drift = bool(expected_api_key and configured_api_key != expected_api_key)
+    auth_drift = bool(
+        (expected_api_key and configured_api_key != expected_api_key)
+        or (not is_loopback and not expected_api_key and _is_managed_local_key(configured_api_key))
+    )
     return {
         "has_drift": bool(added or removed or updated or deleted_default or auth_drift),
         "auth_drift": auth_drift,
@@ -1558,6 +1581,7 @@ def _collect_clients(
             default_omlx_slug=pi_default_omlx_slug,
             configured_api_key=pi_api_key,
             expected_api_key=resolved_key,
+            is_loopback=_is_loopback_url(resolved_base),
         )
         if pi_omlx_models
         else None
@@ -1717,6 +1741,7 @@ def _collect_clients(
             default_omlx_slug=oc_default_omlx_slug,
             configured_api_key=oc_api_key,
             expected_api_key=resolved_key,
+            is_loopback=_is_loopback_url(resolved_base),
         )
         if oc_omlx_models
         else None
