@@ -86,7 +86,7 @@ nonisolated struct LaunchConfig: Sendable, Equatable {
         if let subKeys = auth["sub_keys"] as? [Any], !subKeys.isEmpty {
             return false
         }
-        return (auth["skip_api_key_verification"] as? Bool) != true
+        return true
     }
 
     /// Keeps automatic oMLX admin auth bypass strictly scoped to unconfigured loopback launches.

@@ -541,7 +541,9 @@ struct AlloyTests {
         let server = updated?["server"] as? [String: Any]
         #expect((auth?["skip_api_key_verification"] as? Bool) == true)
         #expect((server?["port"] as? Int) == 8000)
-        // Idempotent second call
+        // Restart recovery stays eligible even when skip_api_key_verification is already persisted on disk
+        #expect(LaunchConfig.canEnableLoopbackAdminAuth(basePath: tmp.path, host: "127.0.0.1", environment: [:]))
+        // Idempotent second write call
         #expect(!makeConfig().ensureLoopbackAdminAuthIfUnconfigured())
 
         // Subsequent non-loopback launch revokes the Alloy-managed bypass so network clients never get unauthenticated access
