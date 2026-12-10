@@ -6,13 +6,18 @@ venv="${OMLX_VENV:-$HOME/.local/share/omlx-venv}"
 python="${OMLX_PYTHON:-$venv/bin/python}"
 if [[ ! -x "$python" && -z "${OMLX_PYTHON:-}" ]]; then python=python3; fi
 
-exec "$python" - "$root/locks/manifest.json" "${OMLX_MODEL_DIR:-$HOME/.omlx/models}" "${OMLX_DRAFT_DIR:-$HOME/.omlx/drafts}" "$@" <<'PY'
+exec "$python" - "$root" "$root/locks/manifest.json" "${OMLX_MODEL_DIR:-}" "${OMLX_DRAFT_DIR:-}" "$@" <<'PY'
 import json
 from pathlib import Path
 import sys
 from huggingface_hub import snapshot_download
 
-manifest_path, models_dir, drafts_dir, *requested = sys.argv[1:]
+repo_root, manifest_path, models_arg, drafts_arg, *requested = sys.argv[1:]
+sys.path.insert(0, repo_root)
+from alloy import omlx
+
+models_dir = Path(models_arg).expanduser() if models_arg else omlx.resolve_model_dirs()[0]
+drafts_dir = Path(drafts_arg).expanduser() if drafts_arg else omlx.resolve_drafts_dir()
 manifest = json.loads(Path(manifest_path).read_text())
 models = {m["slug"]: m for m in manifest["models"]}
 drafts = {d["slug"]: d for d in manifest.get("drafts", [])}
@@ -31,11 +36,11 @@ def fetch(entry: dict, target: Path) -> None:
 needed_drafts = set()
 for slug in selected:
     entry = models[slug]
-    fetch(entry, Path(models_dir).expanduser() / slug)
+    fetch(entry, models_dir / slug)
     if draft := entry.get("dflash"):
         needed_drafts.add(draft)
 
 for draft_slug in sorted(needed_drafts):
     if draft_slug in drafts:
-        fetch(drafts[draft_slug], Path(drafts_dir).expanduser() / draft_slug)
+        fetch(drafts[draft_slug], drafts_dir / draft_slug)
 PY

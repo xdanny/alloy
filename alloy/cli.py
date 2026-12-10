@@ -197,8 +197,18 @@ def _setup(args: argparse.Namespace) -> None:
 
 
 def _download(args: argparse.Namespace) -> None:
+    base_path = omlx.resolve_base_path()
+    model_dir = omlx.resolve_model_dirs(base_path=base_path)[0]
+    drafts_dir = omlx.resolve_drafts_dir(base_path=base_path)
     models = [] if args.all else list(dict.fromkeys(args.models or [STARTER]))
-    _exec_script("download.sh", *models, OMLX_PYTHON=sys.executable)
+    _exec_script(
+        "download.sh",
+        *models,
+        OMLX_PYTHON=sys.executable,
+        OMLX_BASE_PATH=str(base_path),
+        OMLX_MODEL_DIR=str(model_dir),
+        OMLX_DRAFT_DIR=str(drafts_dir),
+    )
 
 
 def _serve(args: argparse.Namespace) -> None:
@@ -237,7 +247,15 @@ def _serve(args: argparse.Namespace) -> None:
 
     if args.apply_profile or args.profile is not None:
         profile = args.profile or "codex-64gb"
-        env = {"OMLX_PORT": str(port)}
+        model_dir = str(omlx.resolve_model_dirs(base_path=base_path)[0])
+        cache_default = str(cache_cfg.get("ssd_cache_dir") or (base_path / "cache"))
+        cache_dir = str(Path(os.getenv("OMLX_CACHE_DIR", cache_default)).expanduser())
+        env = {
+            "OMLX_BASE_PATH": str(base_path),
+            "OMLX_PORT": str(port),
+            "OMLX_MODEL_DIR": model_dir,
+            "OMLX_CACHE_DIR": cache_dir,
+        }
         if args.memory_guard_gb is not None:
             env["OMLX_MEMORY_GUARD_GB"] = str(args.memory_guard_gb)
         _exec_script("serve.sh", profile, **env)

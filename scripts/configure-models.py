@@ -107,9 +107,11 @@ def apply_online(client: Any, models: dict, import_models: set[str], *, explicit
 
 
 def main() -> None:
+    from alloy import omlx
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default=f"http://127.0.0.1:{os.getenv('OMLX_PORT', '8000')}")
-    parser.add_argument("--base-path", type=Path, default=Path(os.getenv("OMLX_BASE_PATH", "~/.omlx")))
+    parser.add_argument("--base-url", default=omlx.resolve_base_url())
+    parser.add_argument("--base-path", type=Path, default=omlx.resolve_base_path())
     parser.add_argument("--model-profile", choices=("64gb", "36gb"), default="64gb")
     parser.add_argument("--offline", action="store_true", help="write settings while the server is stopped")
     parser.add_argument("--server-profile", help="also configure this serving profile (offline only)")
