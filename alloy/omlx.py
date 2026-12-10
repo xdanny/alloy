@@ -14,6 +14,7 @@ import plistlib
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any
 from urllib.error import URLError
@@ -704,6 +705,7 @@ def download_models(
         target.mkdir(parents=True, exist_ok=True)
         print(
             f"Downloading {entry['slug']} ({entry['repo']} @ {entry['revision'][:12]}) -> {target}",
+            file=sys.stderr,
             flush=True,
         )
         downloader(repo_id=entry["repo"], revision=entry["revision"], local_dir=str(target), max_workers=8)

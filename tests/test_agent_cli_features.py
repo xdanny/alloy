@@ -282,6 +282,63 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
                 self.assertEqual(cli.main(["model", "pull"]), 0)
                 self.assertEqual(dl.call_args.kwargs["slugs"], ["qwen4-35b-oq5e-mtp"])
 
+    def test_run_syncs_requested_base_url_for_pi_and_opencode_before_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            pi_dir = root / "pi"
+            pi_dir.mkdir()
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {
+                    "omlx": {
+                        "baseUrl": "http://127.0.0.1:8000/v1",
+                        "apiKey": "old-key",
+                        "models": [{"id": "qwen4-35b-oq6e-mtp"}],
+                    }
+                }
+            }))
+            fake_disc = {
+                "source": "live",
+                "models": [omlx.model_entry_fallback("qwen4-35b-oq6e-mtp", manifest=MANIFEST) | {"loaded": True}],
+            }
+            env = {
+                "OMLX_BASE_PATH": str(base_path),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(omlx, "discover_models", return_value=fake_disc),
+                patch.object(cli.os, "execvpe") as exec_mock,
+            ):
+                rc = cli.main(["run", "pi", "--model", "qwen4-6bit", "--base-url", "http://127.0.0.1:9000"])
+            self.assertEqual(rc, 0)
+            exec_mock.assert_called_once()
+            saved = json.loads((pi_dir / "models.json").read_text())
+            self.assertEqual(saved["providers"]["omlx"]["baseUrl"], "http://127.0.0.1:9000/v1")
+
+    def test_json_commands_keep_download_progress_off_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            env = {"OMLX_BASE_PATH": str(base_path)}
+            fake_snap = lambda **_kw: None
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(omlx, "compute_hardware_serve_defaults", return_value={"physical_gb": 64.0}),
+                patch("huggingface_hub.snapshot_download", side_effect=fake_snap),
+            ):
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = cli.main(["model", "pull", "qwen4-6bit", "--json"])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(out_buf.getvalue())
+            self.assertEqual(len(parsed["downloaded"]), 2)
+            self.assertIn("Downloading qwen4-35b-oq6e-mtp", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

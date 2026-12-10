@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 from typing import Any
 
 from alloy import diagnostics, harnesses, omlx, profiles, skill
@@ -28,13 +29,18 @@ def ensure_pinned_runtime(manifest: Mapping[str, Any]) -> dict[str, Any]:
     if not ready:
         diagnostics.capture_command("xcrun", "metal", "--version")
         if not python.is_file():
-            subprocess.run(["uv", "venv", "--seed", "--python", runtime["python"], str(venv)], check=True)
+            subprocess.run(
+                ["uv", "venv", "--seed", "--python", runtime["python"], str(venv)],
+                stdout=sys.stderr,
+                check=True,
+            )
         source = f"omlx @ git+https://github.com/{runtime['repo']}.git@{runtime['revision']}"
         subprocess.run(
             [
                 "uv", "pip", "install", "--python", str(python), "--no-cache", "--reinstall-package", "omlx",
                 source, f"mlx=={runtime['mlx']}", "xgrammar", "tiktoken",
             ],
+            stdout=sys.stderr,
             check=True,
             env=os.environ | runtime["build_env"],
         )
