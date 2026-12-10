@@ -269,7 +269,7 @@ def _run_cmd(args: argparse.Namespace) -> None:
         client=args.client,
         model=model_slug,
         thinking=args.thinking,
-        context_window=args.context,
+        context_window=args.context if args.context is not None else 1_048_576,
         base_url=args.base_url,
         opus_model=ALIASES.get(args.opus, args.opus) if args.opus else None,
         sonnet_model=ALIASES.get(args.sonnet, args.sonnet) if args.sonnet else None,
@@ -291,6 +291,7 @@ def _run_cmd(args: argparse.Namespace) -> None:
             client=args.client,
             model=model_slug,
             thinking=args.thinking,
+            context_window=args.context,
             base_url=args.base_url,
             make_default=False,
             dry_run=False,
@@ -512,7 +513,7 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     run_p.add_argument("client", choices=("pi", "codex", "opencode", "claude"))
     run_p.add_argument("--model", default=None, help="Model alias or slug (auto-picks loaded/recommended if omitted)")
     run_p.add_argument("--thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh"), default="high")
-    run_p.add_argument("--context", type=int, default=1_048_576)
+    run_p.add_argument("--context", type=int, default=None)
     run_p.add_argument("--base-url", default=default_base_url)
     run_p.add_argument("--opus", default=None)
     run_p.add_argument("--sonnet", default=None)

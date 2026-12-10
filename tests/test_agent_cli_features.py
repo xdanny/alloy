@@ -498,11 +498,12 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
                 patch.object(omlx, "discover_models", return_value=fake_disc),
                 patch.object(cli.os, "execvpe") as exec_mock,
             ):
-                rc = cli.main(["run", "pi", "--model", "inkling", "--base-url", "http://127.0.0.1:8000"])
+                rc = cli.main(["run", "pi", "--model", "inkling", "--context", "8192", "--base-url", "http://127.0.0.1:8000"])
             self.assertEqual(rc, 0)
             exec_mock.assert_called_once()
-            saved_ids = {m["id"] for m in json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["models"]}
-            self.assertIn("inkling-2-mini-oq4e-mtp", saved_ids)
+            saved_by_id = {m["id"]: m for m in json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["models"]}
+            self.assertIn("inkling-2-mini-oq4e-mtp", saved_by_id)
+            self.assertEqual(saved_by_id["inkling-2-mini-oq4e-mtp"]["contextWindow"], 8192)
 
     def test_json_commands_keep_download_progress_off_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
