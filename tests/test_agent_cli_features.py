@@ -359,11 +359,13 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
                 with self.subTest(client=client):
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
-                        rc = cli.main(["run", client, "--json", "--", "--version"])
+                        rc = cli.main(["run", client, "--model", "qwen4-6bit", "--json", "--", "-p", "hi", "--version"])
                     self.assertEqual(rc, 0)
                     data = json.loads(buf.getvalue())
                     self.assertEqual(data["client"], client)
                     self.assertEqual(data["model"], "qwen4-35b-oq6e-mtp")
+                    self.assertIn("-p", data["argv"])
+                    self.assertIn("hi", data["argv"])
                     self.assertIn("--version", data["argv"])
 
     def test_help_shows_only_the_eight_lean_top_level_commands(self) -> None:

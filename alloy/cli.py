@@ -635,7 +635,15 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     manifest = _read_json(ROOT / "locks" / "manifest.json")
     parser = _parser(manifest)
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough: list[str] = []
+    if raw_argv and raw_argv[0] == "run" and "--" in raw_argv:
+        sep = raw_argv.index("--")
+        passthrough = raw_argv[sep + 1:]
+        raw_argv = raw_argv[:sep]
+    args = parser.parse_args(raw_argv)
+    if passthrough:
+        args.harness_args = [*(getattr(args, "harness_args", None) or []), *passthrough]
     args.manifest = manifest
     try:
         args.run(args)
