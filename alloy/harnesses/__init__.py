@@ -277,6 +277,7 @@ def build_launch_command(
     haiku_model: str | None = None,
     cross_session: bool = False,
     cwd: str | None = None,
+    extra_args: tuple[str, ...] = (),
     binary_finder: Callable[[str], str | None] | None = None,
     repo_root: Path = omlx.ROOT,
 ) -> dict[str, Any]:
@@ -292,6 +293,7 @@ def build_launch_command(
         haiku_model=haiku_model,
         cross_session=cross_session,
         cwd=cwd,
+        extra_args=extra_args,
         binary_finder=binary_finder,
         repo_root=repo_root,
     )

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,22 +15,14 @@ from bench.coding.grader import extract_code, grade
 from bench.serving.api import parse_sse
 from bench.serving.corpus import exact_prompt
 from bench.serving.protocol_smoke import PATH, ProtocolError, read_response
-from alloy import cli
+from alloy import cli, profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_script(name: str):
-    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts" / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 class CoreSuiteTests(unittest.TestCase):
     def test_locks_and_profiles_integrity(self):
-        cfg = _load_script("configure-models")
-        manifest = cfg.read_json(ROOT / "locks/manifest.json")
+        manifest = json.loads((ROOT / "locks/manifest.json").read_text())
         self.assertTrue(all(len(m["revision"]) == 40 for m in manifest["models"]))
         self.assertTrue(all(len(d["revision"]) == 40 for d in manifest["drafts"]))
         self.assertEqual(set(cli.ALIASES.values()), {m["slug"] for m in manifest["models"]})
@@ -40,9 +30,9 @@ class CoreSuiteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # DFlash2 falls back to MTP depth 2 when draft directory is missing.
-            spec64 = cfg.read_json(ROOT / "profiles/models-64gb.json")
+            spec64 = json.loads((ROOT / "profiles/models-64gb.json").read_text())
             mtp_avail = {m["slug"] for m in manifest["models"] if m["mtp"].get("available")}
-            resolved = cfg.resolve_speculative(
+            resolved = profiles.resolve_speculative(
                 "qwen4-35b-oq6e-mtp", spec64["defaults"] | spec64["models"]["qwen4-35b-oq6e-mtp"],
                 root / "empty-drafts", mtp_avail,
             )
@@ -51,9 +41,9 @@ class CoreSuiteTests(unittest.TestCase):
             self.assertEqual(resolved["mtp_fixed_depth"], 2)
 
             # Offline profile write never double-nests cache settings.
-            servers = cfg.read_json(ROOT / "profiles/servers.json")
-            cfg.apply_offline(root, {"qwen4-35b-oq5e-mtp": resolved}, servers["codex-36gb"])
-            saved = cfg.read_json(root / "settings.json")
+            servers = json.loads((ROOT / "profiles/servers.json").read_text())
+            profiles.write_offline_profile(root, {"qwen4-35b-oq5e-mtp": resolved}, servers["codex-36gb"])
+            saved = json.loads((root / "settings.json").read_text())
             self.assertFalse(saved["model"]["model_fallback"])
             self.assertTrue(saved["cache"]["enabled"])
             self.assertNotIn("cache", saved["cache"])

@@ -66,12 +66,15 @@ fi
 
 echo "1/3 Preparing Python environment..."
 (cd "$REPO_DIR" && uv sync)
-"$REPO_DIR/.venv/bin/python" -c "import bench.serving.api, alloy.cli, alloy.studio, alloy.mcp_server"
-TMP_CFG_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/alloy-cfg-check.XXXXXX")"
-trap 'rm -rf "$TMP_CFG_CHECK"' EXIT
-"$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/configure-models.py" \
-    --offline --base-path "$TMP_CFG_CHECK" --model-profile 64gb --server-profile codex-64gb >/dev/null
-rm -rf "$TMP_CFG_CHECK"
+"$REPO_DIR/.venv/bin/python" -c '
+import json, pathlib, tempfile
+from alloy import cli, harnesses, mcp_server, omlx, plan, profiles, studio
+import bench.serving.api
+
+manifest = json.loads((omlx.ROOT / "locks" / "manifest.json").read_text(encoding="utf-8"))
+with tempfile.TemporaryDirectory(prefix="alloy-cfg-check-") as tmp:
+    profiles.apply_offline(manifest, base_path=pathlib.Path(tmp), model_profile="64gb", server_profile="codex-64gb")
+'
 
 if [[ "$INSTALL_CLI" == true ]]; then
     echo "2/3 Installing global alloy CLI via uv tool..."

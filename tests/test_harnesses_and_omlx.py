@@ -81,7 +81,7 @@ class OMLXAppInteropTests(unittest.TestCase):
             fake_manifest = {"runtime": {"venv": str(root / "missing-venv")}}
             self.assertEqual(omlx.find_binary(fake_manifest, base_path=root / "base", env={}), str(shim))
 
-    def test_download_passes_resolved_omlx_base_model_and_draft_dirs(self) -> None:
+    def test_download_targets_resolved_omlx_base_model_and_draft_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bootstrap = root / "base-path"
@@ -93,6 +93,11 @@ class OMLXAppInteropTests(unittest.TestCase):
                 "model": {"model_dirs": [str(custom_models), str(custom_base / "models")]},
             }))
 
+            calls: list[tuple[str, str, str]] = []
+
+            def fake_snapshot(*, repo_id: str, revision: str, local_dir: str, max_workers: int) -> None:
+                calls.append((repo_id, revision, local_dir))
+
             clean_env = {
                 k: v for k, v in os.environ.items()
                 if k not in ("OMLX_BASE_PATH", "OMLX_MODEL_DIR", "OMLX_DRAFT_DIR")
@@ -100,16 +105,56 @@ class OMLXAppInteropTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, clean_env, clear=True),
                 patch.object(omlx, "OMLX_APP_BOOTSTRAP_FILE", bootstrap),
-                patch.object(cli, "_exec_script") as exec_script,
             ):
-                cli.main(["download", "--model", "qwen4-6bit"])
+                written = omlx.download_models(MANIFEST, slugs=["qwen4-35b-oq6e-mtp"], downloader=fake_snapshot)
 
-            exec_script.assert_called_once()
-            args, kwargs = exec_script.call_args
-            self.assertEqual(args, ("download.sh", "qwen4-35b-oq6e-mtp"))
-            self.assertEqual(kwargs["OMLX_BASE_PATH"], str(custom_base))
-            self.assertEqual(kwargs["OMLX_MODEL_DIR"], str(custom_models))
-            self.assertEqual(kwargs["OMLX_DRAFT_DIR"], str(custom_base / "drafts"))
+            self.assertEqual(
+                [str(p) for p in written],
+                [str(custom_models / "qwen4-35b-oq6e-mtp"), str(custom_base / "drafts" / "qwen4-35b-dflash2")],
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertTrue((custom_models / "qwen4-35b-oq6e-mtp" / ".alloy-snapshot.json").is_file())
+            self.assertTrue((custom_base / "drafts" / "qwen4-35b-dflash2" / ".alloy-snapshot.json").is_file())
+
+    def test_profile_serve_and_codex_run_directly_without_shell_wrappers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_omlx = root / "omlx"
+            fake_omlx.write_text("#!/bin/sh\n")
+            fake_omlx.chmod(0o755)
+            base = root / "omlx-base"
+            base.mkdir()
+            env = {
+                "OMLX_BIN": str(fake_omlx),
+                "OMLX_BASE_PATH": str(base),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(root / "pi"),
+                "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(cli.socket, "create_connection", side_effect=ConnectionRefusedError),
+                patch.object(cli.os, "execvpe") as exec_mock,
+            ):
+                cli.main(["serve", "--profile", "codex-36gb", "--port", "8144"])
+
+            argv = exec_mock.call_args.args[1]
+            self.assertEqual(argv[:2], [str(fake_omlx), "serve"])
+            self.assertEqual(argv[argv.index("--memory-guard-gb") + 1], "27")
+            self.assertEqual(argv[argv.index("--port") + 1], "8144")
+            self.assertTrue((base / "model_settings.json").is_file())
+            self.assertFalse(json.loads((base / "settings.json").read_text())["model"]["model_fallback"])
+
+            with (
+                patch.dict(os.environ, env | {"OMLX_PORT": "8144"}, clear=False),
+                patch.object(cli.os, "execvpe") as codex_exec,
+            ):
+                cli.main(["codex", "qwen4-6bit", "--", "exec", "hi"])
+            codex_argv = codex_exec.call_args.args[1]
+            self.assertEqual(
+                codex_argv,
+                [str(fake_omlx), "launch", "codex", "--model", "qwen4-35b-oq6e-mtp", "--host", "127.0.0.1", "--port", "8144", "--", "exec", "hi"],
+            )
 
 
 class HarnessSeamAndZero401Tests(unittest.TestCase):

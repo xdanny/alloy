@@ -300,11 +300,19 @@ class CodexHarness(Harness):
         }
 
     def build_launch_command(self, ctx: LaunchContext) -> dict[str, Any]:
-        _, _, port = omlx.normalize_urls(ctx.base_url)
+        root_url, _, port = omlx.normalize_urls(ctx.base_url)
+        host = omlx.connectable_host(omlx.urlparse(root_url).hostname)
         omlx_bin = omlx.find_binary(ctx.manifest) or "omlx"
-        argv = [omlx_bin, "launch", "codex", "--model", ctx.model, "--port", str(port)]
+        argv = [omlx_bin, "launch", "codex", "--model", ctx.model, "--host", host, "--port", str(port)]
+        passthrough: list[str] = []
         if ctx.cwd:
-            argv.extend(["--", "-C", ctx.cwd])
+            passthrough.extend(["-C", ctx.cwd])
+        extra = list(ctx.extra_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        passthrough.extend(extra)
+        if passthrough:
+            argv.extend(["--", *passthrough])
         shell = shlex.join(argv)
         return {
             "client": self.id,

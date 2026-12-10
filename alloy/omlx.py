@@ -674,3 +674,95 @@ def discover_models(
 
     scan_dirs: Path | Sequence[Path] = models_dir if models_dir is not None else resolve_model_dirs()
     return {"source": "disk", "models": discover_models_from_disk(scan_dirs, manifest=manifest)}
+
+
+def download_models(
+    manifest: Mapping[str, Any],
+    slugs: Sequence[str] | None = None,
+    *,
+    base_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    downloader: Callable[..., Any] | None = None,
+) -> list[Path]:
+    """Download pinned model snapshots (and matching DFlash2 drafts) into the resolved oMLX dirs."""
+    models_by_slug = {m["slug"]: m for m in manifest.get("models", [])}
+    drafts_by_slug = {d["slug"]: d for d in manifest.get("drafts", [])}
+    selected = list(dict.fromkeys(slugs)) if slugs else list(models_by_slug)
+    if unknown := [s for s in selected if s not in models_by_slug]:
+        raise ValueError(f"Unknown model slug(s): {', '.join(unknown)}")
+
+    if downloader is None:
+        from huggingface_hub import snapshot_download
+
+        downloader = snapshot_download
+
+    resolved_base = base_path.expanduser() if base_path is not None else resolve_base_path(env)
+    models_dir = resolve_model_dirs(base_path=resolved_base, env=env)[0]
+    drafts_dir = resolve_drafts_dir(base_path=resolved_base, env=env)
+
+    def _fetch(entry: Mapping[str, Any], target: Path) -> Path:
+        target.mkdir(parents=True, exist_ok=True)
+        print(
+            f"Downloading {entry['slug']} ({entry['repo']} @ {entry['revision'][:12]}) -> {target}",
+            flush=True,
+        )
+        downloader(repo_id=entry["repo"], revision=entry["revision"], local_dir=str(target), max_workers=8)
+        (target / ".alloy-snapshot.json").write_text(
+            json.dumps({"repo": entry["repo"], "revision": entry["revision"]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return target
+
+    written: list[Path] = []
+    needed_drafts: set[str] = set()
+    for slug in selected:
+        entry = models_by_slug[slug]
+        written.append(_fetch(entry, models_dir / slug))
+        if draft := entry.get("dflash"):
+            needed_drafts.add(str(draft))
+
+    for draft_slug in sorted(needed_drafts):
+        if draft_slug in drafts_by_slug:
+            written.append(_fetch(drafts_by_slug[draft_slug], drafts_dir / draft_slug))
+    return written
+
+
+def build_serve_command(
+    omlx_bin: str,
+    *,
+    base_path: Path,
+    host: str,
+    port: int,
+    model_dir: Path,
+    cache_dir: Path,
+    memory_guard_args: Sequence[str],
+    extra_args: Sequence[str] = (),
+    cache_enabled: bool = True,
+    write_through: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build deterministic `(argv, env)` for launching `omlx serve`."""
+    base_env = dict(os.environ if env is None else env)
+    merged_env = base_env | {
+        "OMLX_CACHE_ENABLED": "true" if cache_enabled else "false",
+        "OMLX_HOT_CACHE_ONLY": "false",
+        "OMLX_HOT_CACHE_WRITE_THROUGH": "true" if write_through else "false",
+        "OMLX_MARKITDOWN_ENABLED": "false",
+        "OMLX_DECODE_BURST_MAX_STEPS": base_env.get("OMLX_DECODE_BURST_MAX_STEPS", "64"),
+        "OMLX_DECODE_BURST_BUDGET_SINGLE_S": base_env.get("OMLX_DECODE_BURST_BUDGET_SINGLE_S", "0.2"),
+    }
+    argv = [
+        omlx_bin,
+        "serve",
+        "--base-path", str(base_path),
+        "--host", host,
+        "--port", str(port),
+        "--model-dir", str(model_dir),
+        "--paged-ssd-cache-dir", str(cache_dir),
+        "--no-hf-cache",
+        *memory_guard_args,
+        "--max-concurrent-requests", "4",
+        "--sse-keepalive-mode", "chunk",
+        *extra_args,
+    ]
+    return argv, merged_env

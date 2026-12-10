@@ -93,6 +93,7 @@ class LaunchContext:
     haiku_model: str | None = None
     cross_session: bool = False
     cwd: str | None = None
+    extra_args: tuple[str, ...] = ()
     binary_finder: Callable[[str], str | None] | None = None
     repo_root: Path = field(default_factory=lambda: omlx.ROOT)
 

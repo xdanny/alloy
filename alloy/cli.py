@@ -11,9 +11,8 @@ import platform
 import socket
 import subprocess
 import sys
-from urllib.parse import urlparse
 
-from alloy import harnesses, omlx
+from alloy import harnesses, omlx, profiles
 from alloy.omlx import (
     ALIASES,
     ALLOY_KEY_PREFIX as _ALLOY_KEY_PREFIX,
@@ -197,18 +196,8 @@ def _setup(args: argparse.Namespace) -> None:
 
 
 def _download(args: argparse.Namespace) -> None:
-    base_path = omlx.resolve_base_path()
-    model_dir = omlx.resolve_model_dirs(base_path=base_path)[0]
-    drafts_dir = omlx.resolve_drafts_dir(base_path=base_path)
-    models = [] if args.all else list(dict.fromkeys(args.models or [STARTER]))
-    _exec_script(
-        "download.sh",
-        *models,
-        OMLX_PYTHON=sys.executable,
-        OMLX_BASE_PATH=str(base_path),
-        OMLX_MODEL_DIR=str(model_dir),
-        OMLX_DRAFT_DIR=str(drafts_dir),
-    )
+    slugs = None if args.all else list(dict.fromkeys(args.models or [STARTER]))
+    omlx.download_models(args.manifest, slugs=slugs)
 
 
 def _serve(args: argparse.Namespace) -> None:
@@ -245,61 +234,64 @@ def _serve(args: argparse.Namespace) -> None:
             return
         raise RuntimeError(f"Port {port} is already in use.")
 
-    if args.apply_profile or args.profile is not None:
-        profile = args.profile or "codex-64gb"
-        model_dir = str(omlx.resolve_model_dirs(base_path=base_path)[0])
-        cache_default = str(cache_cfg.get("ssd_cache_dir") or (base_path / "cache"))
-        cache_dir = str(Path(os.getenv("OMLX_CACHE_DIR", cache_default)).expanduser())
-        env = {
-            "OMLX_BASE_PATH": str(base_path),
-            "OMLX_PORT": str(port),
-            "OMLX_MODEL_DIR": model_dir,
-            "OMLX_CACHE_DIR": cache_dir,
-        }
-        if args.memory_guard_gb is not None:
-            env["OMLX_MEMORY_GUARD_GB"] = str(args.memory_guard_gb)
-        _exec_script("serve.sh", profile, **env)
-        return
-
     omlx_bin = omlx.find_binary(args.manifest, base_path=base_path)
     if not omlx_bin:
         raise RuntimeError("oMLX binary not found. Run 'alloy setup --no-download' or install oMLX.app first.")
 
-    hw = omlx.compute_hardware_serve_defaults()
-    guard_gb = args.memory_guard_gb if args.memory_guard_gb is not None else hw["auto_guard_gb"]
-    guard_str = str(int(guard_gb)) if float(guard_gb).is_integer() else f"{guard_gb:g}"
-    model_dir = str(omlx.resolve_model_dirs(base_path=base_path)[0])
+    model_dir = omlx.resolve_model_dirs(base_path=base_path)[0]
     cache_default = str(cache_cfg.get("ssd_cache_dir") or (base_path / "cache"))
-    cache_dir = str(Path(os.getenv("OMLX_CACHE_DIR", cache_default)).expanduser())
+    cache_dir = Path(os.getenv("OMLX_CACHE_DIR", cache_default)).expanduser()
 
-    env = os.environ | {
-        "OMLX_CACHE_ENABLED": "true",
-        "OMLX_HOT_CACHE_ONLY": "false",
-        "OMLX_HOT_CACHE_WRITE_THROUGH": "true",
-        "OMLX_MARKITDOWN_ENABLED": "false",
-        "OMLX_DECODE_BURST_MAX_STEPS": os.getenv("OMLX_DECODE_BURST_MAX_STEPS", "64"),
-        "OMLX_DECODE_BURST_BUDGET_SINGLE_S": os.getenv("OMLX_DECODE_BURST_BUDGET_SINGLE_S", "0.2"),
-    }
-    cmd = [
-        omlx_bin,
-        "serve",
-        "--base-path", str(base_path),
-        "--host", host,
-        "--port", str(port),
-        "--model-dir", model_dir,
-        "--paged-ssd-cache-dir", cache_dir,
-        "--no-hf-cache",
-        "--memory-guard-gb", guard_str,
-        "--hot-cache-max-size", hw["hot_cache_max_size"],
-        "--hot-cache-write-through",
-        "--paged-ssd-cache-max-size", hw["ssd_cache_max_size"],
-        "--max-concurrent-requests", "4",
-        "--sse-keepalive-mode", "chunk",
-    ]
-    omlx.ensure_loopback_auth(base_path, host, env)
+    if args.apply_profile or args.profile is not None:
+        profile = args.profile or "codex-64gb"
+        model_profile = os.getenv("OMLX_MODEL_PROFILE") or ("36gb" if profile == "codex-36gb" else "64gb")
+        profile_args = profiles.apply_offline(
+            args.manifest,
+            base_path=base_path,
+            model_profile=model_profile,
+            server_profile=profile,
+            host=host,
+        )
+        if args.memory_guard_gb is not None:
+            guard_str = str(int(args.memory_guard_gb)) if float(args.memory_guard_gb).is_integer() else f"{args.memory_guard_gb:g}"
+            guard_args = ["--memory-guard-gb", guard_str]
+        else:
+            guard_args = profiles.default_memory_guard_for_profile(profile)
+        argv, env = omlx.build_serve_command(
+            omlx_bin,
+            base_path=base_path,
+            host=host,
+            port=port,
+            model_dir=model_dir,
+            cache_dir=cache_dir,
+            memory_guard_args=guard_args,
+            extra_args=profile_args,
+            cache_enabled=(profile != "bench-nocache"),
+            write_through=(not profile.startswith("bench-")),
+        )
+    else:
+        hw = omlx.compute_hardware_serve_defaults()
+        guard_gb = args.memory_guard_gb if args.memory_guard_gb is not None else hw["auto_guard_gb"]
+        guard_str = str(int(guard_gb)) if float(guard_gb).is_integer() else f"{guard_gb:g}"
+        argv, env = omlx.build_serve_command(
+            omlx_bin,
+            base_path=base_path,
+            host=host,
+            port=port,
+            model_dir=model_dir,
+            cache_dir=cache_dir,
+            memory_guard_args=["--memory-guard-gb", guard_str],
+            extra_args=[
+                "--hot-cache-max-size", hw["hot_cache_max_size"],
+                "--hot-cache-write-through",
+                "--paged-ssd-cache-max-size", hw["ssd_cache_max_size"],
+            ],
+        )
+        omlx.ensure_loopback_auth(base_path, host, env)
+
     if synced := _reconcile_harnesses_safely(args.manifest, connect_url, env=env):
         print(f"Synced oMLX API key to: {', '.join(synced)}", flush=True)
-    os.execvpe(cmd[0], cmd, env)
+    os.execvpe(argv[0], argv, env)
 
 
 def _parse_kv_value(raw: str) -> object:
@@ -371,19 +363,23 @@ def _sync_cmd(args: argparse.Namespace) -> None:
 
 
 def _configure(args: argparse.Namespace) -> None:
-    models = [part for model in args.model or () for part in ("--model", model)]
-    _exec_script("configure-models.py", "--base-url", args.base_url,
-                 "--model-profile", args.model_profile, *models, python=sys.executable)
+    profiles.apply_online(
+        args.manifest,
+        base_url=args.base_url,
+        model_profile=args.model_profile,
+        models=args.model or None,
+    )
 
 
 def _codex(args: argparse.Namespace) -> None:
-    parsed = urlparse(omlx.resolve_base_url())
-    env: dict[str, str] = {}
-    if not os.getenv("OMLX_HOST") and parsed.hostname:
-        env["OMLX_HOST"] = parsed.hostname
-    if not os.getenv("OMLX_PORT") and parsed.port:
-        env["OMLX_PORT"] = str(parsed.port)
-    _exec_script("codex-launch.sh", args.model, "--", *args.codex_args, **env)
+    cmd = harnesses.build_launch_command(
+        args.manifest,
+        client="codex",
+        model=args.model,
+        base_url=omlx.resolve_base_url(),
+        extra_args=tuple(args.codex_args),
+    )
+    os.execvpe(cmd["argv"][0], cmd["argv"], os.environ)
 
 
 def _pi(args: argparse.Namespace) -> None:
@@ -464,7 +460,7 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
 
     serve = commands.add_parser("serve", help="Start oMLX cleanly with auto RAM guard (pass --profile for benchmark presets)")
     serve.add_argument("--profile", choices=("codex-64gb", "codex-36gb", "bench-nocache", "bench-ssd-only"), default=None)
-    serve.add_argument("--apply-profile", action="store_true", help="Apply offline benchmark profile via scripts/serve.sh before starting")
+    serve.add_argument("--apply-profile", action="store_true", help="Apply offline benchmark profile before starting")
     serve.add_argument("--host", default=None)
     serve.add_argument("--port", type=_port, default=None)
     serve.add_argument("--memory-guard-gb", type=_memory, default=os.getenv("OMLX_MEMORY_GUARD_GB"))

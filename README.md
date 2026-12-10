@@ -195,7 +195,7 @@ We chose `oMLX` (`9d090f1`) because it ran the five 3-track checkpoints plus `oQ
 Benchmarks require an installed `oMLX` runtime (`alloy setup --no-download`), a foreground server in a separate terminal (`alloy serve --profile …` writes profile settings offline, unlike plain `alloy serve`), an idle server for the serving track, and Codex CLI plus Node and Cargo for the Codex fixtures. `alloy bench --full` runs all six current manifest models with coding thinking **off** by default (it does not reproduce the 5-model MTP baseline verbatim).
 
 ```bash
-# Terminal 1: start reproducible benchmark server profile (scripts/serve.sh)
+# Terminal 1: start reproducible benchmark server profile
 alloy serve --profile codex-64gb     # or --profile codex-36gb
 
 # Terminal 2: download pinned checkpoints and run benchmarks
