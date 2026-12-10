@@ -59,7 +59,6 @@ __all__ = [
     "compare_versions",
     "compute_catalog_drift",
     "configure_harness",
-    "configure_mcp",
     "find_executable",
     "get_harness",
     "inspect_clients",
@@ -245,58 +244,6 @@ def inspect_clients(
         "discovered_models": ctx.discovered_ids,
         "discovery_source": discovery["source"],
     }
-
-
-def configure_mcp(
-    *,
-    client: str,
-    base_url: str | None = None,
-    dry_run: bool = False,
-    expected_hash: str | None = None,
-    repo_root: Path = omlx.ROOT,
-) -> dict[str, Any]:
-    """Register the `alloy` stdio MCP server in a harness that supports automatic MCP config."""
-    harness = _BY_NAME.get(client)
-    if harness is None or not harness.supports_mcp:
-        raise ValueError(f"Auto MCP registration is not supported for client: {client}")
-    plan = ConfigPlan(dry_run=dry_run, expected_hash=expected_hash)
-    res = harness.plan_mcp(plan, base_url=base_url or omlx.resolve_base_url(), repo_root=repo_root)
-    return plan.finish(res)
-
-
-def configure_mcp_many(
-    clients: Sequence[str] | None = None,
-    *,
-    base_url: str | None = None,
-    dry_run: bool = False,
-    expected_hash: str | None = None,
-    repo_root: Path = omlx.ROOT,
-    binary_finder: Callable[[str], str | None] | None = None,
-) -> dict[str, Any]:
-    """Register Alloy MCP across one or more MCP-capable harnesses in one atomic ConfigPlan."""
-    resolved_url = base_url or omlx.resolve_base_url()
-    if clients is None:
-        selected = [
-            h for h in HARNESSES
-            if h.supports_mcp and ((binary_finder(h.id) if binary_finder else h.find_binary()) is not None)
-        ]
-    else:
-        selected = []
-        seen: set[str] = set()
-        for raw in clients:
-            h = get_harness(raw)
-            if not h.supports_mcp:
-                raise ValueError(f"Harness {raw!r} does not support Alloy MCP registration")
-            if h.id not in seen:
-                selected.append(h)
-                seen.add(h.id)
-
-    plan = ConfigPlan(dry_run=dry_run, expected_hash=expected_hash)
-    configured_clients: list[str] = []
-    for h in selected:
-        h.plan_mcp(plan, base_url=resolved_url, repo_root=repo_root)
-        configured_clients.append(h.id)
-    return plan.finish({"clients": configured_clients, "base_url": resolved_url})
 
 
 def build_launch_command(

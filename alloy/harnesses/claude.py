@@ -1,21 +1,14 @@
-"""Claude Code coding harness adapter (~/.claude.json MCP + launch-scoped Anthropic env)."""
+"""Claude Code coding harness adapter (launch-scoped Anthropic /v1/messages env)."""
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import shlex
 from typing import Any
 
 from alloy import omlx
-from alloy.harnesses.base import (
-    Harness,
-    InspectContext,
-    LaunchContext,
-    shell_api_key,
-)
-from alloy.plan import ConfigPlan, read_json
+from alloy.harnesses.base import Harness, InspectContext, LaunchContext, shell_api_key
 
 
 class ClaudeHarness(Harness):
@@ -28,34 +21,12 @@ class ClaudeHarness(Harness):
     npm_package = "@anthropic-ai/claude-code"
     install_hint = "npm install -g @anthropic-ai/claude-code"
     supports_sync = False
-    supports_mcp = True
 
     def config_path(self) -> Path:
         return Path(os.getenv("CLAUDE_CONFIG_PATH", "~/.claude.json")).expanduser()
 
-    def plan_mcp(self, plan: ConfigPlan, *, base_url: str, repo_root: Path = omlx.ROOT) -> dict[str, Any]:
-        root_url, _, _ = omlx.normalize_urls(base_url)
-        config_path = self.config_path()
-        updated = plan.read_json(config_path)
-        updated.setdefault("mcpServers", {})
-        updated["mcpServers"]["alloy"] = {
-            "type": "stdio",
-            "command": "uv",
-            "args": ["run", "--directory", str(repo_root), "alloy", "mcp"],
-            "env": {"OMLX_BASE_URL": root_url},
-        }
-        plan.write(config_path, json.dumps(updated, indent=2) + "\n")
-        return {"client": "claude-mcp"}
-
     def inspect(self, ctx: InspectContext) -> dict[str, Any]:
         binary, version = self._resolve_binary_and_version(ctx)
-        config_path = self.config_path()
-        mcp_registered = False
-        if config_path.is_file():
-            try:
-                mcp_registered = isinstance(read_json(config_path).get("mcpServers", {}).get("alloy"), dict)
-            except (OSError, ValueError):
-                pass
         return {
             "id": self.id,
             "display_name": self.display_name,
@@ -64,16 +35,13 @@ class ClaudeHarness(Harness):
             "version": version,
             "protocol": self.protocol,
             "install_hint": self.install_hint,
-            "config_paths": [str(config_path)],
+            "config_paths": [str(self.config_path())],
             "configured": binary is not None,
             "launch_scoped": True,
             "omlx_models": ctx.discovered_ids,
             "current_default": None,
             "drift": None,
             "catalog_drift": None,
-            "mcp_registered": mcp_registered,
-            "mcp_config_path": str(config_path),
-            "mcp_supports_auto": True,
             "note": "Uses Anthropic /v1/messages via `omlx launch claude` (disables LSP tool to preserve KV prefix cache; sets auto-compact window for 100K-1M).",
         }
 

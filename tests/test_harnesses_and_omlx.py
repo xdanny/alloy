@@ -149,7 +149,7 @@ class OMLXAppInteropTests(unittest.TestCase):
                 patch.dict(os.environ, env | {"OMLX_PORT": "8144"}, clear=False),
                 patch.object(cli.os, "execvpe") as codex_exec,
             ):
-                cli.main(["codex", "qwen4-6bit", "--", "exec", "hi"])
+                cli.main(["run", "codex", "--model", "qwen4-6bit", "--", "exec", "hi"])
             codex_argv = codex_exec.call_args.args[1]
             self.assertEqual(
                 codex_argv,

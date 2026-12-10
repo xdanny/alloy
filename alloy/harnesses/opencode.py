@@ -49,7 +49,6 @@ class OpenCodeHarness(Harness):
     npm_package = "opencode-ai"
     install_hint = "curl -fsSL https://opencode.ai/install | bash"
     supports_sync = True
-    supports_mcp = True
 
     def config_path(self) -> Path:
         return Path(os.getenv("OPENCODE_CONFIG_PATH", "~/.config/opencode/opencode.json")).expanduser()
@@ -133,20 +132,6 @@ class OpenCodeHarness(Harness):
             "warnings": warnings,
         }
 
-    def plan_mcp(self, plan: ConfigPlan, *, base_url: str, repo_root: Path = omlx.ROOT) -> dict[str, Any]:
-        root_url, _, _ = omlx.normalize_urls(base_url)
-        config_path = self.config_path()
-        updated = plan.read_json(config_path)
-        updated.setdefault("mcp", {})
-        updated["mcp"]["alloy"] = {
-            "type": "local",
-            "command": ["uv", "run", "--directory", str(repo_root), "alloy", "mcp"],
-            "environment": {"OMLX_BASE_URL": root_url},
-            "enabled": True,
-        }
-        plan.write(config_path, json.dumps(updated, indent=2) + "\n", private_json=True)
-        return {"client": "opencode-mcp"}
-
     def inspect(self, ctx: InspectContext) -> dict[str, Any]:
         binary, version = self._resolve_binary_and_version(ctx)
         config_path = self.config_path()
@@ -154,7 +139,6 @@ class OpenCodeHarness(Harness):
         ctx_map: dict[str, int | None] = {}
         default_model: str | None = None
         default_omlx_slug: str | None = None
-        mcp_registered = False
         api_key: str | None = None
 
         if config_path.is_file():
@@ -174,7 +158,6 @@ class OpenCodeHarness(Harness):
                         for mid, mobj in models_dict.items():
                             omlx_models.append(mid)
                             ctx_map[mid] = (mobj.get("limit") or {}).get("context") if isinstance(mobj, dict) else None
-                mcp_registered = isinstance(cfg.get("mcp", {}).get("alloy"), dict)
             except (OSError, ValueError):
                 pass
 
@@ -206,9 +189,6 @@ class OpenCodeHarness(Harness):
             "current_default": default_model,
             "drift": None,
             "catalog_drift": catalog_drift,
-            "mcp_registered": mcp_registered,
-            "mcp_config_path": str(config_path),
-            "mcp_supports_auto": True,
             "note": "Adds/updates provider.omlx cleanly; preserves custom entries and your existing default model unless 'Make default' is checked.",
         }
 

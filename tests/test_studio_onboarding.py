@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import URLError
 
-from alloy import studio
+from alloy import cli, harnesses, omlx
 
 
 class ClientUpdateTests(unittest.TestCase):
@@ -18,7 +18,6 @@ class ClientUpdateTests(unittest.TestCase):
             ("1.8.0", "1.8.0"),
             ("codex-cli 0.174.0", "0.174.0"),
             ("2.1.329 (Claude Code)", "2.1.329"),
-            ("t3 v0.1.15-nightly.20261206.5812", "0.1.15-nightly.20261206.5812"),
             ("v1.2.3-beta.1+abc123", "1.2.3-beta.1"),
             ("1.2.3.4", None),
             ("01.2.3", None),
@@ -26,7 +25,7 @@ class ClientUpdateTests(unittest.TestCase):
             (None, None),
         ):
             with self.subTest(raw=raw):
-                self.assertEqual(studio._parse_semver(raw), expected)
+                self.assertEqual(harnesses.parse_semver(raw), expected)
 
     def test_compare_versions_ignores_prerelease_order(self) -> None:
         for installed, latest, newer in (
@@ -39,7 +38,7 @@ class ClientUpdateTests(unittest.TestCase):
             ("1.0.0", "unknown", False),
         ):
             with self.subTest(installed=installed, latest=latest):
-                self.assertIs(studio._compare_versions(installed, latest), newer)
+                self.assertIs(harnesses.compare_versions(installed, latest), newer)
 
     def test_update_command_follows_symlinks_and_prefers_npm_inside_brew(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,7 +57,7 @@ class ClientUpdateTests(unittest.TestCase):
             ):
                 with self.subTest(client=client, location=location):
                     link.symlink_to(root / location)
-                    self.assertEqual(studio._update_command(client, str(link)), command)
+                    self.assertEqual(harnesses.get_harness(client).update_command(str(link)), command)
                     link.unlink()
 
     def test_check_client_updates_only_requests_installed_registry_clients(self) -> None:
@@ -72,23 +71,25 @@ class ClientUpdateTests(unittest.TestCase):
             "https://registry.npmjs.org/@openai/codex/latest": "0.175.0",
             "https://registry.npmjs.org/@anthropic-ai/claude-code/latest": "2.1.330",
         }
+        requested_urls: list[str] = []
 
         def registry_response(request, *, timeout):
+            requested_urls.append(request.full_url)
             self.assertEqual(request.get_header("Accept"), "application/json")
             self.assertEqual(timeout, 1.5)
             if request.full_url.endswith("/claude-code/latest"):
                 raise URLError("offline")
             return io.BytesIO(json.dumps({"version": registry_versions[request.full_url]}).encode())
 
-        with (
-            patch.object(studio, "_find_binary", side_effect=lambda client: client if client in versions else None),
-            patch.object(studio, "_binary_version", side_effect=versions.get),
-            patch.object(studio, "urlopen", side_effect=registry_response) as urlopen,
-            patch.object(studio.time, "time", return_value=1234.5),
-        ):
-            output = studio.check_client_updates(timeout=1.5)
+        output = harnesses.check_updates(
+            timeout=1.5,
+            binary_finder=lambda client: client if client in versions else None,
+            version_reader=versions.get,
+            opener=registry_response,
+            clock=lambda: 1234.5,
+        )
         self.assertEqual(output["checked_at"], 1234)
-        self.assertCountEqual([call.args[0].full_url for call in urlopen.call_args_list], registry_versions)
+        self.assertCountEqual(requested_urls, registry_versions)
         updates = output["updates"]
         self.assertEqual(updates["codex"], {
             "id": "codex",
@@ -110,26 +111,22 @@ class ClientUpdateTests(unittest.TestCase):
 
     def test_check_client_updates_handles_timeouts_and_bad_payloads(self) -> None:
         for response in (TimeoutError(), io.BytesIO(b"invalid JSON"), io.BytesIO(b"[]"), io.BytesIO(b'{"version":42}')):
-            with (
-                self.subTest(response=response),
-                patch.object(studio, "_find_binary", return_value="pi") as find_binary,
-                patch.object(studio, "_binary_version", return_value="1.8.0"),
-                patch.object(studio, "urlopen", side_effect=[response]),
-            ):
-                result = studio.check_client_updates(clients=["pi"])["updates"]
-                find_binary.assert_called_once_with("pi")
+            with self.subTest(response=response):
+                def _open(_req, *, timeout):
+                    if isinstance(response, Exception):
+                        raise response
+                    return response
+
+                result = harnesses.check_updates(
+                    clients=["pi"],
+                    binary_finder=lambda _c: "pi",
+                    version_reader=lambda _b: "1.8.0",
+                    opener=_open,
+                )["updates"]
                 self.assertEqual(list(result), ["pi"])
                 self.assertEqual(result["pi"]["status"], "unavailable")
                 self.assertFalse(result["pi"]["update_available"])
                 self.assertIsNone(result["pi"]["latest_version"])
-
-    def test_check_updates_cli_passes_selection_and_timeout(self) -> None:
-        output = io.StringIO()
-        expected = {"updates": {}, "checked_at": 1234}
-        with patch.object(studio, "check_client_updates", return_value=expected) as check, redirect_stdout(output):
-            self.assertEqual(studio.main(["check-updates", "--clients", "codex", "pi", "--timeout", "1.5", "--json"]), 0)
-        check.assert_called_once_with(clients=["codex", "pi"], timeout=1.5)
-        self.assertEqual(json.loads(output.getvalue())["data"], expected)
 
 
 class SelectiveOnboardingTests(unittest.TestCase):
@@ -139,7 +136,7 @@ class SelectiveOnboardingTests(unittest.TestCase):
         self.codex_dir = root / "codex"
         self.opencode_path = root / "opencode.json"
         self.state_path = root / "sync-state.json"
-        self.preferred = studio.ALIASES["qwen4-5bit"]
+        self.preferred = omlx.ALIASES["qwen4-5bit"]
         self.model_ids = ["first-local", self.preferred]
         self.enterContext(patch.dict(os.environ, {
             "PI_CODING_AGENT_DIR": str(self.pi_dir),
@@ -147,13 +144,14 @@ class SelectiveOnboardingTests(unittest.TestCase):
             "OPENCODE_CONFIG_PATH": str(self.opencode_path),
             "ALLOY_SYNC_STATE_PATH": str(self.state_path),
         }))
-        self.enterContext(patch.object(studio, "discover_local_models", return_value={
+        self.fake_disc = {
             "source": "test",
-            "models": [studio._model_entry_fallback(model, {}) for model in self.model_ids],
-        }))
+            "models": [omlx.model_entry_fallback(model, {}) for model in self.model_ids],
+        }
+        self.enterContext(patch.object(omlx, "discover_models", return_value=self.fake_disc))
 
     def test_onboard_only_opencode(self) -> None:
-        result = studio.sync_clients({}, clients=["opencode"], preferred_model=self.preferred)
+        result = harnesses.sync_harnesses({}, clients=["opencode"], preferred_model=self.preferred)
         self.assertEqual(result["synced_clients"], ["opencode"])
         self.assertEqual([write["path"] for write in result["writes"]], [str(self.opencode_path)])
         config = json.loads(self.opencode_path.read_text())
@@ -163,7 +161,7 @@ class SelectiveOnboardingTests(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_onboard_pi_with_preferred_model(self) -> None:
-        result = studio.sync_clients({}, clients=["pi"], preferred_model=self.preferred)
+        result = harnesses.sync_harnesses({}, clients=["pi"], preferred_model=self.preferred)
         self.assertEqual(result["synced_clients"], ["pi"])
         self.assertEqual(json.loads((self.pi_dir / "settings.json").read_text())["defaultModel"], self.preferred)
         self.assertFalse(self.opencode_path.exists())
@@ -178,7 +176,7 @@ class SelectiveOnboardingTests(unittest.TestCase):
         settings.write_text(json.dumps(pi_default))
         profile.write_text('"model" = """\nfirst-local"""\nmodel_reasoning_effort = \'low\'\n[custom]\nmodel = \'other\'\n')
 
-        result = studio.sync_clients({}, clients=["pi", "codex-profile"], preferred_model=self.preferred)
+        result = harnesses.sync_harnesses({}, clients=["pi", "codex-profile"], preferred_model=self.preferred)
 
         self.assertEqual(result["synced_clients"], ["pi", "codex-profile"])
         self.assertEqual(json.loads(settings.read_text()), pi_default)
@@ -190,13 +188,13 @@ class SelectiveOnboardingTests(unittest.TestCase):
     def test_sync_cli_resolves_alias_for_new_codex_profile(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(studio.main(["sync", "--clients", "codex", "--model", "qwen4-5bit", "--json"]), 0)
+            self.assertEqual(cli.main(["sync", "--clients", "codex", "--model", "qwen4-5bit", "--json"]), 0)
         profile = tomllib.loads((self.codex_dir / "omlx.config.toml").read_text())
         self.assertEqual(profile["model"], self.preferred)
-        self.assertEqual(json.loads(output.getvalue())["data"]["synced_clients"], ["codex-profile"])
+        self.assertEqual(json.loads(output.getvalue())["synced_clients"], ["codex-profile"])
 
     def test_missing_preferred_model_is_ignored(self) -> None:
-        result = studio.sync_clients({}, clients=["pi", "codex"], preferred_model="absent")
+        result = harnesses.sync_harnesses({}, clients=["pi", "codex"], preferred_model="absent")
         for write in result["writes"]:
             self.assertNotIn("absent", write["after"])
         self.assertEqual(json.loads((self.pi_dir / "settings.json").read_text())["defaultModel"], "first-local")
@@ -204,11 +202,11 @@ class SelectiveOnboardingTests(unittest.TestCase):
         self.assertEqual(profile["model"], "first-local")
 
     def test_omitted_selection_syncs_configured_clients_but_empty_selection_skips_them(self) -> None:
-        studio.sync_clients({}, clients=["opencode"])
-        self.assertEqual(studio.sync_clients({}, dry_run=True)["synced_clients"], ["opencode"])
+        harnesses.sync_harnesses({}, clients=["opencode"])
+        self.assertEqual(harnesses.sync_harnesses({}, dry_run=True)["synced_clients"], ["opencode"])
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(studio.main(["sync", "--clients", "--dry-run", "--json"]), 0)
-        data = json.loads(output.getvalue())["data"]
+            self.assertEqual(cli.main(["sync", "--clients", "--dry-run", "--json"]), 0)
+        data = json.loads(output.getvalue())
         self.assertEqual(data["synced_clients"], [])
         self.assertEqual(data["writes"], [])

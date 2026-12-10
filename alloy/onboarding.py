@@ -88,8 +88,7 @@ def run_init(
     all_models: bool = False,
     download: bool = True,
     install_runtime: bool = False,
-    configure_mcp: bool = True,
-    install_skill_flag: bool = False,
+    install_skill_flag: bool = True,
     skill_targets: Sequence[str] | None = None,
     dry_run: bool = False,
     expected_hash: str | None = None,
@@ -232,23 +231,7 @@ def run_init(
         else {"dry_run": dry_run, "synced_clients": [], "writes": [], "warnings": []}
     )
 
-    # 6. Optional MCP registration for detected MCP-capable harnesses
-    mcp_res: dict[str, Any] | None = None
-    if configure_mcp:
-        mcp_targets = (
-            [harnesses.get_harness(c).id for c in clients if harnesses.get_harness(c).supports_mcp]
-            if clients is not None
-            else [h.id for h in harnesses.all_harnesses() if h.supports_mcp and _is_installed(h)]
-        )
-        if mcp_targets:
-            mcp_res = harnesses.configure_mcp_many(
-                clients=mcp_targets,
-                base_url=resolved_url,
-                dry_run=dry_run,
-                binary_finder=binary_finder,
-            )
-
-    # 6. Optional Agent Skill install
+    # 6. Install Alloy Agent Skill (default on; opt-out with --no-skill)
     skill_res: dict[str, Any] | None = None
     if install_skill_flag:
         skill_res = skill.install_skill(targets=skill_targets, dry_run=dry_run)
@@ -281,7 +264,6 @@ def run_init(
         "detected_harnesses": detected_harnesses,
         "preferred_model": preferred_model,
         "sync": sync_res,
-        "mcp": mcp_res,
         "skill": skill_res,
         "next_steps": next_steps,
     }

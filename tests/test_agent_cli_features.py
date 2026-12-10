@@ -1,4 +1,4 @@
-"""Tests for lean CLI surface and new agent/user features (`init`, `doctor --json/--fix`, `run`, `mcp`, `skill`, `model`)."""
+"""Tests for lean 8-verb CLI surface and agent/user features (`init`, `doctor --json/--fix`, `run`, `skill`, `model`)."""
 
 from __future__ import annotations
 
@@ -185,7 +185,7 @@ class DoctorJsonAndAutoFixTests(unittest.TestCase):
 
 
 class InitOnboardingTests(unittest.TestCase):
-    def test_init_reuses_existing_omlx_and_syncs_detected_harnesses_mcp_and_skill(self) -> None:
+    def test_init_reuses_existing_omlx_and_syncs_detected_harnesses_and_skill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             base_path = root / "omlx"
@@ -195,7 +195,6 @@ class InitOnboardingTests(unittest.TestCase):
             fake_bin.chmod(0o755)
             pi_dir = root / "pi"
             oc_path = root / "opencode.json"
-            claude_path = root / "claude.json"
             codex_path = root / "codex.toml"
             skills_dir = root / "agents-skills"
 
@@ -211,18 +210,16 @@ class InitOnboardingTests(unittest.TestCase):
                 "OMLX_API_KEY": "",
                 "PI_CODING_AGENT_DIR": str(pi_dir),
                 "OPENCODE_CONFIG_PATH": str(oc_path),
-                "CLAUDE_CONFIG_PATH": str(claude_path),
                 "CODEX_CONFIG_PATH": str(codex_path),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
                 "ALLOY_AGENTS_SKILLS_DIR": str(skills_dir),
             }
             installed = {"pi": "/usr/bin/pi", "opencode": "/usr/bin/opencode", "claude": "/usr/bin/claude"}
             with patch.dict(os.environ, env, clear=False):
-                # Dry-run writes nothing
+                # Dry-run writes nothing; skill install is on by default
                 preview = onboarding.run_init(
                     MANIFEST,
                     base_url="http://127.0.0.1:8000",
-                    install_skill_flag=True,
                     dry_run=True,
                     discover_fn=lambda *_a, **_kw: fake_disc,
                     binary_finder=lambda cid: installed.get(cid),
@@ -233,14 +230,13 @@ class InitOnboardingTests(unittest.TestCase):
                 self.assertEqual(preview["omlx"]["runtime"]["status"], "reused")
                 self.assertEqual(preview["download"]["status"], "reused_existing")
                 self.assertEqual(set(preview["sync"]["synced_clients"]), {"pi", "opencode"})
-                self.assertEqual(set(preview["mcp"]["clients"]), {"opencode", "claude"})
+                self.assertEqual(preview["skill"]["targets"], ["agents"])
                 self.assertFalse((skills_dir / "alloy" / "SKILL.md").exists())
 
-                # Real run writes auth, Pi, OpenCode (models + MCP), Claude MCP, and SKILL.md
+                # Real run writes auth, Pi, OpenCode, and SKILL.md
                 applied = onboarding.run_init(
                     MANIFEST,
                     base_url="http://127.0.0.1:8000",
-                    install_skill_flag=True,
                     dry_run=False,
                     discover_fn=lambda *_a, **_kw: fake_disc,
                     binary_finder=lambda cid: installed.get(cid),
@@ -250,10 +246,7 @@ class InitOnboardingTests(unittest.TestCase):
                 self.assertEqual(applied["omlx"]["auth"], "provisioned")
                 self.assertTrue((pi_dir / "models.json").is_file())
                 oc_cfg = json.loads(oc_path.read_text())
-                self.assertIn("alloy", oc_cfg["mcp"])
                 self.assertIn("qwen4-35b-oq5e-mtp", oc_cfg["provider"]["omlx"]["models"])
-                claude_cfg = json.loads(claude_path.read_text())
-                self.assertIn("alloy", claude_cfg["mcpServers"])
                 skill_file = skills_dir / "alloy" / "SKILL.md"
                 self.assertTrue(skill_file.is_file())
                 self.assertIn("name: alloy", skill_file.read_text())
@@ -282,6 +275,7 @@ class InitOnboardingTests(unittest.TestCase):
                 "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
                 "CODEX_CONFIG_PATH": str(root / "codex.toml"),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+                "ALLOY_AGENTS_SKILLS_DIR": str(root / "skills"),
             }
             with patch.dict(os.environ, env, clear=False):
                 preview = onboarding.run_init(
@@ -289,7 +283,7 @@ class InitOnboardingTests(unittest.TestCase):
                     base_url="http://127.0.0.1:8000",
                     clients=["pi"],
                     download=False,
-                    configure_mcp=False,
+                    install_skill_flag=False,
                     dry_run=True,
                     discover_fn=lambda *_a, **_kw: fake_disc,
                     binary_finder=lambda cid: "/usr/bin/pi" if cid == "pi" else None,
@@ -298,14 +292,13 @@ class InitOnboardingTests(unittest.TestCase):
                 )
                 preview_hash = preview["sync"]["preview_hash"]
 
-                # Mismatched hash aborts BEFORE mutating settings.json
                 with self.assertRaises(ConfigurationPreviewChanged):
                     onboarding.run_init(
                         MANIFEST,
                         base_url="http://127.0.0.1:8000",
                         clients=["pi"],
                         download=False,
-                        configure_mcp=False,
+                        install_skill_flag=False,
                         dry_run=False,
                         expected_hash="deadbeef",
                         discover_fn=lambda *_a, **_kw: fake_disc,
@@ -315,13 +308,12 @@ class InitOnboardingTests(unittest.TestCase):
                     )
                 self.assertFalse((base_path / "settings.json").exists())
 
-                # Matching preview_hash succeeds, provisions key, and syncs that exact key to Pi
                 applied = onboarding.run_init(
                     MANIFEST,
                     base_url="http://127.0.0.1:8000",
                     clients=["pi"],
                     download=False,
-                    configure_mcp=False,
+                    install_skill_flag=False,
                     dry_run=False,
                     expected_hash=preview_hash,
                     discover_fn=lambda *_a, **_kw: fake_disc,
@@ -374,17 +366,16 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
                     self.assertEqual(data["model"], "qwen4-35b-oq6e-mtp")
                     self.assertIn("--version", data["argv"])
 
-    def test_help_hides_legacy_aliases_while_keeping_them_working(self) -> None:
+    def test_help_shows_only_the_eight_lean_top_level_commands(self) -> None:
         buf = io.StringIO()
         with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stdout(buf):
             cli.main(["--help"])
         self.assertEqual(ctx.exception.code, 0)
         help_text = buf.getvalue()
-        for visible in ("init", "serve", "doctor", "sync", "run", "model", "mcp", "skill", "bench"):
-            self.assertIn(visible, help_text)
-        self.assertNotIn("==SUPPRESS==", help_text)
-        self.assertNotIn("\n    studio ", help_text)
-        self.assertNotIn("\n    speed-check ", help_text)
+        for visible in ("init", "serve", "doctor", "sync", "run", "model", "skill", "bench"):
+            self.assertIn(f"    {visible} ", help_text)
+        for removed in ("studio", "mcp", "speed-check", "setup", "download", "configure"):
+            self.assertNotIn(f"    {removed} ", help_text)
 
     def test_skill_print_and_install_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -425,28 +416,13 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
             self.assertTrue((claude_root / "skills" / "alloy" / "SKILL.md").is_file())
             self.assertTrue((codex_root / "skills" / "alloy" / "SKILL.md").is_file())
 
-    def test_mcp_install_and_model_pull_defaults(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            claude_path = root / "claude.json"
-            oc_path = root / "opencode.json"
-            env = {"CLAUDE_CONFIG_PATH": str(claude_path), "OPENCODE_CONFIG_PATH": str(oc_path)}
-            with patch.dict(os.environ, env, clear=False):
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    rc = cli.main(["mcp", "install", "claude", "opencode", "--json"])
-                self.assertEqual(rc, 0)
-                data = json.loads(buf.getvalue())
-                self.assertEqual(data["clients"], ["claude", "opencode"])
-                self.assertIn("alloy", json.loads(claude_path.read_text())["mcpServers"])
-                self.assertIn("alloy", json.loads(oc_path.read_text())["mcp"])
-
-            with (
-                patch.object(omlx, "compute_hardware_serve_defaults", return_value={"physical_gb": 36.0}),
-                patch.object(omlx, "download_models", return_value=[]) as dl,
-            ):
-                self.assertEqual(cli.main(["model", "pull"]), 0)
-                self.assertEqual(dl.call_args.kwargs["slugs"], ["qwen4-35b-oq5e-mtp"])
+    def test_model_pull_defaults_to_ram_recommendation(self) -> None:
+        with (
+            patch.object(omlx, "compute_hardware_serve_defaults", return_value={"physical_gb": 36.0}),
+            patch.object(omlx, "download_models", return_value=[]) as dl,
+        ):
+            self.assertEqual(cli.main(["model", "pull"]), 0)
+            self.assertEqual(dl.call_args.kwargs["slugs"], ["qwen4-35b-oq5e-mtp"])
 
     def test_run_syncs_requested_base_url_for_pi_and_opencode_before_exec(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

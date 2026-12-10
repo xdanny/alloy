@@ -271,15 +271,6 @@ def collect_report(
                         "fixable": True,
                         "fix_command": "alloy doctor --fix",
                     })
-        if h.supports_mcp and cdata.get("installed") and not cdata.get("mcp_registered"):
-            issues.append({
-                "code": "mcp_not_registered",
-                "severity": "info",
-                "client": h.id,
-                "summary": f"Alloy MCP server is not registered in {h.display_name}.",
-                "fixable": True,
-                "fix_command": f"alloy mcp install {h.id}",
-            })
 
     ok = not any(item["severity"] == "error" for item in issues)
     return {
@@ -322,7 +313,6 @@ def apply_fixes(
     *,
     base_url: str | None = None,
     dry_run: bool = False,
-    include_mcp: bool = False,
     env: Mapping[str, str] | None = None,
     discover_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -374,27 +364,6 @@ def apply_fixes(
             "writes": sync_res.get("writes", []),
         })
         fixed_codes.extend(i["code"] for i in issues if i["code"] in ("harness_auth_drift", "harness_catalog_drift"))
-
-    if include_mcp:
-        mcp_clients = sorted({
-            str(i["client"])
-            for i in issues
-            if i["code"] == "mcp_not_registered" and i.get("client")
-        })
-        if mcp_clients:
-            mcp_res = harnesses.configure_mcp_many(
-                clients=mcp_clients,
-                base_url=resolved_url,
-                dry_run=dry_run,
-            )
-            actions.append({
-                "action": "configure_mcp",
-                "clients": mcp_clients,
-                "applied": not dry_run,
-                "preview_hash": mcp_res.get("preview_hash"),
-                "writes": mcp_res.get("writes", []),
-            })
-            fixed_codes.append("mcp_not_registered")
 
     return {
         "dry_run": dry_run,
@@ -470,8 +439,6 @@ def format_report(report: Mapping[str, Any]) -> str:
                 bits.append("catalog drift")
             else:
                 bits.append("synced")
-        if h.supports_mcp:
-            bits.append("MCP ok" if cdata.get("mcp_registered") else "MCP not registered")
         lines.append(f"Harness {h.id}: {', '.join(bits)}")
 
     actionable = [i for i in report["issues"] if i["severity"] in ("error", "warning")]

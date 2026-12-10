@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-from alloy import diagnostics, harnesses, omlx, onboarding, profiles, skill
+from alloy import diagnostics, harnesses, models as model_ops, omlx, onboarding, profiles, skill
 from alloy.omlx import (
     ALIASES,
     ALLOY_KEY_PREFIX as _ALLOY_KEY_PREFIX,
@@ -66,8 +66,7 @@ def _init_cmd(args: argparse.Namespace) -> None:
         all_models=args.all,
         download=not args.no_download,
         install_runtime=args.install_runtime,
-        configure_mcp=not args.no_mcp,
-        install_skill_flag=args.skill,
+        install_skill_flag=not args.no_skill,
         skill_targets=args.skill_target,
         dry_run=args.dry_run,
         expected_hash=args.expected_hash,
@@ -85,9 +84,6 @@ def _init_cmd(args: argparse.Namespace) -> None:
         print(f"{prefix}Models ({dl['status']}): {', '.join(dl['models'])}")
     sync_clients = res["sync"].get("synced_clients") or []
     print(f"{prefix}Harnesses synced: {', '.join(sync_clients) or 'none'}")
-    if res["mcp"]:
-        mcp_clients = res["mcp"].get("clients") or []
-        print(f"{prefix}MCP registered: {', '.join(mcp_clients) or 'none'}")
     if res["skill"]:
         print(f"{prefix}Skill installed: {', '.join(res['skill'].get('paths') or [])}")
     if res["next_steps"]:
@@ -109,7 +105,6 @@ def _doctor_cmd(args: argparse.Namespace) -> None:
             report,
             base_url=args.base_url,
             dry_run=args.dry_run,
-            include_mcp=args.include_mcp,
         )
         if not args.dry_run and fix_result["fixed_count"]:
             report = diagnostics.collect_report(
@@ -250,21 +245,6 @@ def _sync_cmd(args: argparse.Namespace) -> None:
             expected_hash=args.expected_hash,
         )
 
-    mcp_res = None
-    if args.mcp:
-        mcp_targets = (
-            [harnesses.get_harness(c).id for c in args.clients if harnesses.get_harness(c).supports_mcp]
-            if args.clients is not None
-            else None
-        )
-        mcp_res = harnesses.configure_mcp_many(
-            clients=mcp_targets,
-            base_url=args.base_url,
-            dry_run=args.dry_run,
-        )
-        if isinstance(res, dict):
-            res = {**res, "mcp": mcp_res}
-
     if args.json:
         _emit_json(res)
         return
@@ -274,8 +254,6 @@ def _sync_cmd(args: argparse.Namespace) -> None:
     model_count = len(res.get("discovered_models") or res.get("managed_models") or [])
     src = f" ({res['source']})" if res.get("source") else ""
     print(f"{action} {model_count} local model(s){src} -> {clients_str}")
-    if mcp_res:
-        print(f"{'Would register' if args.dry_run else 'Registered'} MCP -> {', '.join(mcp_res['clients']) or 'none'}")
     for w in res.get("warnings") or []:
         print(f"Warning: {w}", file=sys.stderr)
 
@@ -333,12 +311,12 @@ def _model_cmd(args: argparse.Namespace) -> None:
         if args.json:
             _emit_json(res)
             return
-        models = res.get("models") or []
-        if not models:
+        found = res.get("models") or []
+        if not found:
             print(f"No local models discovered ({res.get('source')}). Run `alloy model pull` or open oMLX.app.")
             return
-        print(f"Local models ({res.get('source')}, {len(models)}):")
-        for m in models:
+        print(f"Local models ({res.get('source')}, {len(found)}):")
+        for m in found:
             flags = [f for f, on in (("loaded", m.get("loaded")), ("vision", m.get("vision")), ("reasoning", m.get("reasoning"))) if on]
             suffix = f" [{', '.join(flags)}]" if flags else ""
             ctx = f" ctx={m['context_window']:,}" if m.get("context_window") else ""
@@ -367,30 +345,40 @@ def _model_cmd(args: argparse.Namespace) -> None:
             _emit_json({"ok": True, "model_profile": model_profile, "models": args.model or "all_present"})
         return
 
-    from alloy.mcp_server import _call_tool as _mcp_call_tool
+    if action == "search":
+        _emit_json(model_ops.search_hf(
+            args.query,
+            limit=args.limit,
+            mlx_only=not args.all_formats,
+            fit_my_mac=not args.no_fit_filter,
+            base_url=args.base_url,
+        ))
+        return
 
-    os.environ["OMLX_BASE_URL"] = args.base_url
     model_id = ALIASES.get(args.model, args.model)
-
     if action == "load":
-        _emit_json(_mcp_call_tool("alloy_load_model", {"model_id": model_id}))
+        _emit_json(model_ops.load_model(model_id, base_url=args.base_url))
         return
     if action == "unload":
-        _emit_json(_mcp_call_tool("alloy_unload_model", {"model_id": model_id}))
+        _emit_json(model_ops.unload_model(model_id, base_url=args.base_url))
         return
     if action == "settings":
-        _emit_json(_mcp_call_tool("alloy_get_model_settings", {"model_id": model_id}))
+        _emit_json(model_ops.get_model_settings(model_id, base_url=args.base_url))
         return
     if action == "apply-specs":
-        payload: dict[str, Any] = {"model_id": model_id, "reload": not args.no_reload}
-        if args.ram_profile:
-            payload["ram_profile"] = args.ram_profile
-        _emit_json(_mcp_call_tool("alloy_apply_suggested_specs", payload))
+        _emit_json(model_ops.apply_suggested_specs(
+            model_id, ram_profile=args.ram_profile, reload=not args.no_reload, base_url=args.base_url,
+        ))
         return
     if action == "speed":
-        _emit_json(_mcp_call_tool("alloy_speed_check", {
-            "model_id": model_id, "prompt_tokens": args.prompt_tokens, "max_tokens": args.max_tokens,
-        }))
+        _emit_json(model_ops.speed_check(
+            model_id, prompt_tokens=args.prompt_tokens, max_tokens=args.max_tokens, base_url=args.base_url,
+        ))
+        return
+    if action == "test":
+        _emit_json(model_ops.quick_test(
+            model_id, args.prompt, max_tokens=args.max_tokens, thinking=args.thinking, base_url=args.base_url,
+        ))
         return
     if action == "tune":
         patch: dict[str, object] = {}
@@ -401,51 +389,9 @@ def _model_cmd(args: argparse.Namespace) -> None:
             patch[k.strip()] = _parse_kv_value(v.strip())
         if not patch:
             raise ValueError("Provide at least one --set KEY=VALUE pair.")
-        _emit_json(_mcp_call_tool("alloy_update_model_settings", {
-            "model_id": model_id, "settings": patch, "reload": bool(args.reload),
-        }))
+        _emit_json(model_ops.update_model_settings(model_id, patch, reload=bool(args.reload), base_url=args.base_url))
         return
     raise ValueError(f"Unknown model action: {action}")
-
-
-def _mcp_cmd(args: argparse.Namespace) -> None:
-    action = getattr(args, "mcp_action", None)
-    if action in (None, "serve"):
-        from alloy.mcp_server import run_mcp_stdio
-
-        run_mcp_stdio()
-        return
-
-    if action == "install":
-        targets = None if (args.all or not args.clients) else args.clients
-        res = harnesses.configure_mcp_many(
-            clients=targets,
-            base_url=args.base_url,
-            dry_run=args.dry_run,
-            expected_hash=args.expected_hash,
-        )
-        if args.json:
-            _emit_json(res)
-            return
-        verb = "Would register" if args.dry_run else "Registered"
-        print(f"{verb} Alloy MCP in: {', '.join(res['clients']) or 'no detected MCP harnesses'}")
-        return
-
-    if action == "verify":
-        from alloy.studio import verify_mcp
-
-        res = verify_mcp(base_url=args.base_url)
-        if args.json:
-            _emit_json(res)
-        elif res["ok"]:
-            print(f"MCP OK: {res['tool_count']} tools verified in {res['elapsed_ms']}ms ({res['base_url']})")
-        else:
-            print(f"MCP FAILED: {res.get('error')}", file=sys.stderr)
-        if not res["ok"]:
-            raise SystemExit(1)
-        return
-
-    raise ValueError(f"Unknown mcp action: {action}")
 
 
 def _skill_cmd(args: argparse.Namespace) -> None:
@@ -468,73 +414,6 @@ def _skill_cmd(args: argparse.Namespace) -> None:
         print(f"{verb} Alloy SKILL.md -> {', '.join(res['paths'])}")
         return
     raise ValueError(f"Unknown skill action: {action}")
-
-
-# Hidden backward-compatible aliases (kept for scripts/muscle memory without cluttering --help)
-
-def _setup_legacy(args: argparse.Namespace) -> None:
-    info = onboarding.ensure_pinned_runtime(args.manifest)
-    print(f"Verified oMLX {info['revision']} and native Metal kernels in {info['venv']}", flush=True)
-    if not args.no_download:
-        slugs = None if args.all else list(dict.fromkeys(args.models or [STARTER]))
-        omlx.download_models(args.manifest, slugs=slugs)
-
-
-def _download_legacy(args: argparse.Namespace) -> None:
-    slugs = None if args.all else list(dict.fromkeys(args.models or [STARTER]))
-    omlx.download_models(args.manifest, slugs=slugs)
-
-
-def _configure_legacy(args: argparse.Namespace) -> None:
-    profiles.apply_online(
-        args.manifest,
-        base_url=args.base_url,
-        model_profile=args.model_profile,
-        models=args.model or None,
-    )
-
-
-def _speed_check_legacy(args: argparse.Namespace) -> None:
-    from alloy.mcp_server import _call_tool as _mcp_call_tool
-
-    os.environ["OMLX_BASE_URL"] = args.base_url
-    model_id = ALIASES.get(args.model, args.model)
-    _emit_json(_mcp_call_tool("alloy_speed_check", {
-        "model_id": model_id, "prompt_tokens": args.prompt_tokens, "max_tokens": args.max_tokens,
-    }))
-
-
-def _codex_legacy(args: argparse.Namespace) -> None:
-    cmd = harnesses.build_launch_command(
-        args.manifest,
-        client="codex",
-        model=args.model,
-        base_url=omlx.resolve_base_url(),
-        extra_args=tuple(args.codex_args),
-    )
-    os.execvpe(cmd["argv"][0], cmd["argv"], os.environ)
-
-
-def _pi_legacy(args: argparse.Namespace) -> None:
-    res = harnesses.configure_harness(
-        args.manifest,
-        client="pi",
-        model=args.model,
-        thinking=args.thinking,
-        base_url=args.base_url,
-        dry_run=False,
-    )
-    print(f"Configured Pi at {res['agent_dir']} (default: omlx/{args.model}, thinking: {args.thinking})")
-    if args.launch:
-        cmd = harnesses.build_launch_command(
-            args.manifest,
-            client="pi",
-            model=args.model,
-            thinking=args.thinking,
-            base_url=args.base_url,
-            extra_args=tuple(args.pi_args),
-        )
-        os.execvpe(cmd["argv"][0], cmd["argv"], os.environ)
 
 
 def _bench_cmd(args: argparse.Namespace) -> None:
@@ -567,8 +446,6 @@ def _memory(value: str) -> float:
 
 
 def _parser(manifest: dict) -> argparse.ArgumentParser:
-    from alloy.studio import add_studio_subparser
-
     pinned = {entry["slug"] for entry in manifest["models"]}
     default_base_url = omlx.resolve_base_url()
 
@@ -586,15 +463,14 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     # 1. init
-    init_p = commands.add_parser("init", help="One-command hardware-aware setup (oMLX, model, harnesses, MCP)")
+    init_p = commands.add_parser("init", help="One-command hardware-aware setup (oMLX, model, harnesses, skill)")
     init_sel = init_p.add_mutually_exclusive_group()
     init_sel.add_argument("--models", nargs="+", action="extend", type=model, metavar="MODEL")
     init_sel.add_argument("--all", action="store_true", help="Download all pinned models and drafts")
     init_sel.add_argument("--no-download", action="store_true", help="Skip downloading model snapshots")
     init_p.add_argument("--clients", nargs="*", choices=("pi", "opencode", "codex", "codex-profile", "claude"), default=None)
     init_p.add_argument("--install-runtime", action="store_true", help="Force installing pinned oMLX venv even if oMLX.app exists")
-    init_p.add_argument("--no-mcp", action="store_true", help="Skip registering Alloy MCP in detected harnesses")
-    init_p.add_argument("--skill", action="store_true", help="Also install Alloy's Agent Skill (SKILL.md)")
+    init_p.add_argument("--no-skill", action="store_true", help="Skip installing Alloy's Agent Skill (SKILL.md)")
     init_p.add_argument("--skill-target", nargs="+", choices=("agents", "pi", "claude", "codex", "all"), default=None)
     init_p.add_argument("--base-url", default=default_base_url)
     init_p.add_argument("--dry-run", action="store_true", help="Preview setup plan without modifying files or downloading")
@@ -615,7 +491,6 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     doctor = commands.add_parser("doctor", help="Inspect hardware, oMLX, models, and harnesses (--json, --fix)")
     doctor.add_argument("--base-url", default=default_base_url)
     doctor.add_argument("--fix", action="store_true", help="Auto-repair safe issues (loopback API key, harness drift)")
-    doctor.add_argument("--include-mcp", action="store_true", help="With --fix, also register missing Alloy MCP entries")
     doctor.add_argument("--dry-run", action="store_true", help="Preview --fix actions without writing")
     doctor.add_argument("--check-updates", action="store_true", help="Also check installed harness versions against npm")
     doctor.add_argument("--json", action="store_true", help="Emit full structured diagnostic JSON")
@@ -627,7 +502,6 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     sync.add_argument("--model", default=None, help="Preferred model alias or slug")
     sync.add_argument("--thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh"), default="high")
     sync.add_argument("--make-default", action="store_true", help="Set --model as default when syncing a single client")
-    sync.add_argument("--mcp", action="store_true", help="Also register Alloy MCP across selected/detected harnesses")
     sync.add_argument("--base-url", default=default_base_url)
     sync.add_argument("--dry-run", action="store_true")
     sync.add_argument("--expected-hash", help="Require the configuration and catalog from this preview hash")
@@ -652,7 +526,7 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     run_p.set_defaults(run=_run_cmd)
 
     # 6. model
-    model_parser = commands.add_parser("model", help="List, pull, load, unload, tune, profile, or speed-check models")
+    model_parser = commands.add_parser("model", help="List, pull, load, tune, profile, speed-check, search, or test models")
     model_sub = model_parser.add_subparsers(dest="model_action", required=True)
 
     m_list = model_sub.add_parser("list", help="List local models discovered from live oMLX or model_dirs")
@@ -705,26 +579,23 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     m_speed.add_argument("--base-url", default=default_base_url)
     m_speed.set_defaults(run=_model_cmd)
 
-    # 7. mcp
-    mcp = commands.add_parser("mcp", help="Run, install, or verify the 13-tool stdio MCP server")
-    mcp.set_defaults(run=_mcp_cmd)
-    mcp_sub = mcp.add_subparsers(dest="mcp_action")
-    mcp_serve = mcp_sub.add_parser("serve", help="Run the Alloy stdio MCP server (default when no subcommand given)")
-    mcp_serve.set_defaults(run=_mcp_cmd)
-    mcp_install = mcp_sub.add_parser("install", help="Register Alloy MCP in OpenCode, Claude Code, and/or Codex CLI")
-    mcp_install.add_argument("clients", nargs="*", choices=("opencode", "claude", "codex"))
-    mcp_install.add_argument("--all", action="store_true", help="Register in all detected MCP-capable harnesses")
-    mcp_install.add_argument("--base-url", default=default_base_url)
-    mcp_install.add_argument("--dry-run", action="store_true")
-    mcp_install.add_argument("--expected-hash")
-    mcp_install.add_argument("--json", action="store_true")
-    mcp_install.set_defaults(run=_mcp_cmd)
-    mcp_verify = mcp_sub.add_parser("verify", help="Verify stdio JSON-RPC handshake and alloy_status tool")
-    mcp_verify.add_argument("--base-url", default=default_base_url)
-    mcp_verify.add_argument("--json", action="store_true")
-    mcp_verify.set_defaults(run=_mcp_cmd)
+    m_search = model_sub.add_parser("search", help="Search Hugging Face for MLX checkpoints fitting this Mac")
+    m_search.add_argument("query")
+    m_search.add_argument("--limit", type=int, default=10)
+    m_search.add_argument("--all-formats", action="store_true")
+    m_search.add_argument("--no-fit-filter", action="store_true")
+    m_search.add_argument("--base-url", default=default_base_url)
+    m_search.set_defaults(run=_model_cmd)
 
-    # 8. skill
+    m_test = model_sub.add_parser("test", help="Send a quick chat prompt to a local model")
+    m_test.add_argument("model", metavar="MODEL")
+    m_test.add_argument("prompt")
+    m_test.add_argument("--max-tokens", type=int, default=256)
+    m_test.add_argument("--thinking", action="store_true")
+    m_test.add_argument("--base-url", default=default_base_url)
+    m_test.set_defaults(run=_model_cmd)
+
+    # 7. skill
     skill_p = commands.add_parser("skill", help="Print or install the Alloy Agent Skill (SKILL.md)")
     skill_p.add_argument("--live", action="store_true", help="Append live machine snapshot to SKILL.md")
     skill_p.add_argument("--base-url", default=default_base_url)
@@ -743,7 +614,7 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     sk_install.add_argument("--json", action="store_true")
     sk_install.set_defaults(run=_skill_cmd)
 
-    # 9. bench
+    # 8. bench
     bench = commands.add_parser("bench", help="Benchmark serving, LiveCodeBench, and Codex")
     mode = bench.add_mutually_exclusive_group()
     mode.add_argument("--quick", dest="mode", action="store_const", const="--quick", default="--quick")
@@ -758,47 +629,6 @@ def _parser(manifest: dict) -> argparse.ArgumentParser:
     bench.add_argument("--codex-max-turns", type=int, default=12)
     bench.set_defaults(run=_bench_cmd)
 
-    # Hidden legacy aliases for backward compatibility (omitted from `alloy --help`)
-    setup = commands.add_parser("setup")
-    setup_sel = setup.add_mutually_exclusive_group()
-    setup_sel.add_argument("--models", nargs="+", action="extend", type=model, metavar="MODEL")
-    setup_sel.add_argument("--all", action="store_true")
-    setup_sel.add_argument("--no-download", action="store_true")
-    setup.set_defaults(run=_setup_legacy)
-
-    download = commands.add_parser("download")
-    dl_sel = download.add_mutually_exclusive_group()
-    dl_sel.add_argument("--model", dest="models", action="append", type=model, metavar="MODEL")
-    dl_sel.add_argument("--all", action="store_true")
-    download.set_defaults(run=_download_legacy)
-
-    configure = commands.add_parser("configure")
-    configure.add_argument("--model", action="append", type=model, metavar="MODEL")
-    configure.add_argument("--model-profile", choices=("64gb", "36gb"), default="64gb")
-    configure.add_argument("--base-url", default=default_base_url)
-    configure.set_defaults(run=_configure_legacy)
-
-    speed_check = commands.add_parser("speed-check")
-    speed_check.add_argument("model", metavar="MODEL")
-    speed_check.add_argument("--prompt-tokens", type=int, default=1024)
-    speed_check.add_argument("--max-tokens", type=int, default=128)
-    speed_check.add_argument("--base-url", default=default_base_url)
-    speed_check.set_defaults(run=_speed_check_legacy)
-
-    codex = commands.add_parser("codex")
-    codex.add_argument("model", type=model, metavar="MODEL")
-    codex.add_argument("codex_args", nargs=argparse.REMAINDER, metavar="-- CODEX_ARGS")
-    codex.set_defaults(run=_codex_legacy)
-
-    pi = commands.add_parser("pi")
-    pi.add_argument("--model", type=lambda v: ALIASES.get(v, v), default=STARTER, metavar="MODEL")
-    pi.add_argument("--thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh"), default="high")
-    pi.add_argument("--base-url", default=default_base_url)
-    pi.add_argument("--launch", action="store_true")
-    pi.add_argument("pi_args", nargs=argparse.REMAINDER, metavar="-- PI_ARGS")
-    pi.set_defaults(run=_pi_legacy)
-
-    add_studio_subparser(commands, manifest, hidden=True)
     return parser
 
 

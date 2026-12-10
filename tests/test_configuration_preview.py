@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from alloy import cli, studio
+from alloy import cli, harnesses, omlx
+from alloy.plan import ConfigurationPreviewChanged
 
 
 class ConfigurationPreviewTests(unittest.TestCase):
@@ -25,23 +26,22 @@ class ConfigurationPreviewTests(unittest.TestCase):
                 "OPENCODE_CONFIG_PATH": str(opencode),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
-            with patch.dict(os.environ, env), patch.object(
-                studio, "discover_local_models", return_value={"source": "test", "models": []}
-            ):
-                options = {"clients": ["pi", "opencode"]}
-                preview = studio.sync_clients({}, dry_run=True, **options)
+            fake_disc = lambda *_a, **_kw: {"source": "test", "models": []}
+            with patch.dict(os.environ, env):
+                options = {"clients": ["pi", "opencode"], "discover_fn": fake_disc}
+                preview = harnesses.sync_harnesses({}, dry_run=True, **options)
                 expected_hash = preview["preview_hash"]
                 self.assertRegex(expected_hash, r"^[0-9a-f]{64}$")
-                self.assertEqual(preview, studio.sync_clients({}, dry_run=True, **options))
+                self.assertEqual(preview, harnesses.sync_harnesses({}, dry_run=True, **options))
 
                 opencode.write_text(changed)
-                with self.assertRaisesRegex(studio.ConfigurationPreviewChanged, "changed since preview"):
-                    studio.sync_clients({}, expected_hash=expected_hash, **options)
+                with self.assertRaisesRegex(ConfigurationPreviewChanged, "changed since preview"):
+                    harnesses.sync_harnesses({}, expected_hash=expected_hash, **options)
                 self.assertEqual(opencode.read_text(), changed)
                 self.assertEqual(list(root.iterdir()), [opencode])
 
                 opencode.write_text(original)
-                applied = studio.sync_clients({}, expected_hash=expected_hash, **options)
+                applied = harnesses.sync_harnesses({}, expected_hash=expected_hash, **options)
                 self.assertEqual(applied["preview_hash"], expected_hash)
                 for write in preview["writes"]:
                     self.assertEqual(Path(write["path"]).read_text(), write["after"])
@@ -49,13 +49,12 @@ class ConfigurationPreviewTests(unittest.TestCase):
     def test_configure_rejects_a_changed_catalog_with_unchanged_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_HOME": tmp}):
             manifest = {}
-            options = {"client": "codex-profile", "model": "local"}
-            discovery = {"models": [studio._model_entry_fallback("local", manifest)]}
-            with patch.object(studio, "discover_local_models", return_value=discovery):
-                preview = studio.configure_client(manifest, dry_run=True, **options)
-                discovery["models"][0]["context_window"] *= 2
-                with self.assertRaisesRegex(studio.ConfigurationPreviewChanged, "catalog changed since preview"):
-                    studio.configure_client(manifest, expected_hash=preview["preview_hash"], **options)
+            discovery = {"source": "test", "models": [omlx.model_entry_fallback("local", manifest)]}
+            options = {"client": "codex-profile", "model": "local", "discover_fn": lambda *_a, **_kw: discovery}
+            preview = harnesses.configure_harness(manifest, dry_run=True, **options)
+            discovery["models"][0]["context_window"] *= 2
+            with self.assertRaisesRegex(ConfigurationPreviewChanged, "catalog changed since preview"):
+                harnesses.configure_harness(manifest, expected_hash=preview["preview_hash"], **options)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_provisions_one_random_private_key_for_concurrent_local_starts(self) -> None:
