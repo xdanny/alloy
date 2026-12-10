@@ -463,6 +463,47 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
             saved = json.loads((pi_dir / "models.json").read_text())
             self.assertEqual(saved["providers"]["omlx"]["baseUrl"], "http://127.0.0.1:9000/v1")
 
+    def test_run_registers_selected_model_even_when_endpoint_and_key_already_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            (base_path / "settings.json").write_text(json.dumps({"auth": {"api_key": "alloy_same"}}))
+            pi_dir = root / "pi"
+            pi_dir.mkdir()
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {
+                    "omlx": {
+                        "baseUrl": "http://127.0.0.1:8000/v1",
+                        "apiKey": "alloy_same",
+                        "models": [{"id": "qwen4-35b-oq6e-mtp"}],
+                    }
+                }
+            }))
+            fake_disc = {
+                "source": "live",
+                "models": [
+                    omlx.model_entry_fallback("qwen4-35b-oq6e-mtp", manifest=MANIFEST),
+                    omlx.model_entry_fallback("inkling-2-mini-oq4e-mtp", manifest=MANIFEST),
+                ],
+            }
+            env = {
+                "OMLX_BASE_PATH": str(base_path),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(omlx, "discover_models", return_value=fake_disc),
+                patch.object(cli.os, "execvpe") as exec_mock,
+            ):
+                rc = cli.main(["run", "pi", "--model", "inkling", "--base-url", "http://127.0.0.1:8000"])
+            self.assertEqual(rc, 0)
+            exec_mock.assert_called_once()
+            saved_ids = {m["id"] for m in json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["models"]}
+            self.assertIn("inkling-2-mini-oq4e-mtp", saved_ids)
+
     def test_json_commands_keep_download_progress_off_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

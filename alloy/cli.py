@@ -285,19 +285,18 @@ def _run_cmd(args: argparse.Namespace) -> None:
         print(cmd["shell"])
         return
 
-    harness = harnesses.get_harness(args.client)
     if args.client in ("pi", "opencode"):
-        _, target_v1_url, _ = omlx.normalize_urls(args.base_url)
-        ep = harness.read_endpoint_state()
-        if ep is None or (ep.base_url or "").rstrip("/") != target_v1_url.rstrip("/"):
-            harnesses.sync_harnesses(
-                args.manifest,
-                clients=[harness.sync_id],
-                preferred_model=model_slug,
-                base_url=args.base_url,
-                dry_run=False,
-            )
-    _reconcile_harnesses_safely(args.manifest, args.base_url)
+        harnesses.configure_harness(
+            args.manifest,
+            client=args.client,
+            model=model_slug,
+            thinking=args.thinking,
+            base_url=args.base_url,
+            make_default=False,
+            dry_run=False,
+        )
+    else:
+        _reconcile_harnesses_safely(args.manifest, args.base_url)
     exec_env = os.environ | {k: str(v) for k, v in (cmd.get("env") or {}).items()}
     if args.cwd and args.client != "codex":
         os.chdir(args.cwd)
