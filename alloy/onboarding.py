@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from alloy import diagnostics, harnesses, omlx, profiles, skill
+from alloy.plan import ConfigurationPreviewChanged
 
 
 def ensure_pinned_runtime(manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -139,15 +140,16 @@ def run_init(
 
     # Validate --expected-hash BEFORE any side effects (runtime install, auth provisioning, downloads).
     if expected_hash is not None and not dry_run and sync_targets:
-        harnesses.sync_harnesses(
+        preflight = harnesses.sync_harnesses(
             manifest,
             clients=sync_targets,
             preferred_model=preferred_model,
             base_url=resolved_url,
             dry_run=True,
-            expected_hash=expected_hash,
             discover_fn=lambda *_a, **_kw: pre_disc,
         )
+        if preflight.get("preview_hash") != expected_hash:
+            raise ConfigurationPreviewChanged()
 
     # 2. Runtime check / optional pinned install
     runtime_action: dict[str, Any]
