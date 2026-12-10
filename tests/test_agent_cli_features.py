@@ -402,6 +402,29 @@ class UniversalRunAndSkillCliTests(unittest.TestCase):
                 self.assertEqual(payload["targets"], ["agents"])
                 self.assertTrue((skills_dir / "alloy" / "SKILL.md").is_file())
 
+    def test_skill_install_all_reaches_first_time_harness_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pi_root = root / "pi-agent"
+            claude_root = root / "claude"
+            codex_root = root / "codex"
+            # Harness roots exist, but none have a pre-existing skills/ subdirectory yet
+            pi_root.mkdir()
+            claude_root.mkdir()
+            codex_root.mkdir()
+            env = {
+                "ALLOY_AGENTS_SKILLS_DIR": str(root / "agents" / "skills"),
+                "PI_CODING_AGENT_DIR": str(pi_root),
+                "CLAUDE_SKILLS_DIR": str(claude_root / "skills"),
+                "CODEX_HOME": str(codex_root),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                res = skill.install_skill(targets=["all"], dry_run=False)
+            self.assertEqual(res["targets"], ["agents", "pi", "claude", "codex"])
+            self.assertTrue((pi_root / "skills" / "alloy" / "SKILL.md").is_file())
+            self.assertTrue((claude_root / "skills" / "alloy" / "SKILL.md").is_file())
+            self.assertTrue((codex_root / "skills" / "alloy" / "SKILL.md").is_file())
+
     def test_mcp_install_and_model_pull_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

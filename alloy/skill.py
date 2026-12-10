@@ -13,20 +13,31 @@ from alloy.plan import ConfigPlan
 SKILL_DIR_NAME = "alloy"
 
 
+def resolve_harness_root(target: str) -> Path:
+    """Resolve the parent config root directory for a skill target."""
+    if target == "agents":
+        return Path(os.getenv("ALLOY_AGENTS_SKILLS_DIR", "~/.agents/skills")).expanduser().parent
+    if target == "pi":
+        return Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
+    if target == "claude":
+        return Path(os.getenv("CLAUDE_SKILLS_DIR", "~/.claude/skills")).expanduser().parent
+    if target == "codex":
+        return Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
+    raise ValueError(f"Unknown skill target {target!r}; choose from agents, pi, claude, codex, all")
+
+
 def resolve_target_path(target: str) -> Path:
     """Resolve the SKILL.md installation path for a harness/agent skill target."""
     if target == "agents":
         root = Path(os.getenv("ALLOY_AGENTS_SKILLS_DIR", "~/.agents/skills")).expanduser()
         return root / SKILL_DIR_NAME / "SKILL.md"
     if target == "pi":
-        root = Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
-        return root / "skills" / SKILL_DIR_NAME / "SKILL.md"
+        return resolve_harness_root("pi") / "skills" / SKILL_DIR_NAME / "SKILL.md"
     if target == "claude":
         root = Path(os.getenv("CLAUDE_SKILLS_DIR", "~/.claude/skills")).expanduser()
         return root / SKILL_DIR_NAME / "SKILL.md"
     if target == "codex":
-        root = Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
-        return root / "skills" / SKILL_DIR_NAME / "SKILL.md"
+        return resolve_harness_root("codex") / "skills" / SKILL_DIR_NAME / "SKILL.md"
     raise ValueError(f"Unknown skill target {target!r}; choose from agents, pi, claude, codex, all")
 
 
@@ -120,8 +131,7 @@ def install_skill(
     elif "all" in targets:
         chosen = []
         for t in available_targets():
-            path = resolve_target_path(t)
-            if t == "agents" or path.parent.parent.exists():
+            if t == "agents" or resolve_harness_root(t).exists():
                 chosen.append(t)
     else:
         chosen = list(dict.fromkeys(targets))
