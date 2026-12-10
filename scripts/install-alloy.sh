@@ -68,7 +68,7 @@ echo "1/3 Preparing Python environment..."
 (cd "$REPO_DIR" && uv sync)
 "$REPO_DIR/.venv/bin/python" -c '
 import json, pathlib, tempfile
-from alloy import cli, harnesses, mcp_server, omlx, plan, profiles, studio
+from alloy import cli, diagnostics, harnesses, mcp_server, omlx, onboarding, plan, profiles, skill, studio
 import bench.serving.api
 
 manifest = json.loads((omlx.ROOT / "locks" / "manifest.json").read_text(encoding="utf-8"))

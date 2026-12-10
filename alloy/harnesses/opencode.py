@@ -215,6 +215,10 @@ class OpenCodeHarness(Harness):
     def build_launch_command(self, ctx: LaunchContext) -> dict[str, Any]:
         oc_bin = (ctx.binary_finder(self.id) if ctx.binary_finder else self.find_binary()) or "opencode"
         argv = [oc_bin, "--model", f"omlx/{ctx.model}"]
+        extra = list(ctx.extra_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        argv.extend(extra)
         shell = shlex.join(argv)
         return {
             "client": self.id,

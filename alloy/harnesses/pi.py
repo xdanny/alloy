@@ -268,6 +268,10 @@ class PiHarness(Harness):
     def build_launch_command(self, ctx: LaunchContext) -> dict[str, Any]:
         pi_bin = (ctx.binary_finder(self.id) if ctx.binary_finder else self.find_binary()) or "pi"
         argv = [pi_bin, "--model", f"omlx/{ctx.model}", "--thinking", ctx.thinking]
+        extra = list(ctx.extra_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        argv.extend(extra)
         shell = shlex.join(argv)
         return {
             "client": self.id,

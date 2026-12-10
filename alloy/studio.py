@@ -442,10 +442,13 @@ def verify_mcp(*, base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
     }
 
 
-def add_studio_subparser(subparsers: Any, manifest: dict[str, Any]) -> None:
+def add_studio_subparser(subparsers: Any, manifest: dict[str, Any], *, hidden: bool = False) -> None:
     """Register `alloy studio ...` subcommands."""
     default_base_url = resolve_base_url()
-    studio = subparsers.add_parser("studio", help="JSON harness sync, MCP verification, and update-check commands")
+    if hidden:
+        studio = subparsers.add_parser("studio")
+    else:
+        studio = subparsers.add_parser("studio", help="JSON harness sync, MCP verification, and update-check commands")
     sc = studio.add_subparsers(dest="studio_command", required=True)
 
     info = sc.add_parser("info", help="Return manifest, profiles, drafts, and paths as JSON")

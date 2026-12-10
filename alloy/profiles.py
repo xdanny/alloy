@@ -198,3 +198,33 @@ def default_memory_guard_for_profile(profile: str, env: Mapping[str, str] | None
 
 def host_from_url(base_url: str) -> str:
     return urlparse(base_url).hostname or "127.0.0.1"
+
+
+def recommend_for_ram(ram_gb: float | None) -> dict[str, Any]:
+    """Recommend hardware profile and starter model slug from total Apple Silicon unified memory."""
+    if ram_gb is None or ram_gb >= 48:
+        return {
+            "tier": "64gb+",
+            "model_profile": "64gb",
+            "server_profile": "codex-64gb",
+            "model": "qwen4-35b-oq6e-mtp",
+            "alias": "qwen4-6bit",
+            "reason": "64+ GiB unified memory fits Qwen4 35B oQ6e (~29-30 GiB RAM with SSD PLE + DFlash2 Q4).",
+        }
+    if ram_gb >= 32:
+        return {
+            "tier": "36gb",
+            "model_profile": "36gb",
+            "server_profile": "codex-36gb",
+            "model": "qwen4-35b-oq5e-mtp",
+            "alias": "qwen4-5bit",
+            "reason": "36 GiB unified memory fits Qwen4 35B oQ5e (~25-26 GiB RAM with SSD PLE + DFlash2 Q4).",
+        }
+    return {
+        "tier": "24gb",
+        "model_profile": "36gb",
+        "server_profile": "codex-36gb",
+        "model": "inkling-2-mini-oq4e-mtp",
+        "alias": "inkling",
+        "reason": "24-32 GiB unified memory fits Inkling-2-Mini oQ4e (~17-18 GiB RAM with DFlash2 Q4).",
+    }

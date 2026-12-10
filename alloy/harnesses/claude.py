@@ -89,6 +89,11 @@ class ClaudeHarness(Harness):
             argv.extend(["--haiku", ctx.haiku_model])
         if ctx.cross_session:
             argv.append("--cross-session")
+        extra = list(ctx.extra_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        if extra:
+            argv.extend(["--", *extra])
         shell = shlex.join(argv)
 
         claude_bin = (ctx.binary_finder(self.id) if ctx.binary_finder else self.find_binary()) or "claude"
@@ -114,10 +119,13 @@ class ClaudeHarness(Harness):
             f"{k}={shell_api_key(root_url, ctx.repo_root)}" if k == "ANTHROPIC_AUTH_TOKEN" else f"{k}={shlex.quote(v)}"
             for k, v in env.items()
         )
-        raw_shell = (
-            f"{env_prefix} {shlex.quote(claude_bin)} --disallowedTools LSP "
-            "--settings '{\"useAutoModeDuringPlan\":false}'"
-        )
+        raw_parts = [
+            shlex.quote(claude_bin),
+            "--disallowedTools", "LSP",
+            "--settings", "'{\"useAutoModeDuringPlan\":false}'",
+            *(shlex.quote(arg) for arg in extra),
+        ]
+        raw_shell = f"{env_prefix} {' '.join(raw_parts)}"
         return {
             "client": self.id,
             "argv": argv,

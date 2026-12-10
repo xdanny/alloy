@@ -1,0 +1,287 @@
+"""Tests for lean CLI surface and new agent/user features (`init`, `doctor --json/--fix`, `run`, `mcp`, `skill`, `model`)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from alloy import cli, diagnostics, omlx, onboarding, profiles, skill
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = json.loads((ROOT / "locks/manifest.json").read_text(encoding="utf-8"))
+
+
+class HardwareRecommendationTests(unittest.TestCase):
+    def test_ram_tier_recommendations(self) -> None:
+        r64 = profiles.recommend_for_ram(64.0)
+        self.assertEqual(r64["model_profile"], "64gb")
+        self.assertEqual(r64["model"], "qwen4-35b-oq6e-mtp")
+
+        r36 = profiles.recommend_for_ram(36.0)
+        self.assertEqual(r36["model_profile"], "36gb")
+        self.assertEqual(r36["model"], "qwen4-35b-oq5e-mtp")
+
+        r24 = profiles.recommend_for_ram(24.0)
+        self.assertEqual(r24["model_profile"], "36gb")
+        self.assertEqual(r24["model"], "inkling-2-mini-oq4e-mtp")
+
+
+class DoctorJsonAndAutoFixTests(unittest.TestCase):
+    def test_doctor_json_and_fix_heals_missing_key_and_harness_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            pi_dir = root / "pi"
+            pi_dir.mkdir()
+            oc_path = root / "opencode.json"
+            sync_state = root / "sync-state.json"
+
+            # Seed Pi with a stale key so auth drift is triggered once key is provisioned.
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {
+                    "omlx": {
+                        "baseUrl": "http://127.0.0.1:8000/v1",
+                        "apiKey": "stale-key",
+                        "models": [{"id": "qwen4-35b-oq6e-mtp"}],
+                    }
+                }
+            }))
+
+            fake_disc = {
+                "source": "live",
+                "models": [
+                    omlx.model_entry_fallback("qwen4-35b-oq6e-mtp", manifest=MANIFEST) | {"loaded": True},
+                ],
+            }
+            fake_bin = root / "omlx-bin"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            env = {
+                "OMLX_BASE_PATH": str(base_path),
+                "OMLX_BIN": str(fake_bin),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path),
+                "CODEX_CONFIG_PATH": str(root / "codex.toml"),
+                "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
+                "ALLOY_SYNC_STATE_PATH": str(sync_state),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                report = diagnostics.collect_report(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda cid: f"/usr/bin/{cid}" if cid == "pi" else None,
+                    version_reader=lambda _b: "1.9.0",
+                    health_probe=lambda _u: {"status": "healthy", "pid": 1234},
+                )
+                codes = {i["code"] for i in report["issues"]}
+                self.assertIn("missing_api_key", codes)
+
+                # Dry-run fix should NOT write settings.json yet.
+                dry = diagnostics.apply_fixes(
+                    MANIFEST, report, base_url="http://127.0.0.1:8000", dry_run=True,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                )
+                self.assertTrue(dry["dry_run"])
+                self.assertIn("missing_api_key", dry["fixed_codes"])
+                self.assertFalse((base_path / "settings.json").exists())
+
+                # Real fix provisions key AND syncs Pi so it matches settings.json.
+                applied = diagnostics.apply_fixes(
+                    MANIFEST, report, base_url="http://127.0.0.1:8000", dry_run=False,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                )
+                self.assertFalse(applied["dry_run"])
+                self.assertGreaterEqual(applied["fixed_count"], 2)
+                saved_key = json.loads((base_path / "settings.json").read_text())["auth"]["api_key"]
+                pi_key = json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["apiKey"]
+                self.assertEqual(pi_key, saved_key)
+
+                after = diagnostics.collect_report(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda cid: f"/usr/bin/{cid}" if cid == "pi" else None,
+                    version_reader=lambda _b: "1.9.0",
+                    health_probe=lambda _u: {"status": "healthy", "pid": 1234},
+                )
+                self.assertTrue(after["ok"])
+                self.assertEqual([i for i in after["issues"] if i["severity"] in ("error", "warning")], [])
+
+
+class InitOnboardingTests(unittest.TestCase):
+    def test_init_reuses_existing_omlx_and_syncs_detected_harnesses_mcp_and_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            fake_bin = root / "omlx-bin"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            pi_dir = root / "pi"
+            oc_path = root / "opencode.json"
+            claude_path = root / "claude.json"
+            codex_path = root / "codex.toml"
+            skills_dir = root / "agents-skills"
+
+            fake_disc = {
+                "source": "disk",
+                "models": [
+                    omlx.model_entry_fallback("qwen4-35b-oq5e-mtp", manifest=MANIFEST) | {"loaded": False},
+                ],
+            }
+            env = {
+                "OMLX_BASE_PATH": str(base_path),
+                "OMLX_BIN": str(fake_bin),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path),
+                "CLAUDE_CONFIG_PATH": str(claude_path),
+                "CODEX_CONFIG_PATH": str(codex_path),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+                "ALLOY_AGENTS_SKILLS_DIR": str(skills_dir),
+            }
+            installed = {"pi": "/usr/bin/pi", "opencode": "/usr/bin/opencode", "claude": "/usr/bin/claude"}
+            with patch.dict(os.environ, env, clear=False):
+                # Dry-run writes nothing
+                preview = onboarding.run_init(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    install_skill_flag=True,
+                    dry_run=True,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda cid: installed.get(cid),
+                    health_probe=lambda _u: None,
+                    ram_gb=36.0,
+                )
+                self.assertEqual(preview["hardware"]["recommendation"]["model_profile"], "36gb")
+                self.assertEqual(preview["omlx"]["runtime"]["status"], "reused")
+                self.assertEqual(preview["download"]["status"], "reused_existing")
+                self.assertEqual(set(preview["sync"]["synced_clients"]), {"pi", "opencode"})
+                self.assertEqual(set(preview["mcp"]["clients"]), {"opencode", "claude"})
+                self.assertFalse((skills_dir / "alloy" / "SKILL.md").exists())
+
+                # Real run writes auth, Pi, OpenCode (models + MCP), Claude MCP, and SKILL.md
+                applied = onboarding.run_init(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    install_skill_flag=True,
+                    dry_run=False,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda cid: installed.get(cid),
+                    health_probe=lambda _u: {"status": "healthy"},
+                    ram_gb=36.0,
+                )
+                self.assertEqual(applied["omlx"]["auth"], "provisioned")
+                self.assertTrue((pi_dir / "models.json").is_file())
+                oc_cfg = json.loads(oc_path.read_text())
+                self.assertIn("alloy", oc_cfg["mcp"])
+                self.assertIn("qwen4-35b-oq5e-mtp", oc_cfg["provider"]["omlx"]["models"])
+                claude_cfg = json.loads(claude_path.read_text())
+                self.assertIn("alloy", claude_cfg["mcpServers"])
+                skill_file = skills_dir / "alloy" / "SKILL.md"
+                self.assertTrue(skill_file.is_file())
+                self.assertIn("name: alloy", skill_file.read_text())
+
+
+class UniversalRunAndSkillCliTests(unittest.TestCase):
+    def test_choose_default_model_prefers_loaded_then_recommended_then_first(self) -> None:
+        loaded_disc = {
+            "source": "live",
+            "models": [
+                {"id": "qwen4-35b-oq6e-mtp", "loaded": False},
+                {"id": "inkling-2-mini-oq4e-mtp", "loaded": True},
+            ],
+        }
+        self.assertEqual(
+            onboarding.choose_default_model(MANIFEST, discovered=loaded_disc, ram_gb=64.0),
+            "inkling-2-mini-oq4e-mtp",
+        )
+        unloaded_disc = {
+            "source": "disk",
+            "models": [
+                {"id": "qwen4-35b-oq4e-mtp", "loaded": False},
+                {"id": "qwen4-35b-oq5e-mtp", "loaded": False},
+            ],
+        }
+        self.assertEqual(
+            onboarding.choose_default_model(MANIFEST, discovered=unloaded_disc, ram_gb=36.0),
+            "qwen4-35b-oq5e-mtp",
+        )
+
+    def test_run_json_and_print_work_across_all_four_harnesses_with_passthrough_args(self) -> None:
+        fake_disc = {"source": "live", "models": [{"id": "qwen4-35b-oq6e-mtp", "loaded": True}]}
+        with patch.object(omlx, "discover_models", return_value=fake_disc):
+            for client in ("pi", "codex", "opencode", "claude"):
+                with self.subTest(client=client):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli.main(["run", client, "--json", "--", "--version"])
+                    self.assertEqual(rc, 0)
+                    data = json.loads(buf.getvalue())
+                    self.assertEqual(data["client"], client)
+                    self.assertEqual(data["model"], "qwen4-35b-oq6e-mtp")
+                    self.assertIn("--version", data["argv"])
+
+    def test_help_hides_legacy_aliases_while_keeping_them_working(self) -> None:
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stdout(buf):
+            cli.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = buf.getvalue()
+        for visible in ("init", "serve", "doctor", "sync", "run", "model", "mcp", "skill", "bench"):
+            self.assertIn(visible, help_text)
+        self.assertNotIn("==SUPPRESS==", help_text)
+        self.assertNotIn("\n    studio ", help_text)
+        self.assertNotIn("\n    speed-check ", help_text)
+
+    def test_skill_print_and_install_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_dir = Path(tmp) / "skills"
+            with patch.dict(os.environ, {"ALLOY_AGENTS_SKILLS_DIR": str(skills_dir)}, clear=False):
+                out_print = io.StringIO()
+                with contextlib.redirect_stdout(out_print):
+                    self.assertEqual(cli.main(["skill", "print"]), 0)
+                self.assertIn("alloy doctor --json", out_print.getvalue())
+
+                out_install = io.StringIO()
+                with contextlib.redirect_stdout(out_install):
+                    self.assertEqual(cli.main(["skill", "install", "--target", "agents", "--json"]), 0)
+                payload = json.loads(out_install.getvalue())
+                self.assertEqual(payload["targets"], ["agents"])
+                self.assertTrue((skills_dir / "alloy" / "SKILL.md").is_file())
+
+    def test_mcp_install_and_model_pull_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_path = root / "claude.json"
+            oc_path = root / "opencode.json"
+            env = {"CLAUDE_CONFIG_PATH": str(claude_path), "OPENCODE_CONFIG_PATH": str(oc_path)}
+            with patch.dict(os.environ, env, clear=False):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.main(["mcp", "install", "claude", "opencode", "--json"])
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                self.assertEqual(data["clients"], ["claude", "opencode"])
+                self.assertIn("alloy", json.loads(claude_path.read_text())["mcpServers"])
+                self.assertIn("alloy", json.loads(oc_path.read_text())["mcp"])
+
+            with (
+                patch.object(omlx, "compute_hardware_serve_defaults", return_value={"physical_gb": 36.0}),
+                patch.object(omlx, "download_models", return_value=[]) as dl,
+            ):
+                self.assertEqual(cli.main(["model", "pull"]), 0)
+                self.assertEqual(dl.call_args.kwargs["slugs"], ["qwen4-35b-oq5e-mtp"])
+
+
+if __name__ == "__main__":
+    unittest.main()
