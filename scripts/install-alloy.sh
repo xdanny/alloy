@@ -66,12 +66,15 @@ fi
 
 echo "1/3 Preparing Python environment..."
 (cd "$REPO_DIR" && uv sync)
-"$REPO_DIR/.venv/bin/python" -c "import bench.serving.api, alloy.cli, alloy.studio, alloy.mcp_server"
-TMP_CFG_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/alloy-cfg-check.XXXXXX")"
-trap 'rm -rf "$TMP_CFG_CHECK"' EXIT
-"$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/configure-models.py" \
-    --offline --base-path "$TMP_CFG_CHECK" --model-profile 64gb --server-profile codex-64gb >/dev/null
-rm -rf "$TMP_CFG_CHECK"
+"$REPO_DIR/.venv/bin/python" -c '
+import json, pathlib, tempfile
+from alloy import cli, harnesses, mcp_server, omlx, plan, profiles, studio
+import bench.serving.api
+
+manifest = json.loads((omlx.ROOT / "locks" / "manifest.json").read_text(encoding="utf-8"))
+with tempfile.TemporaryDirectory(prefix="alloy-cfg-check-") as tmp:
+    profiles.apply_offline(manifest, base_path=pathlib.Path(tmp), model_profile="64gb", server_profile="codex-64gb")
+'
 
 if [[ "$INSTALL_CLI" == true ]]; then
     echo "2/3 Installing global alloy CLI via uv tool..."
@@ -82,9 +85,20 @@ else
     echo "2/3 Skipping global CLI install (--no-cli)."
 fi
 
-echo "3/3 Preparing shared model library at ~/.omlx/models..."
-mkdir -p "$HOME/.omlx/models" "$HOME/.omlx/drafts"
-"$REPO_DIR/.venv/bin/python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$HOME/.omlx" || true
+echo "3/3 Preparing shared oMLX config & reconciling harness keys..."
+ALLOY_REPO_DIR="$REPO_DIR" "$REPO_DIR/.venv/bin/python" -c '
+import json, os, pathlib
+from alloy import harnesses, omlx
+
+base = omlx.resolve_base_path()
+(base / "models").mkdir(parents=True, exist_ok=True)
+(base / "drafts").mkdir(parents=True, exist_ok=True)
+omlx.ensure_loopback_auth(base, "127.0.0.1", dict(os.environ))
+manifest = json.loads((pathlib.Path(os.environ["ALLOY_REPO_DIR"]) / "locks" / "manifest.json").read_text(encoding="utf-8"))
+synced = harnesses.reconcile_loopback_auth(manifest, omlx.resolve_base_url(base_path=base))
+if synced:
+    print("  Synced oMLX API key to:", ", ".join(synced))
+' || true
 
 echo ""
 echo "Alloy is installed!"

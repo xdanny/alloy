@@ -55,7 +55,6 @@ class ClientUpdateTests(unittest.TestCase):
                 ("opencode", "bin/opencode", "opencode upgrade"),
                 ("claude", "lib/node_modules/claude/bin/claude", "npm install -g @anthropic-ai/claude-code@latest"),
                 ("claude", "Caskroom/claude/1/claude", "claude update"),
-                ("t3", "bin/t3", None),
             ):
                 with self.subTest(client=client, location=location):
                     link.symlink_to(root / location)
@@ -67,7 +66,6 @@ class ClientUpdateTests(unittest.TestCase):
             "pi": "1.8.0",
             "codex": "codex-cli 0.174.0",
             "claude": "2.1.329 (Claude Code)",
-            "t3": "t3 v0.1.15-nightly.20261206.5812",
         }
         registry_versions = {
             "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest": "1.8.0",
@@ -108,9 +106,7 @@ class ClientUpdateTests(unittest.TestCase):
         self.assertIsNone(updates["claude"]["latest_version"])
         self.assertEqual(updates["opencode"]["status"], "not_installed")
         self.assertIsNone(updates["opencode"]["installed_version"])
-        self.assertEqual(updates["t3"]["status"], "app_managed")
-        self.assertEqual(updates["t3"]["note"], "Updates via T3 Code app")
-        self.assertIsNone(updates["t3"]["update_command"])
+        self.assertEqual(set(updates), {"codex", "pi", "opencode", "claude"})
 
     def test_check_client_updates_handles_timeouts_and_bad_payloads(self) -> None:
         for response in (TimeoutError(), io.BytesIO(b"invalid JSON"), io.BytesIO(b"[]"), io.BytesIO(b'{"version":42}')):
@@ -131,8 +127,8 @@ class ClientUpdateTests(unittest.TestCase):
         output = io.StringIO()
         expected = {"updates": {}, "checked_at": 1234}
         with patch.object(studio, "check_client_updates", return_value=expected) as check, redirect_stdout(output):
-            self.assertEqual(studio.main(["check-updates", "--clients", "t3", "pi", "--timeout", "1.5", "--json"]), 0)
-        check.assert_called_once_with(clients=["t3", "pi"], timeout=1.5)
+            self.assertEqual(studio.main(["check-updates", "--clients", "codex", "pi", "--timeout", "1.5", "--json"]), 0)
+        check.assert_called_once_with(clients=["codex", "pi"], timeout=1.5)
         self.assertEqual(json.loads(output.getvalue())["data"], expected)
 
 
@@ -142,7 +138,6 @@ class SelectiveOnboardingTests(unittest.TestCase):
         self.pi_dir = root / "pi"
         self.codex_dir = root / "codex"
         self.opencode_path = root / "opencode.json"
-        self.t3_path = root / "t3.json"
         self.state_path = root / "sync-state.json"
         self.preferred = studio.ALIASES["qwen4-5bit"]
         self.model_ids = ["first-local", self.preferred]
@@ -150,7 +145,6 @@ class SelectiveOnboardingTests(unittest.TestCase):
             "PI_CODING_AGENT_DIR": str(self.pi_dir),
             "CODEX_HOME": str(self.codex_dir),
             "OPENCODE_CONFIG_PATH": str(self.opencode_path),
-            "T3_SETTINGS_PATH": str(self.t3_path),
             "ALLOY_SYNC_STATE_PATH": str(self.state_path),
         }))
         self.enterContext(patch.object(studio, "discover_local_models", return_value={
@@ -165,14 +159,13 @@ class SelectiveOnboardingTests(unittest.TestCase):
         config = json.loads(self.opencode_path.read_text())
         self.assertEqual(list(config["provider"]["omlx"]["models"]), self.model_ids)
         self.assertNotIn("model", config)
-        for path in (self.pi_dir, self.codex_dir, self.t3_path):
+        for path in (self.pi_dir, self.codex_dir):
             self.assertFalse(path.exists())
 
-    def test_onboard_pi_and_t3_with_preferred_model(self) -> None:
-        result = studio.sync_clients({}, clients=["pi", "t3"], preferred_model=self.preferred)
-        self.assertEqual(result["synced_clients"], ["pi", "t3"])
+    def test_onboard_pi_with_preferred_model(self) -> None:
+        result = studio.sync_clients({}, clients=["pi"], preferred_model=self.preferred)
+        self.assertEqual(result["synced_clients"], ["pi"])
         self.assertEqual(json.loads((self.pi_dir / "settings.json").read_text())["defaultModel"], self.preferred)
-        self.assertTrue(json.loads(self.t3_path.read_text())["providerInstances"]["pi"]["enabled"])
         self.assertFalse(self.opencode_path.exists())
         self.assertFalse(self.codex_dir.exists())
 

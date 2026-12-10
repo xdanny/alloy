@@ -223,7 +223,7 @@ class Benchmark:
             self.admin = False
         self.initial_model = self.registry()
         if self.global_settings and self.global_settings["model"].get("model_fallback"):
-            raise ValueError("Set model.model_fallback=false with scripts/configure-models.py")
+            raise ValueError("Set model.model_fallback=false with `alloy configure`")
 
     def registry(self, *, admin: bool | None = None) -> dict:
         if admin is None:

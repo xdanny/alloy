@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,22 +15,14 @@ from bench.coding.grader import extract_code, grade
 from bench.serving.api import parse_sse
 from bench.serving.corpus import exact_prompt
 from bench.serving.protocol_smoke import PATH, ProtocolError, read_response
-from alloy import cli
+from alloy import cli, profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_script(name: str):
-    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts" / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 class CoreSuiteTests(unittest.TestCase):
     def test_locks_and_profiles_integrity(self):
-        cfg = _load_script("configure-models")
-        manifest = cfg.read_json(ROOT / "locks/manifest.json")
+        manifest = json.loads((ROOT / "locks/manifest.json").read_text())
         self.assertTrue(all(len(m["revision"]) == 40 for m in manifest["models"]))
         self.assertTrue(all(len(d["revision"]) == 40 for d in manifest["drafts"]))
         self.assertEqual(set(cli.ALIASES.values()), {m["slug"] for m in manifest["models"]})
@@ -40,9 +30,9 @@ class CoreSuiteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # DFlash2 falls back to MTP depth 2 when draft directory is missing.
-            spec64 = cfg.read_json(ROOT / "profiles/models-64gb.json")
+            spec64 = json.loads((ROOT / "profiles/models-64gb.json").read_text())
             mtp_avail = {m["slug"] for m in manifest["models"] if m["mtp"].get("available")}
-            resolved = cfg.resolve_speculative(
+            resolved = profiles.resolve_speculative(
                 "qwen4-35b-oq6e-mtp", spec64["defaults"] | spec64["models"]["qwen4-35b-oq6e-mtp"],
                 root / "empty-drafts", mtp_avail,
             )
@@ -51,9 +41,9 @@ class CoreSuiteTests(unittest.TestCase):
             self.assertEqual(resolved["mtp_fixed_depth"], 2)
 
             # Offline profile write never double-nests cache settings.
-            servers = cfg.read_json(ROOT / "profiles/servers.json")
-            cfg.apply_offline(root, {"qwen4-35b-oq5e-mtp": resolved}, servers["codex-36gb"])
-            saved = cfg.read_json(root / "settings.json")
+            servers = json.loads((ROOT / "profiles/servers.json").read_text())
+            profiles.write_offline_profile(root, {"qwen4-35b-oq5e-mtp": resolved}, servers["codex-36gb"])
+            saved = json.loads((root / "settings.json").read_text())
             self.assertFalse(saved["model"]["model_fallback"])
             self.assertTrue(saved["cache"]["enabled"])
             self.assertNotIn("cache", saved["cache"])
@@ -115,20 +105,17 @@ class CoreSuiteTests(unittest.TestCase):
                 "OMLX_MODEL_DIR": str(models_dir),
                 "OMLX_BASE_URL": "http://127.0.0.1:1",
                 "PI_CODING_AGENT_DIR": str(root / "pi-agent"),
-                "T3_SETTINGS_PATH": str(root / "t3-settings.json"),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
             with patch.dict(cli.os.environ, env, clear=False):
-                cli.main(["pi", "--model", "qwen4-5bit", "--thinking", "high", "--configure-t3"])
+                cli.main(["pi", "--model", "qwen4-5bit", "--thinking", "high"])
             models_cfg = json.loads((root / "pi-agent/models.json").read_text())
             settings_cfg = json.loads((root / "pi-agent/settings.json").read_text())
-            t3_cfg = json.loads((root / "t3-settings.json").read_text())
             self.assertEqual(settings_cfg["defaultModel"], "qwen4-35b-oq5e-mtp")
             self.assertEqual(settings_cfg["defaultThinkingLevel"], "high")
             by_id = {m["id"]: m for m in models_cfg["providers"]["omlx"]["models"]}
             self.assertEqual(by_id["qwen4-35b-oq6e-mtp"]["contextWindow"], 1_048_576)
             self.assertIn("qwen4-35b-oq5e-mtp", by_id)
-            self.assertTrue(t3_cfg["providerInstances"]["pi"]["enabled"])
 
         # Direct `alloy serve` launches `omlx serve` directly without touching serve.sh unless --profile is passed
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,16 +155,13 @@ class CoreSuiteTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. Pi + T3 upsert preserves existing T3 keys (usageAccess) & Pi default unless make_default=True
+            # 1. Pi upsert preserves existing Pi default unless make_default=True
             pi_dir = root / "pi-agent"
             pi_dir.mkdir()
             (pi_dir / "settings.json").write_text(json.dumps({"defaultProvider": "omlx", "defaultModel": "qwen4-35b-oq6e-mtp"}))
-            t3_path = root / "t3-settings.json"
-            t3_path.write_text(json.dumps({"providerInstances": {"pi": {"driver": "pi", "enabled": True, "usageAccess": "allowed"}}}))
 
             env = {
                 "PI_CODING_AGENT_DIR": str(pi_dir),
-                "T3_SETTINGS_PATH": str(t3_path),
                 "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
                 "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
                 "CODEX_HOME": str(root / "codex"),
@@ -192,10 +176,8 @@ class CoreSuiteTests(unittest.TestCase):
             )
 
             with patch.dict(studio.os.environ, env, clear=False):
-                studio.configure_pi(manifest, model="qwen4-35b-oq5e-mtp", configure_t3=True, make_default=False, dry_run=False)
+                studio.configure_pi(manifest, model="qwen4-35b-oq5e-mtp", make_default=False, dry_run=False)
                 self.assertEqual(json.loads((pi_dir / "settings.json").read_text())["defaultModel"], "qwen4-35b-oq6e-mtp")
-                t3_after = json.loads(t3_path.read_text())
-                self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
 
                 # 2. Safe MCP registration across OpenCode, Claude Code, and Codex TOML
                 studio.configure_mcp(client="opencode", base_url="http://127.0.0.1:8000", dry_run=False)
