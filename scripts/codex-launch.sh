@@ -3,7 +3,13 @@ set -euo pipefail
 
 venv="${OMLX_VENV:-$HOME/.local/share/omlx-venv}"
 omlx="${OMLX_BIN:-$venv/bin/omlx}"
-if [[ ! -x "$omlx" && -z "${OMLX_BIN:-}" ]]; then omlx=omlx; fi
+if [[ ! -x "$omlx" && -z "${OMLX_BIN:-}" ]]; then
+    if [[ -x "$HOME/.omlx/bin/omlx" ]]; then
+        omlx="$HOME/.omlx/bin/omlx"
+    else
+        omlx=omlx
+    fi
+fi
 
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
     echo "Usage: scripts/codex-launch.sh [--model] MODEL [-- CODEX_ARGS...]"

@@ -82,9 +82,20 @@ else
     echo "2/3 Skipping global CLI install (--no-cli)."
 fi
 
-echo "3/3 Preparing shared model library at ~/.omlx/models..."
-mkdir -p "$HOME/.omlx/models" "$HOME/.omlx/drafts"
-"$REPO_DIR/.venv/bin/python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$HOME/.omlx" || true
+echo "3/3 Preparing shared oMLX config & reconciling harness keys..."
+ALLOY_REPO_DIR="$REPO_DIR" "$REPO_DIR/.venv/bin/python" -c '
+import json, os, pathlib
+from alloy import harnesses, omlx
+
+base = omlx.resolve_base_path()
+(base / "models").mkdir(parents=True, exist_ok=True)
+(base / "drafts").mkdir(parents=True, exist_ok=True)
+omlx.ensure_loopback_auth(base, "127.0.0.1", dict(os.environ))
+manifest = json.loads((pathlib.Path(os.environ["ALLOY_REPO_DIR"]) / "locks" / "manifest.json").read_text(encoding="utf-8"))
+synced = harnesses.reconcile_loopback_auth(manifest, omlx.resolve_base_url(base_path=base))
+if synced:
+    print("  Synced oMLX API key to:", ", ".join(synced))
+' || true
 
 echo ""
 echo "Alloy is installed!"

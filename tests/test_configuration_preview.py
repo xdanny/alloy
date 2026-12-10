@@ -14,33 +14,33 @@ class ConfigurationPreviewTests(unittest.TestCase):
     def test_sync_rejects_stale_preview_before_writing_any_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            settings = root / "t3.json"
+            opencode = root / "opencode.json"
             original = '{"theme":"light"}\n'
             changed = '{"theme":"dark"}\n'
-            settings.write_text(original)
+            opencode.write_text(original)
             env = {
                 "PI_CODING_AGENT_DIR": str(root / "pi"),
                 "OMLX_BASE_PATH": str(root / "omlx"),
                 "OMLX_API_KEY": "",
-                "T3_SETTINGS_PATH": str(settings),
+                "OPENCODE_CONFIG_PATH": str(opencode),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
             with patch.dict(os.environ, env), patch.object(
                 studio, "discover_local_models", return_value={"source": "test", "models": []}
             ):
-                options = {"clients": ["pi", "t3"]}
+                options = {"clients": ["pi", "opencode"]}
                 preview = studio.sync_clients({}, dry_run=True, **options)
                 expected_hash = preview["preview_hash"]
                 self.assertRegex(expected_hash, r"^[0-9a-f]{64}$")
                 self.assertEqual(preview, studio.sync_clients({}, dry_run=True, **options))
 
-                settings.write_text(changed)
+                opencode.write_text(changed)
                 with self.assertRaisesRegex(studio.ConfigurationPreviewChanged, "changed since preview"):
                     studio.sync_clients({}, expected_hash=expected_hash, **options)
-                self.assertEqual(settings.read_text(), changed)
-                self.assertEqual(list(root.iterdir()), [settings])
+                self.assertEqual(opencode.read_text(), changed)
+                self.assertEqual(list(root.iterdir()), [opencode])
 
-                settings.write_text(original)
+                opencode.write_text(original)
                 applied = studio.sync_clients({}, expected_hash=expected_hash, **options)
                 self.assertEqual(applied["preview_hash"], expected_hash)
                 for write in preview["writes"]:

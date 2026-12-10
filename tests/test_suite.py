@@ -115,20 +115,17 @@ class CoreSuiteTests(unittest.TestCase):
                 "OMLX_MODEL_DIR": str(models_dir),
                 "OMLX_BASE_URL": "http://127.0.0.1:1",
                 "PI_CODING_AGENT_DIR": str(root / "pi-agent"),
-                "T3_SETTINGS_PATH": str(root / "t3-settings.json"),
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
             with patch.dict(cli.os.environ, env, clear=False):
-                cli.main(["pi", "--model", "qwen4-5bit", "--thinking", "high", "--configure-t3"])
+                cli.main(["pi", "--model", "qwen4-5bit", "--thinking", "high"])
             models_cfg = json.loads((root / "pi-agent/models.json").read_text())
             settings_cfg = json.loads((root / "pi-agent/settings.json").read_text())
-            t3_cfg = json.loads((root / "t3-settings.json").read_text())
             self.assertEqual(settings_cfg["defaultModel"], "qwen4-35b-oq5e-mtp")
             self.assertEqual(settings_cfg["defaultThinkingLevel"], "high")
             by_id = {m["id"]: m for m in models_cfg["providers"]["omlx"]["models"]}
             self.assertEqual(by_id["qwen4-35b-oq6e-mtp"]["contextWindow"], 1_048_576)
             self.assertIn("qwen4-35b-oq5e-mtp", by_id)
-            self.assertTrue(t3_cfg["providerInstances"]["pi"]["enabled"])
 
         # Direct `alloy serve` launches `omlx serve` directly without touching serve.sh unless --profile is passed
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,16 +165,13 @@ class CoreSuiteTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. Pi + T3 upsert preserves existing T3 keys (usageAccess) & Pi default unless make_default=True
+            # 1. Pi upsert preserves existing Pi default unless make_default=True
             pi_dir = root / "pi-agent"
             pi_dir.mkdir()
             (pi_dir / "settings.json").write_text(json.dumps({"defaultProvider": "omlx", "defaultModel": "qwen4-35b-oq6e-mtp"}))
-            t3_path = root / "t3-settings.json"
-            t3_path.write_text(json.dumps({"providerInstances": {"pi": {"driver": "pi", "enabled": True, "usageAccess": "allowed"}}}))
 
             env = {
                 "PI_CODING_AGENT_DIR": str(pi_dir),
-                "T3_SETTINGS_PATH": str(t3_path),
                 "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
                 "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
                 "CODEX_HOME": str(root / "codex"),
@@ -192,10 +186,8 @@ class CoreSuiteTests(unittest.TestCase):
             )
 
             with patch.dict(studio.os.environ, env, clear=False):
-                studio.configure_pi(manifest, model="qwen4-35b-oq5e-mtp", configure_t3=True, make_default=False, dry_run=False)
+                studio.configure_pi(manifest, model="qwen4-35b-oq5e-mtp", make_default=False, dry_run=False)
                 self.assertEqual(json.loads((pi_dir / "settings.json").read_text())["defaultModel"], "qwen4-35b-oq6e-mtp")
-                t3_after = json.loads(t3_path.read_text())
-                self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
 
                 # 2. Safe MCP registration across OpenCode, Claude Code, and Codex TOML
                 studio.configure_mcp(client="opencode", base_url="http://127.0.0.1:8000", dry_run=False)

@@ -1,7 +1,7 @@
 """Lightweight zero-dependency stdio MCP server for Alloy (local Apple Silicon MLX serving).
 
 Exposes local oMLX control, inspection, tuning, benchmarking, and harness-sync tools to any
-MCP-compatible AI harness (T3 Code, Claude Code, Codex, OpenCode, Cursor):
+MCP-compatible AI harness (Pi, Codex, OpenCode, Claude Code, Cursor):
   - alloy_status
   - alloy_list_models
   - alloy_load_model
@@ -29,7 +29,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 import uuid
 
-from alloy.cli import resolve_local_api_key
+from alloy.omlx import resolve_api_key, resolve_base_url
 
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL_VERSION = "2024-11-05"
@@ -37,14 +37,14 @@ SERVER_INFO = {"name": "alloy-mlx", "version": "0.3.0"}
 
 
 def _base_url() -> str:
-    return (os.getenv("OMLX_BASE_URL") or f"http://127.0.0.1:{os.getenv('OMLX_PORT') or '8000'}").rstrip("/")
+    return resolve_base_url().rstrip("/")
 
 
 def _omlx_headers(base_url: str, has_body: bool = False, accept: str = "application/json") -> dict[str, str]:
     headers = {"Accept": accept}
     if has_body:
         headers["Content-Type"] = "application/json"
-    api_key = resolve_local_api_key(base_url)
+    api_key = resolve_api_key(base_url)
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
@@ -349,7 +349,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "clients": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["pi", "opencode", "codex-profile", "t3"]},
+                    "items": {"type": "string", "enum": ["pi", "opencode", "codex-profile"]},
                     "description": "Optional subset of clients to sync; omit to sync all already-configured harnesses.",
                 },
                 "dry_run": {"type": "boolean", "default": False},

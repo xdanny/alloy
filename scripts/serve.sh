@@ -47,7 +47,16 @@ elif [[ -n "${OMLX_MEMORY_GUARD:-}" ]]; then
     mem_args=(--memory-guard "$OMLX_MEMORY_GUARD")
 fi
 
-PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" "$python" -c 'import os, sys; from alloy.cli import _ensure_loopback_admin_auth; _ensure_loopback_admin_auth(sys.argv[1], "127.0.0.1", dict(os.environ))' "$base_path" || true
+PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" "$python" -c '
+import json, os, pathlib, sys
+from alloy import harnesses, omlx
+
+base = pathlib.Path(sys.argv[1]).expanduser()
+omlx.ensure_loopback_auth(base, "127.0.0.1", dict(os.environ))
+manifest = json.loads((pathlib.Path(sys.argv[2]) / "locks" / "manifest.json").read_text(encoding="utf-8"))
+port = os.environ.get("OMLX_PORT") or "8000"
+harnesses.reconcile_loopback_auth(manifest, f"http://127.0.0.1:{port}")
+' "$base_path" "$root" || true
 
 exec "$omlx" serve --base-path "$base_path" --host 127.0.0.1 \
     --port "${OMLX_PORT:-8000}" --model-dir "${OMLX_MODEL_DIR:-$HOME/.omlx/models}" \

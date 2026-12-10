@@ -1,4 +1,4 @@
-"""Comprehensive automated integration tests for T3 Code, Pi, Codex CLI, OpenCode, Claude Code, and live oMLX APIs."""
+"""Comprehensive automated integration tests for Pi, Codex CLI, OpenCode, Claude Code, and live oMLX APIs."""
 
 from __future__ import annotations
 
@@ -21,14 +21,13 @@ MANIFEST = json.loads((ROOT / "locks/manifest.json").read_text())
 
 
 class HarnessIntegrationTests(unittest.TestCase):
-    def test_pi_and_t3_code_upsert_backup_and_idempotency(self) -> None:
+    def test_pi_upsert_backup_and_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pi_dir = root / "pi-agent"
             pi_dir.mkdir()
             models_path = pi_dir / "models.json"
             settings_path = pi_dir / "settings.json"
-            t3_path = root / "t3-settings.json"
 
             # Seed pre-existing user providers & settings that MUST be preserved
             models_path.write_text(json.dumps({
@@ -38,21 +37,17 @@ class HarnessIntegrationTests(unittest.TestCase):
                 }
             }))
             settings_path.write_text(json.dumps({"defaultProvider": "anthropic", "defaultModel": "claude-sonnet"}))
-            t3_path.write_text(json.dumps({
-                "theme": "dark",
-                "providerInstances": {"pi": {"driver": "pi", "enabled": False, "usageAccess": "allowed"}},
-            }))
 
-            env = {"PI_CODING_AGENT_DIR": str(pi_dir), "T3_SETTINGS_PATH": str(t3_path)}
+            env = {"PI_CODING_AGENT_DIR": str(pi_dir)}
             with patch.dict(studio.os.environ, env, clear=False):
                 # Dry-run MUST NOT mutate any file
-                before_t3 = t3_path.read_text()
-                dry = studio.configure_pi(MANIFEST, model="qwen4-35b-oq6e-mtp", thinking="high", configure_t3=True, dry_run=True)
-                self.assertEqual(t3_path.read_text(), before_t3)
+                before_models = models_path.read_text()
+                dry = studio.configure_pi(MANIFEST, model="qwen4-35b-oq6e-mtp", thinking="high", dry_run=True)
+                self.assertEqual(models_path.read_text(), before_models)
                 self.assertTrue(any(w["changed"] for w in dry["writes"]))
 
-                # Real apply creates .bak backups, preserves unrelated provider/default/usageAccess
-                applied = studio.configure_pi(MANIFEST, model="qwen4-35b-oq6e-mtp", thinking="high", configure_t3=True, make_default=False, dry_run=False)
+                # Real apply creates .bak backups and preserves unrelated provider/default
+                applied = studio.configure_pi(MANIFEST, model="qwen4-35b-oq6e-mtp", thinking="high", make_default=False, dry_run=False)
                 self.assertTrue(any(w["backup"] and Path(w["backup"]).is_file() for w in applied["writes"]))
 
                 m_after = json.loads(models_path.read_text())
@@ -69,17 +64,12 @@ class HarnessIntegrationTests(unittest.TestCase):
                 s_after = json.loads(settings_path.read_text())
                 self.assertEqual(s_after["defaultModel"], "claude-sonnet")
 
-                t3_after = json.loads(t3_path.read_text())
-                self.assertEqual(t3_after["theme"], "dark")
-                self.assertTrue(t3_after["providerInstances"]["pi"]["enabled"])
-                self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
-
                 # Re-running is idempotent (changed=False on all files)
-                second = studio.configure_pi(MANIFEST, model="qwen4-35b-oq6e-mtp", thinking="high", configure_t3=True, make_default=False, dry_run=True)
+                second = studio.configure_pi(MANIFEST, model="qwen4-35b-oq6e-mtp", thinking="high", make_default=False, dry_run=True)
                 self.assertFalse(any(w["changed"] for w in second["writes"]))
 
                 # Opt-in make_default updates Pi default cleanly
-                studio.configure_pi(MANIFEST, model="qwen4-35b-oq5e-mtp", thinking="xhigh", configure_t3=True, make_default=True, dry_run=False)
+                studio.configure_pi(MANIFEST, model="qwen4-35b-oq5e-mtp", thinking="xhigh", make_default=True, dry_run=False)
                 s_def = json.loads(settings_path.read_text())
                 self.assertEqual(s_def["defaultProvider"], "omlx")
                 self.assertEqual(s_def["defaultModel"], "qwen4-35b-oq5e-mtp")
@@ -357,7 +347,7 @@ class HarnessIntegrationTests(unittest.TestCase):
                 baks = sorted(p.name for p in pi_dir.glob("models.json*.bak"))
                 self.assertEqual(baks, ["models.json.alloy.bak", "models.json.pre-alloy.bak"])
 
-    def test_t3_metaharness_split_and_catalog_drift(self) -> None:
+    def test_harness_inspection_and_catalog_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             models_dir = root / "models"
@@ -372,19 +362,10 @@ class HarnessIntegrationTests(unittest.TestCase):
                     {"id": "qwen4-35b-oq5e-mtp", "contextWindow": 262144},
                 ]}}
             }))
-            t3_path = root / "t3-settings.json"
-            t3_path.write_text(json.dumps({
-                "providerInstances": {
-                    "pi": {"driver": "pi", "enabled": True, "usageAccess": "allowed"},
-                    "codex": {"driver": "codex", "usageAccess": "allowed"},
-                    "claudeAgent": {"driver": "claudeAgent", "enabled": False},
-                }
-            }))
 
             env = {
                 "OMLX_MODEL_DIR": str(models_dir),
                 "PI_CODING_AGENT_DIR": str(pi_dir),
-                "T3_SETTINGS_PATH": str(t3_path),
                 "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
                 "CODEX_HOME": str(root / "codex"),
                 "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
@@ -392,7 +373,6 @@ class HarnessIntegrationTests(unittest.TestCase):
             }
             raw_versions = {
                 "codex": "codex-cli 0.174.0",
-                "t3": "t3 v0.1.15-nightly.20261206.5812",
                 "pi": "1.8.0",
                 "opencode": "1.3.2",
                 "claude": "2.1.329 (Claude Code)",
@@ -401,10 +381,9 @@ class HarnessIntegrationTests(unittest.TestCase):
                 patch.dict(studio.os.environ, env, clear=False),
                 patch.object(studio, "_find_binary", side_effect=lambda name: str(root / name)),
                 patch.object(studio, "_binary_version", side_effect=lambda path: raw_versions[Path(path).name]),
-                patch.object(studio, "_detect_t3_app", return_value=None),
             ):
                 collected = studio._collect_clients(MANIFEST, base_url="http://127.0.0.1:1")
-                t3 = collected["clients"]["t3"]
+                self.assertEqual(set(collected["clients"]), {"codex", "pi", "opencode", "claude"})
                 pi = collected["clients"]["pi"]
 
                 for cid, client in collected["clients"].items():
@@ -412,26 +391,11 @@ class HarnessIntegrationTests(unittest.TestCase):
                     self.assertEqual(client["clean_version"], studio._parse_semver(raw_versions[cid]))
                     self.assertEqual(client["update_command"], studio._update_command(cid, client["binary"]))
 
-                self.assertEqual(t3["display_name"], "T3 Code")
                 self.assertEqual(pi["display_name"], "Pi")
-                by_id = {inst["id"]: inst for inst in t3["provider_instances"]}
-                self.assertTrue(by_id["pi"]["local_bridge"])
-                self.assertTrue(by_id["pi"]["enabled"])
-                self.assertFalse(by_id["codex"]["local_bridge"])
-                self.assertTrue(by_id["codex"]["enabled"])
-                self.assertFalse(by_id["claudeAgent"]["enabled"])
-
                 # Drift detects removed qwen4-35b-oq5e-mtp + updated 262K -> 1M context window!
                 self.assertTrue(pi["catalog_drift"]["has_drift"])
                 self.assertEqual(pi["catalog_drift"]["removed"], ["qwen4-35b-oq5e-mtp"])
                 self.assertEqual(pi["catalog_drift"]["updated"], ["qwen4-35b-oq6e-mtp"])
-
-                # configure_t3 toggles Pi cleanly without touching cloud codex or usageAccess
-                studio.configure_t3(driver="pi", enabled=False, dry_run=False)
-                t3_after = json.loads(t3_path.read_text())
-                self.assertFalse(t3_after["providerInstances"]["pi"]["enabled"])
-                self.assertEqual(t3_after["providerInstances"]["pi"]["usageAccess"], "allowed")
-                self.assertEqual(t3_after["providerInstances"]["codex"]["usageAccess"], "allowed")
 
     def test_switching_to_remote_endpoint_clears_managed_local_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -464,10 +428,7 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertEqual(json.loads(oc_path.read_text())["provider"]["omlx"]["options"]["apiKey"], local_key)
 
                 # 2. Inspecting against a remote endpoint flags auth_drift for the lingering local key
-                with (
-                    patch.object(studio, "_find_binary", return_value=None),
-                    patch.object(studio, "_detect_t3_app", return_value=None),
-                ):
+                with patch.object(studio, "_find_binary", return_value=None):
                     remote_status = studio._collect_clients(MANIFEST, base_url="https://remote.example")
                 self.assertTrue(remote_status["clients"]["pi"]["catalog_drift"]["auth_drift"])
                 self.assertTrue(remote_status["clients"]["opencode"]["catalog_drift"]["auth_drift"])

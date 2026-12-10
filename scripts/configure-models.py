@@ -58,7 +58,7 @@ def resolve_speculative(slug: str, settings: dict, drafts_dir: Path, mtp_availab
 
 
 def apply_offline(base: Path, models: dict, server: dict | None, *, host: str = "127.0.0.1") -> None:
-    from alloy.cli import _ensure_loopback_admin_auth
+    from alloy.omlx import ensure_loopback_auth
 
     model_path = base / "model_settings.json"
     model_settings = read_json(model_path, {"version": 3, "models": {}})
@@ -82,7 +82,7 @@ def apply_offline(base: Path, models: dict, server: dict | None, *, host: str = 
             else:
                 global_settings[section] = values
     save_json(global_path, global_settings)
-    _ensure_loopback_admin_auth(str(base), host, dict(os.environ))
+    ensure_loopback_auth(str(base), host, dict(os.environ))
 
 
 def apply_online(client: Any, models: dict, import_models: set[str], *, explicit: bool) -> None:
