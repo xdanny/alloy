@@ -248,24 +248,29 @@ def collect_report(
         cdata = clients_info.get(h.id, {})
         drift = cdata.get("catalog_drift") if isinstance(cdata.get("catalog_drift"), dict) else {}
         if h.supports_sync and cdata.get("configured"):
-            if drift.get("auth_drift"):
-                issues.append({
-                    "code": "harness_auth_drift",
-                    "severity": "error",
-                    "client": h.id,
-                    "summary": f"{h.display_name} API key is out of sync with oMLX settings.json (401 risk).",
-                    "fixable": True,
-                    "fix_command": "alloy doctor --fix",
-                })
-            elif drift.get("has_drift"):
-                issues.append({
-                    "code": "harness_catalog_drift",
-                    "severity": "warning",
-                    "client": h.id,
-                    "summary": f"{h.display_name} model catalog is out of sync with local oMLX models.",
-                    "fixable": True,
-                    "fix_command": "alloy doctor --fix",
-                })
+            ep = h.read_endpoint_state()
+            same_endpoint = ep is not None and bool(ep.base_url) and (
+                omlx.normalize_urls(ep.base_url)[0] == omlx.normalize_urls(resolved_url)[0]
+            )
+            if same_endpoint:
+                if drift.get("auth_drift"):
+                    issues.append({
+                        "code": "harness_auth_drift",
+                        "severity": "error",
+                        "client": h.id,
+                        "summary": f"{h.display_name} API key is out of sync with oMLX settings.json (401 risk).",
+                        "fixable": True,
+                        "fix_command": "alloy doctor --fix",
+                    })
+                elif drift.get("has_drift"):
+                    issues.append({
+                        "code": "harness_catalog_drift",
+                        "severity": "warning",
+                        "client": h.id,
+                        "summary": f"{h.display_name} model catalog is out of sync with local oMLX models.",
+                        "fixable": True,
+                        "fix_command": "alloy doctor --fix",
+                    })
         if h.supports_mcp and cdata.get("installed") and not cdata.get("mcp_registered"):
             issues.append({
                 "code": "mcp_not_registered",
@@ -345,8 +350,12 @@ def apply_fixes(
         if i["code"] in ("harness_auth_drift", "harness_catalog_drift") and i.get("client")
     })
     if "missing_api_key" in fixed_codes:
+        target_root = omlx.normalize_urls(resolved_url)[0]
         for h in harnesses.all_harnesses():
-            if h.supports_sync and h.is_configured() and h.id not in drifted_clients:
+            if not (h.supports_sync and h.is_configured()) or h.id in drifted_clients:
+                continue
+            ep = h.read_endpoint_state()
+            if ep is not None and ep.base_url and omlx.normalize_urls(ep.base_url)[0] == target_root:
                 drifted_clients.append(h.id)
         drifted_clients.sort()
     if drifted_clients:

@@ -116,6 +116,73 @@ class DoctorJsonAndAutoFixTests(unittest.TestCase):
                 self.assertTrue(after["ok"])
                 self.assertEqual([i for i in after["issues"] if i["severity"] in ("error", "warning")], [])
 
+    def test_doctor_fix_does_not_rewrite_remote_or_other_port_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            pi_dir = root / "pi"
+            pi_dir.mkdir()
+            oc_path = root / "opencode.json"
+
+            # Pi points at a remote server; OpenCode points at local :8000
+            (pi_dir / "models.json").write_text(json.dumps({
+                "providers": {
+                    "omlx": {
+                        "baseUrl": "https://remote.example/v1",
+                        "apiKey": "remote-secret",
+                        "models": [{"id": "qwen4-35b-oq6e-mtp"}],
+                    }
+                }
+            }))
+            oc_path.write_text(json.dumps({
+                "provider": {
+                    "omlx": {
+                        "options": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "old-local"},
+                        "models": {"qwen4-35b-oq6e-mtp": {"name": "qwen4-35b-oq6e-mtp"}},
+                    }
+                }
+            }))
+            fake_disc = {
+                "source": "live",
+                "models": [omlx.model_entry_fallback("qwen4-35b-oq6e-mtp", manifest=MANIFEST) | {"loaded": True}],
+            }
+            fake_bin = root / "omlx-bin"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            env = {
+                "OMLX_BASE_PATH": str(base_path),
+                "OMLX_BIN": str(fake_bin),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(oc_path),
+                "CODEX_CONFIG_PATH": str(root / "codex.toml"),
+                "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                report = diagnostics.collect_report(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda _cid: None,
+                    health_probe=lambda _u: {"status": "healthy"},
+                )
+                # Remote Pi must not be flagged as local auth drift
+                self.assertNotIn("pi", {i.get("client") for i in report["issues"] if i["code"] == "harness_auth_drift"})
+                diagnostics.apply_fixes(
+                    MANIFEST, report, base_url="http://127.0.0.1:8000", dry_run=False,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                )
+
+            saved_key = json.loads((base_path / "settings.json").read_text())["auth"]["api_key"]
+            pi_saved = json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]
+            oc_saved = json.loads(oc_path.read_text())["provider"]["omlx"]["options"]
+            # Remote Pi stays untouched; matching local OpenCode gets the provisioned key
+            self.assertEqual(pi_saved["baseUrl"], "https://remote.example/v1")
+            self.assertEqual(pi_saved["apiKey"], "remote-secret")
+            self.assertEqual(oc_saved["apiKey"], saved_key)
+
 
 class InitOnboardingTests(unittest.TestCase):
     def test_init_reuses_existing_omlx_and_syncs_detected_harnesses_mcp_and_skill(self) -> None:
@@ -190,6 +257,82 @@ class InitOnboardingTests(unittest.TestCase):
                 skill_file = skills_dir / "alloy" / "SKILL.md"
                 self.assertTrue(skill_file.is_file())
                 self.assertIn("name: alloy", skill_file.read_text())
+
+    def test_init_expected_hash_works_across_auth_provisioning_and_aborts_cleanly_on_mismatch(self) -> None:
+        from alloy.plan import ConfigurationPreviewChanged
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "omlx"
+            base_path.mkdir()
+            fake_bin = root / "omlx-bin"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            pi_dir = root / "pi"
+            fake_disc = {
+                "source": "disk",
+                "models": [omlx.model_entry_fallback("qwen4-35b-oq6e-mtp", manifest=MANIFEST)],
+            }
+            env = {
+                "OMLX_BASE_PATH": str(base_path),
+                "OMLX_BIN": str(fake_bin),
+                "OMLX_API_KEY": "",
+                "PI_CODING_AGENT_DIR": str(pi_dir),
+                "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
+                "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
+                "CODEX_CONFIG_PATH": str(root / "codex.toml"),
+                "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                preview = onboarding.run_init(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    clients=["pi"],
+                    download=False,
+                    configure_mcp=False,
+                    dry_run=True,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda cid: "/usr/bin/pi" if cid == "pi" else None,
+                    health_probe=lambda _u: None,
+                    ram_gb=64.0,
+                )
+                preview_hash = preview["sync"]["preview_hash"]
+
+                # Mismatched hash aborts BEFORE mutating settings.json
+                with self.assertRaises(ConfigurationPreviewChanged):
+                    onboarding.run_init(
+                        MANIFEST,
+                        base_url="http://127.0.0.1:8000",
+                        clients=["pi"],
+                        download=False,
+                        configure_mcp=False,
+                        dry_run=False,
+                        expected_hash="deadbeef",
+                        discover_fn=lambda *_a, **_kw: fake_disc,
+                        binary_finder=lambda cid: "/usr/bin/pi" if cid == "pi" else None,
+                        health_probe=lambda _u: None,
+                        ram_gb=64.0,
+                    )
+                self.assertFalse((base_path / "settings.json").exists())
+
+                # Matching preview_hash succeeds, provisions key, and syncs that exact key to Pi
+                applied = onboarding.run_init(
+                    MANIFEST,
+                    base_url="http://127.0.0.1:8000",
+                    clients=["pi"],
+                    download=False,
+                    configure_mcp=False,
+                    dry_run=False,
+                    expected_hash=preview_hash,
+                    discover_fn=lambda *_a, **_kw: fake_disc,
+                    binary_finder=lambda cid: "/usr/bin/pi" if cid == "pi" else None,
+                    health_probe=lambda _u: None,
+                    ram_gb=64.0,
+                )
+                self.assertEqual(applied["omlx"]["auth"], "provisioned")
+                saved_key = json.loads((base_path / "settings.json").read_text())["auth"]["api_key"]
+                pi_key = json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["apiKey"]
+                self.assertEqual(pi_key, saved_key)
 
 
 class UniversalRunAndSkillCliTests(unittest.TestCase):

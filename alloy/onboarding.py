@@ -110,7 +110,46 @@ def run_init(
     omlx_app = omlx.find_app()
     omlx_bin = omlx.find_binary(manifest, base_path=base_path, env=env)
 
-    # 1. Runtime check / optional pinned install
+    # 1. Inspect existing auth, models, and harnesses BEFORE mutating anything
+    auth_settings = omlx.read_settings(base_path).get("auth")
+    has_key = isinstance(auth_settings, dict) and isinstance(auth_settings.get("api_key"), str) and bool(auth_settings["api_key"].strip())
+    needs_auth_provision = omlx.is_loopback_url(resolved_url) and not has_key
+
+    discover = discover_fn or omlx.discover_models
+    pre_disc = discover(resolved_url, manifest=dict(manifest))
+    pre_models = pre_disc.get("models") or []
+
+    def _is_installed(h: harnesses.Harness) -> bool:
+        return (binary_finder(h.id) if binary_finder else h.find_binary()) is not None
+
+    detected_harnesses = [h.id for h in harnesses.all_harnesses() if _is_installed(h)]
+    if clients is not None:
+        sync_targets = [harnesses.get_harness(c).sync_id for c in clients if harnesses.get_harness(c).supports_sync]
+    else:
+        sync_targets = [
+            h.sync_id for h in harnesses.all_harnesses()
+            if h.supports_sync and (_is_installed(h) or h.is_configured())
+        ]
+
+    preferred_model = (
+        omlx.ALIASES.get(models[0], models[0])
+        if models
+        else choose_default_model(manifest, base_url=resolved_url, discovered=pre_disc, ram_gb=total_ram, discover_fn=discover)
+    )
+
+    # Validate --expected-hash BEFORE any side effects (runtime install, auth provisioning, downloads).
+    if expected_hash is not None and not dry_run and sync_targets:
+        harnesses.sync_harnesses(
+            manifest,
+            clients=sync_targets,
+            preferred_model=preferred_model,
+            base_url=resolved_url,
+            dry_run=True,
+            expected_hash=expected_hash,
+            discover_fn=lambda *_a, **_kw: pre_disc,
+        )
+
+    # 2. Runtime check / optional pinned install
     runtime_action: dict[str, Any]
     if install_runtime or (omlx_app is None and omlx_bin is None):
         if dry_run:
@@ -126,11 +165,9 @@ def run_init(
             "binary": omlx_bin,
         }
 
-    # 2. Loopback API key check
-    auth_settings = omlx.read_settings(base_path).get("auth")
-    has_key = isinstance(auth_settings, dict) and isinstance(auth_settings.get("api_key"), str) and bool(auth_settings["api_key"].strip())
+    # 3. Loopback API key provisioning
     auth_action = "existing"
-    if omlx.is_loopback_url(resolved_url) and not has_key:
+    if needs_auth_provision:
         if dry_run:
             auth_action = "would_provision"
         else:
@@ -138,11 +175,7 @@ def run_init(
             omlx.ensure_loopback_auth(base_path, host, dict(os.environ if env is None else env))
             auth_action = "provisioned"
 
-    # 3. Discover existing models & optionally download recommended / requested snapshots
-    discover = discover_fn or omlx.discover_models
-    pre_disc = discover(resolved_url, manifest=dict(manifest))
-    pre_models = pre_disc.get("models") or []
-
+    # 4. Optionally download recommended / requested snapshots
     download_plan: dict[str, Any] = {"status": "skipped", "models": []}
     if download:
         if all_models:
@@ -172,25 +205,17 @@ def run_init(
                 "models": [m.get("id") for m in pre_models if m.get("id")],
             }
 
-    # 4. Detect installed harnesses & sync
-    def _is_installed(h: harnesses.Harness) -> bool:
-        return (binary_finder(h.id) if binary_finder else h.find_binary()) is not None
+    if not dry_run and download_plan["status"] == "downloaded" and not models:
+        preferred_model = choose_default_model(manifest, base_url=resolved_url, ram_gb=total_ram, discover_fn=discover)
 
-    detected_harnesses = [h.id for h in harnesses.all_harnesses() if _is_installed(h)]
-    if clients is not None:
-        sync_targets = [harnesses.get_harness(c).sync_id for c in clients if harnesses.get_harness(c).supports_sync]
-    else:
-        sync_targets = [
-            h.sync_id for h in harnesses.all_harnesses()
-            if h.supports_sync and (_is_installed(h) or h.is_configured())
-        ]
-
-    preferred_model = (
-        omlx.ALIASES.get(models[0], models[0])
-        if models
-        else choose_default_model(manifest, base_url=resolved_url, discovered=pre_disc if dry_run else None, ram_gb=total_ram, discover_fn=discover)
+    # 5. Sync detected/selected harnesses.
+    # If we just provisioned a fresh random key or downloaded new snapshots, expected_hash was already verified
+    # against the pre-mutation preview above; pass expected_hash into locked commit when inputs didn't shift.
+    commit_expected_hash = (
+        expected_hash
+        if (dry_run or (auth_action != "provisioned" and download_plan["status"] != "downloaded"))
+        else None
     )
-
     sync_res = (
         harnesses.sync_harnesses(
             manifest,
@@ -198,14 +223,14 @@ def run_init(
             preferred_model=preferred_model,
             base_url=resolved_url,
             dry_run=dry_run,
-            expected_hash=expected_hash,
+            expected_hash=commit_expected_hash,
             discover_fn=discover,
         )
         if sync_targets
         else {"dry_run": dry_run, "synced_clients": [], "writes": [], "warnings": []}
     )
 
-    # 5. Optional MCP registration for detected MCP-capable harnesses
+    # 6. Optional MCP registration for detected MCP-capable harnesses
     mcp_res: dict[str, Any] | None = None
     if configure_mcp:
         mcp_targets = (
