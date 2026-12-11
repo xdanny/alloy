@@ -238,7 +238,6 @@ class Harness(ABC):
     npm_package: str | None = None
     install_hint: str = ""
     supports_sync: bool = False
-    supports_mcp: bool = False
 
     def find_binary(self) -> str | None:
         return find_executable(self.id, self.binary_candidates)
@@ -343,12 +342,9 @@ class Harness(ABC):
     def plan_sync(self, plan: ConfigPlan, ctx: SyncContext) -> dict[str, Any]:
         raise ValueError(f"Harness does not support config sync: {self.id}")
 
-    def plan_mcp(self, plan: ConfigPlan, *, base_url: str, repo_root: Path = omlx.ROOT) -> dict[str, Any]:
-        raise ValueError(f"Auto MCP registration is not supported for client: {self.id}")
-
     def build_launch_command(self, ctx: LaunchContext) -> dict[str, Any]:
         raise ValueError(f"Launch command generation is not supported for client: {self.id}")
 
     @abstractmethod
     def inspect(self, ctx: InspectContext) -> dict[str, Any]:
-        """Return full inspection payload (binary, models, defaults, drift, MCP)."""
+        """Return full inspection payload (binary, models, defaults, drift)."""

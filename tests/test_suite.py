@@ -108,7 +108,7 @@ class CoreSuiteTests(unittest.TestCase):
                 "ALLOY_SYNC_STATE_PATH": str(root / "sync-state.json"),
             }
             with patch.dict(cli.os.environ, env, clear=False):
-                cli.main(["pi", "--model", "qwen4-5bit", "--thinking", "high"])
+                cli.main(["sync", "--clients", "pi", "--model", "qwen4-5bit", "--thinking", "high", "--make-default"])
             models_cfg = json.loads((root / "pi-agent/models.json").read_text())
             settings_cfg = json.loads((root / "pi-agent/settings.json").read_text())
             self.assertEqual(settings_cfg["defaultModel"], "qwen4-35b-oq5e-mtp")
@@ -147,61 +147,29 @@ class CoreSuiteTests(unittest.TestCase):
         self.assertEqual(args[args.index("--codex-max-turns") + 1], "12")
         self.assertEqual(args[args.index("--max-tokens") + 1], "16384")
 
-    def test_studio_config_and_mcp_invariants(self):
-        import tomllib
-        from alloy import mcp_server, studio
+    def test_harness_defaults_and_unknown_model_spec_invariants(self):
+        from alloy import harnesses, models as model_ops
 
         manifest = json.loads((ROOT / "locks/manifest.json").read_text())
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. Pi upsert preserves existing Pi default unless make_default=True
             pi_dir = root / "pi-agent"
             pi_dir.mkdir()
             (pi_dir / "settings.json").write_text(json.dumps({"defaultProvider": "omlx", "defaultModel": "qwen4-35b-oq6e-mtp"}))
-
             env = {
                 "PI_CODING_AGENT_DIR": str(pi_dir),
                 "OPENCODE_CONFIG_PATH": str(root / "opencode.json"),
-                "CLAUDE_CONFIG_PATH": str(root / "claude.json"),
                 "CODEX_HOME": str(root / "codex"),
             }
             (root / "codex").mkdir()
             (root / "opencode.json").write_text(json.dumps({"model": "minimax-coding-plan/MiniMax-M2.7"}))
-            (root / "claude.json").write_text(json.dumps({"mcpServers": {"existing": {"command": "echo"}}}))
-            (root / "codex/config.toml").write_text(
-                'model = "gpt-6.2-sol"\n\n'
-                '["mcp_servers"."alloy"]\ncommand = "old"\n\n'
-                '  [projects.demo]\n  trust = "yes"\n'
-            )
 
-            with patch.dict(studio.os.environ, env, clear=False):
-                studio.configure_pi(manifest, model="qwen4-35b-oq5e-mtp", make_default=False, dry_run=False)
+            with patch.dict(cli.os.environ, env, clear=False):
+                harnesses.configure_harness(manifest, client="pi", model="qwen4-35b-oq5e-mtp", make_default=False, dry_run=False)
                 self.assertEqual(json.loads((pi_dir / "settings.json").read_text())["defaultModel"], "qwen4-35b-oq6e-mtp")
 
-                # 2. Safe MCP registration across OpenCode, Claude Code, and Codex TOML
-                studio.configure_mcp(client="opencode", base_url="http://127.0.0.1:8000", dry_run=False)
-                oc_after = json.loads((root / "opencode.json").read_text())
-                self.assertEqual(oc_after["model"], "minimax-coding-plan/MiniMax-M2.7")
-                self.assertEqual(oc_after["mcp"]["alloy"]["type"], "local")
-                self.assertTrue(oc_after["mcp"]["alloy"]["enabled"])
-
-                studio.configure_mcp(client="claude", base_url="http://127.0.0.1:8000", dry_run=False)
-                cl_after = json.loads((root / "claude.json").read_text())
-                self.assertIn("existing", cl_after["mcpServers"])
-                self.assertEqual(cl_after["mcpServers"]["alloy"]["type"], "stdio")
-
-                studio.configure_mcp(client="codex", base_url="http://127.0.0.1:8000", dry_run=False)
-                codex_after = tomllib.loads((root / "codex/config.toml").read_text())
-                self.assertEqual(codex_after["model"], "gpt-6.2-sol")
-                self.assertEqual(codex_after["projects"]["demo"]["trust"], "yes")
-                self.assertEqual(codex_after["mcp_servers"]["alloy"]["command"], "uv")
-
-        # 3. MCP server exposes all 9 expected tools and refuses to guess specs for unknown checkpoints
-        tool_names = {t["name"] for t in mcp_server.TOOLS}
-        self.assertEqual(tool_names, studio.EXPECTED_MCP_TOOLS)
-        unknown_spec = mcp_server._suggested_specs_for("random-org/mystery-7b-4bit", guard_gb=48.0)
-        self.assertIsNone(unknown_spec)
+        self.assertIsNone(model_ops.suggested_specs_for("random-org/mystery-7b-4bit", guard_gb=48.0))
 
 
 if __name__ == "__main__":

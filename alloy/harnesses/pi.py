@@ -84,7 +84,6 @@ class PiHarness(Harness):
     npm_package = "@earendil-works/pi-coding-agent"
     install_hint = "npm install -g @earendil-works/pi-coding-agent"
     supports_sync = True
-    supports_mcp = False
 
     def agent_dir(self) -> Path:
         return Path(os.getenv("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
@@ -256,18 +255,19 @@ class PiHarness(Harness):
             "current_thinking": thinking,
             "drift": drift,
             "catalog_drift": catalog_drift,
-            "mcp_registered": False,
-            "mcp_config_path": None,
-            "mcp_supports_auto": False,
             "install_steps": [
                 "1. Install the Pi coding agent harness: `npm install -g @earendil-works/pi-coding-agent`",
-                "2. Run `alloy pi` (or `alloy sync --clients pi`) to sync local oMLX models into `~/.pi/agent/models.json`.",
+                "2. Run `alloy sync --clients pi` to sync local oMLX models into `~/.pi/agent/models.json`.",
             ],
         }
 
     def build_launch_command(self, ctx: LaunchContext) -> dict[str, Any]:
         pi_bin = (ctx.binary_finder(self.id) if ctx.binary_finder else self.find_binary()) or "pi"
         argv = [pi_bin, "--model", f"omlx/{ctx.model}", "--thinking", ctx.thinking]
+        extra = list(ctx.extra_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        argv.extend(extra)
         shell = shlex.join(argv)
         return {
             "client": self.id,

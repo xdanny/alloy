@@ -59,7 +59,6 @@ __all__ = [
     "compare_versions",
     "compute_catalog_drift",
     "configure_harness",
-    "configure_mcp",
     "find_executable",
     "get_harness",
     "inspect_clients",
@@ -245,23 +244,6 @@ def inspect_clients(
         "discovered_models": ctx.discovered_ids,
         "discovery_source": discovery["source"],
     }
-
-
-def configure_mcp(
-    *,
-    client: str,
-    base_url: str | None = None,
-    dry_run: bool = False,
-    expected_hash: str | None = None,
-    repo_root: Path = omlx.ROOT,
-) -> dict[str, Any]:
-    """Register the `alloy` stdio MCP server in a harness that supports automatic MCP config."""
-    harness = _BY_NAME.get(client)
-    if harness is None or not harness.supports_mcp:
-        raise ValueError(f"Auto MCP registration is not supported for client: {client}")
-    plan = ConfigPlan(dry_run=dry_run, expected_hash=expected_hash)
-    res = harness.plan_mcp(plan, base_url=base_url or omlx.resolve_base_url(), repo_root=repo_root)
-    return plan.finish(res)
 
 
 def build_launch_command(

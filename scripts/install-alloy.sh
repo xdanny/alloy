@@ -68,7 +68,7 @@ echo "1/3 Preparing Python environment..."
 (cd "$REPO_DIR" && uv sync)
 "$REPO_DIR/.venv/bin/python" -c '
 import json, pathlib, tempfile
-from alloy import cli, harnesses, mcp_server, omlx, plan, profiles, studio
+from alloy import cli, diagnostics, harnesses, models, omlx, onboarding, plan, profiles, skill
 import bench.serving.api
 
 manifest = json.loads((omlx.ROOT / "locks" / "manifest.json").read_text(encoding="utf-8"))
@@ -103,5 +103,5 @@ if synced:
 echo ""
 echo "Alloy is installed!"
 echo "  Model library:  ~/.omlx/models"
-echo "  CLI / MCP:      alloy serve   |   alloy sync --dry-run   |   alloy mcp"
+echo "  Quick start:    alloy init   |   alloy doctor   |   alloy run pi"
 echo "  macOS GUI:      use upstream oMLX.app (https://github.com/jundot/omlx/releases)"

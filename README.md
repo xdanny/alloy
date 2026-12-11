@@ -4,8 +4,9 @@ Connect local MLX models served by [`oMLX`](https://github.com/jundot/omlx) on A
 
 Use upstream **`oMLX.app`** (or `alloy serve`) for model downloads, server settings, and the macOS menu-bar UI. Use **Alloy** alongside it for the coding-harness layer `oMLX` doesn't cover:
 
-- **Safe multi-harness sync (`alloy sync`, `alloy pi`, `alloy codex`):** Reads your live `oMLX` catalog and shared `settings.json` (including `oMLX.app` storage path, host/port, `model_dirs`, and API key), updates Pi, Codex CLI, and OpenCode configs with preview hashes and bounded backups, wires Qwen4 thinking-level maps, and checks harness CLI versions against npm without changing your cloud defaults.
-- **13-tool stdio MCP server (`alloy mcp`):** Lets any MCP-capable coding agent inspect, load, unload, tune, speed-check, search/download, and sync local models on its own.
+- **One-command setup & self-repair (`alloy init`, `alloy doctor --fix`):** Auto-detects Apple Silicon RAM (`64gb` / `36gb` / `24gb`), existing `oMLX.app` or local runtime, models, and installed harnesses; syncs configs, installs Alloy's Agent Skill (`SKILL.md`), and repairs drifted loopback API keys or catalogs in one command (with `--dry-run --json` previews for agents).
+- **Universal harness launcher (`alloy run <pi|codex|opencode|claude>`):** Launches any harness against your loaded or hardware-recommended local model without touching cloud defaults, auto-healing loopback API keys before exec (`--print` / `--json` to inspect commands).
+- **Zero-token-tax Agent Skill (`alloy skill`) + full JSON CLI (`alloy model ...`):** Gives Pi, Codex CLI, OpenCode, and Claude Code on-demand knowledge to inspect, load, unload, tune, speed-check, search, and sync local models with zero idle MCP schema overhead.
 - **Reproducible coding-harness benchmarks (`alloy bench`):** 3-track serving, LiveCodeBench Lite, and multi-file Codex worktree benchmarks, plus published Apple M5 Pro (64 GiB) results.
 
 ![Alloy + oMLX Setup Demo](assets/alloy-setup-demo.gif)
@@ -34,40 +35,38 @@ cd alloy
 
 The installer syncs the Python environment with `uv`, installs the global `alloy` CLI via `uv tool`, creates `~/.omlx/models` and `~/.omlx/drafts`, and generates a random 256-bit loopback API key (`alloy_…`) in `~/.omlx/settings.json` (mode `0600`) if none is configured yet. It keeps API key verification on and replaces wildcard CORS (`["*"]`) with `[]`.
 
-### 2. Run `oMLX` and Download a Model
+### 2. Run `alloy init` (Humans & Agents)
 
 Pick whichever fits your workflow:
 
-- **With upstream `oMLX.app` (recommended for a macOS UI):** Download and open [`oMLX.app`](https://github.com/jundot/omlx/releases), then download a model (for example `qwen4-35b-oq6e-mtp` on 64 GB or `qwen4-35b-oq5e-mtp` / `qwen4-35b-oq4e-mtp` on 36 GB). Alloy reads `oMLX.app`'s shared data root (`~/Library/Application Support/oMLX/base-path` or `~/.omlx`), `settings.json` host/port/API key, `model_dirs`, and `~/.omlx/bin/omlx` CLI shim automatically. If `oMLX.app` is already running when you run `alloy serve`, Alloy detects it and heals any drifted harness API keys instead of failing on port conflict.
-- **Headless CLI only:** Install the pinned `oMLX` runtime (requires Metal toolchain support: `xcrun metal --version`), download a starter checkpoint + DFlash2 draft, and start serving:
+- **With upstream `oMLX.app` (recommended for a macOS UI):** Download and open [`oMLX.app`](https://github.com/jundot/omlx/releases), then run:
 
   ```bash
-  alloy setup --models qwen4-6bit          # or qwen4-5bit / qwen4 on a 36 GB Mac
-  alloy serve                              # auto RAM guard, preserves model_settings.json, reconciles stale harness API keys
+  alloy init --dry-run                 # preview what will be configured (add --json for agents)
+  alloy init                           # reuses oMLX.app + existing models, syncs installed harnesses, installs SKILL.md
   ```
 
-### 3. Connect Your Coding Harnesses
+- **Headless CLI only:** `alloy init` detects your Mac's unified memory (`64gb` → `qwen4-6bit`, `36gb` → `qwen4-5bit`, `24gb` → `inkling`), installs the pinned `oMLX` runtime if no `oMLX` binary/app is found, downloads the recommended starter model + DFlash2 draft, syncs installed harnesses, and installs `~/.agents/skills/alloy/SKILL.md`:
+
+  ```bash
+  alloy init
+  alloy serve                          # starts oMLX (or reuses running oMLX.app and heals stale harness API keys)
+  ```
+
+### 3. Daily Commands (8 Top-Level Verbs)
 
 ```bash
-# Pi (syncs all discovered local models; does not overwrite cloud providers)
-npm install -g @earendil-works/pi-coding-agent
-alloy pi --model qwen4-6bit --thinking high
-
-# Preview and sync harnesses (Pi, OpenCode, Codex profile)
-alloy sync --dry-run                       # add --json for full diff plan + preview_hash
-alloy sync                                 # updates already-configured harnesses
-alloy sync --clients pi opencode           # or onboard specific harnesses explicitly
-
-# Verify and register the 13-tool stdio MCP server (omit --dry-run to write)
-alloy studio verify-mcp
-alloy studio configure-mcp opencode --dry-run
-alloy studio configure-mcp claude --dry-run
-alloy studio configure-mcp codex --dry-run
+alloy doctor --json                  # full structured machine/oMLX/harness diagnostic report
+alloy doctor --fix                   # auto-repair missing loopback API key or harness drift
+alloy run pi                         # launch Pi with auto-selected local model (or codex / opencode / claude)
+alloy run claude --print             # inspect exact launch command without running it
+alloy sync --dry-run --json          # preview diff plan + preview_hash across configured harnesses
+alloy model list                     # list local models (also: pull, load, unload, settings, tune, apply-specs, profile, speed, search, test)
+alloy skill install --target all     # install Alloy's SKILL.md across detected harness skill dirs
+alloy bench --quick                  # benchmark serving, LiveCodeBench, and Codex
 ```
 
-If you downloaded a 36 GB checkpoint (`qwen4-5bit` or `qwen4`), pass that alias to `alloy pi --model …`.
-
-The CLI and MCP use `OMLX_API_KEY` when set and otherwise read the saved `settings.json` key for loopback URLs. Both `alloy serve` and `alloy sync` keep Pi and OpenCode's saved loopback API key aligned with `settings.json`.
+Alloy reads `OMLX_API_KEY` when set and otherwise reads the saved `settings.json` key for loopback URLs. `alloy serve`, `alloy run`, and `alloy doctor --fix` keep Pi and OpenCode's saved loopback API key aligned with `settings.json`.
 
 ---
 
@@ -82,57 +81,42 @@ Alloy discovers installed chat and VLM checkpoints from live `/admin/api/models`
 
 ---
 
-## Control Alloy from the CLI or MCP
+## Control Alloy from the CLI or Agent Skill
 
-Any MCP-compatible agent (Pi, Claude Code, Codex CLI, OpenCode, Cursor) can control local models over stdio:
-
-```bash
-# Start the stdio MCP server (runs in the foreground until stdin closes)
-alloy mcp
-```
-
-Matching CLI commands for scripts or terminal workflows:
+Install the bundled skill once (`alloy init` does this automatically, or run `alloy skill install --target all`) so Pi, Claude Code, Codex CLI, and OpenCode know how to inspect, fix, tune, and launch Alloy with zero idle MCP schema overhead:
 
 ```bash
+alloy skill --live                          # print SKILL.md with a live machine snapshot
+alloy model list --json
 alloy model settings qwen4-6bit
 alloy model tune qwen4-6bit --set temperature=1.0 --set dflash_block_size=6 --reload
-alloy speed-check qwen4-6bit --prompt-tokens 1024 --max-tokens 128
-alloy sync --dry-run                        # add --json for full diff plan + preview_hash
-alloy studio check-updates --json           # check installed harness CLI versions against npm
+alloy model apply-specs qwen4-6bit          # apply researched DFlash2/PLE/sampling specs
+alloy model speed qwen4-6bit --prompt-tokens 1024 --max-tokens 128
+alloy model search "qwen4 mlx"              # search Hugging Face filtered to this Mac's memory
+alloy model test qwen4-6bit "Hello!"
+alloy sync --dry-run --json                 # diff plan + preview_hash
+alloy doctor --check-updates --json         # full diagnostics + npm version check
 ```
 
 `alloy model tune` patches only the keys you specify (setting `dflash_block_size` alone does not enable DFlash2), and `--reload` reloads a model only if it is already loaded.
 
-### Exposed MCP Tools (`13`)
+### Launch Any Harness Against Local Models
 
-| Tool | Key arguments | What it does |
-| --- | --- | --- |
-| `alloy_status` | *(none)* | Returns oMLX health, memory usage vs. guard, loaded models, and throughput stats. |
-| `alloy_list_models` | *(none)* | Lists local models with load state, size, context window, `dflash_enabled`, and `ple_ssd`. |
-| `alloy_load_model` | `model_id` | Loads a local model into unified memory. |
-| `alloy_unload_model` | `model_id` | Unloads a model from unified memory. |
-| `alloy_set_default_model` | `model_id` | Updates the server default model. |
-| `alloy_apply_suggested_specs` | `model_id`, `ram_profile?` (`64gb`\|`36gb`), `reload?` (`true`) | Applies hardware-aware DFlash2/PLE/context/sampling specs for supported families (uses local draft when present; may enable `trust_remote_code` on detected Qwen4 checkpoints). |
-| `alloy_get_model_settings` | `model_id` | Returns full per-model oMLX settings, hardware capabilities, speculative guidance, and suggested specs. |
-| `alloy_update_model_settings` | `model_id`, `settings`, `reload?` (`false`) | Patches per-model oMLX settings, with optional unload/reload if loaded. |
-| `alloy_speed_check` | `model_id`, `prompt_tokens?` (`1024`), `max_tokens?` (`128`) | Runs a greedy streaming prefill + decode check (clamped to `64–32,768` / `16–1,024`) and returns TTFT and tok/s. |
-| `alloy_sync_clients` | `clients?`, `dry_run?` (`false`) | Syncs live local models across selected or already-configured harnesses (`pi`, `opencode`, `codex-profile`). |
-| `alloy_search_hf_models` | `query`, `limit?` (`10`), `mlx_only?` (`true`), `fit_my_mac?` (`true`) | Searches Hugging Face for MLX checkpoints, optionally filtering by estimated fit against the server's memory limit (unknown-size entries are kept). |
-| `alloy_download_hf_model` | `repo_id` | Starts an asynchronous download into the server's configured model library and returns the task. |
-| `alloy_quick_test` | `model_id`, `prompt`, `max_tokens?` (`256`), `thinking?` (`false`) | Sends a chat prompt and returns response content, reasoning, token usage, and elapsed time. |
-
-### Launch Codex CLI or Claude Code Against Local Models
-
-Both launch scoped to a single session so your `~/.codex/config.toml` and Claude Code defaults stay untouched:
+All four harnesses launch cleanly via `alloy run` without touching your cloud defaults:
 
 ```bash
-# Codex CLI (uses /v1/responses)
-alloy codex qwen4-6bit -- exec --sandbox workspace-write \
+# Auto-pick loaded/recommended local model and launch
+alloy run pi
+alloy run opencode
+alloy run claude
+
+# Codex CLI (uses /v1/responses) with extra passthrough args
+alloy run codex --model qwen4-6bit -- exec --sandbox workspace-write \
   -C bench/codex/fixtures/py-pagination \
   'Fix catalog pagination so it yields items on the final page, then run python3 -m unittest discover -s tests.'
 
-# Generate launch JSON (argv, env, shell, raw_shell) for codex, pi, opencode, or claude
-alloy studio command claude --model qwen4-6bit
+# Emit exact launch JSON (argv, env, shell, raw_shell) for agents or scripts
+alloy run claude --model qwen4-6bit --json
 ```
 
 ---
@@ -192,19 +176,19 @@ We chose `oMLX` (`9d090f1`) because it ran the five 3-track checkpoints plus `oQ
 
 ## Run Benchmarks and Tests
 
-Benchmarks require an installed `oMLX` runtime (`alloy setup --no-download`), a foreground server in a separate terminal (`alloy serve --profile …` writes profile settings offline, unlike plain `alloy serve`), an idle server for the serving track, and Codex CLI plus Node and Cargo for the Codex fixtures. `alloy bench --full` runs all six current manifest models with coding thinking **off** by default (it does not reproduce the 5-model MTP baseline verbatim).
+Benchmarks require an installed `oMLX` runtime (`alloy init --install-runtime --no-download`), a foreground server in a separate terminal (`alloy serve --profile …` writes profile settings offline, unlike plain `alloy serve`), an idle server for the serving track, and Codex CLI plus Node and Cargo for the Codex fixtures. `alloy bench --full` runs all six current manifest models with coding thinking **off** by default (it does not reproduce the 5-model MTP baseline verbatim).
 
 ```bash
 # Terminal 1: start reproducible benchmark server profile
 alloy serve --profile codex-64gb     # or --profile codex-36gb
 
 # Terminal 2: download pinned checkpoints and run benchmarks
-alloy download --all
-alloy configure --model-profile 64gb
+alloy model pull --all
+alloy model profile --model-profile 64gb
 alloy bench --full
 alloy bench --full --track coding --thinking on --max-tokens 16384
 
-# Run automated test suite (37 Python tests + benchmark results consistency check)
+# Run automated test suite + benchmark results consistency check
 uv run python -m unittest discover -s tests -v
 uv run python scripts/export_results.py --check
 ```
@@ -226,11 +210,11 @@ uv run python scripts/export_results.py --check
 | --- | --- |
 | HTTP 401 from an unconfigured local or Homebrew `oMLX` server | Set `OMLX_API_KEY` or run `./scripts/install-alloy.sh` / `alloy serve` (which generates a `0600` loopback API key in `~/.omlx/settings.json` and narrows wildcard CORS), then restart `oMLX`. |
 | Model refuses to load without `trust_remote_code` | Inspect any `.py` files in the model folder under `~/.omlx/models/<slug>`, then enable `trust_remote_code` in `oMLX.app` or via `alloy model tune <slug> --set trust_remote_code=true`. |
-| HTTP 409 mentioning `xgrammar` | Run `alloy setup --no-download` to install `xgrammar` and `tiktoken` in the pinned oMLX venv, then restart (Homebrew/custom servers use their own environment). |
-| HTTP 507 at the memory limit | On supported models, enable SSD PLE offload (`alloy model tune <slug> --set qwen4_ple_ssd_offload=true` or `alloy_apply_suggested_specs`), or raise the memory limit in `oMLX.app` / `alloy serve`. |
+| HTTP 409 mentioning `xgrammar` | Run `alloy init --install-runtime --no-download` to install `xgrammar` and `tiktoken` in the pinned oMLX venv, then restart (Homebrew/custom servers use their own environment). |
+| HTTP 507 at the memory limit | On supported models, enable SSD PLE offload (`alloy model tune <slug> --set qwen4_ple_ssd_offload=true` or `alloy model apply-specs <slug>`), or raise the memory limit in `oMLX.app` / `alloy serve`. |
 | Inkling times out in Codex | Enable `thinking_budget_enabled=true` and `thinking_budget_tokens=2048` via `alloy model tune inkling --set thinking_budget_enabled=true --set thinking_budget_tokens=2048` or `oMLX.app`. |
-| Qwen3.5 has no MTP head | Run `alloy configure --model qwen3.5` on an idle server to trigger `import-mtplx`. |
-| Unknown model serves a fallback | Run online `alloy configure` (which writes `model_fallback=false` for discovered pinned models) or set `model_fallback: false` in `~/.omlx/settings.json`. |
+| Qwen3.5 has no MTP head | Run `alloy model profile --model qwen3.5` on an idle server to trigger `import-mtplx`. |
+| Unknown model serves a fallback | Run `alloy model profile` (which writes `model_fallback=false` for discovered pinned models) or set `model_fallback: false` in `~/.omlx/settings.json`. |
 
 ---
 

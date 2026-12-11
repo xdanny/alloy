@@ -49,18 +49,6 @@ def _codex_model_entry(info: dict[str, Any], thinking: str) -> dict[str, Any]:
     }
 
 
-def _is_alloy_mcp_table(header: str) -> bool:
-    stripped = header.strip()
-    if not (stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[[")):
-        return False
-    try:
-        parsed = tomllib.loads(f"{stripped}\n_k = 1\n")
-    except tomllib.TOMLDecodeError:
-        return False
-    mcp = parsed.get("mcp_servers")
-    return isinstance(mcp, dict) and "alloy" in mcp
-
-
 class CodexHarness(Harness):
     id = "codex"
     sync_id = "codex-profile"
@@ -71,7 +59,6 @@ class CodexHarness(Harness):
     npm_package = "@openai/codex"
     install_hint = "npm install -g @openai/codex"
     supports_sync = True
-    supports_mcp = True
 
     def codex_home(self) -> Path:
         return Path(os.getenv("CODEX_HOME", "~/.codex")).expanduser()
@@ -197,50 +184,13 @@ class CodexHarness(Harness):
             "warnings": [],
         }
 
-    def plan_mcp(self, plan: ConfigPlan, *, base_url: str, repo_root: Path = omlx.ROOT) -> dict[str, Any]:
-        root_url, _, _ = omlx.normalize_urls(base_url)
-        config_path = self.config_path()
-        before = plan.read(config_path) or ""
-        if before.strip():
-            try:
-                tomllib.loads(before)
-            except tomllib.TOMLDecodeError as exc:
-                if plan.expected_hash is not None:
-                    raise ConfigurationPreviewChanged() from exc
-                raise
-
-        kept_lines: list[str] = []
-        skipping = False
-        for line in before.splitlines(keepends=True):
-            stripped = line.strip()
-            if stripped.startswith("[") and not stripped.startswith("#"):
-                skipping = _is_alloy_mcp_table(stripped)
-            if not skipping:
-                kept_lines.append(line)
-
-        cleaned = "".join(kept_lines).rstrip()
-        block = (
-            "[mcp_servers.alloy]\n"
-            'command = "uv"\n'
-            f'args = ["run", "--directory", {json.dumps(str(repo_root))}, "alloy", "mcp"]\n\n'
-            "[mcp_servers.alloy.env]\n"
-            f"OMLX_BASE_URL = {json.dumps(root_url)}\n"
-        )
-        after = (cleaned + "\n\n" + block) if cleaned else block
-        parsed_after = tomllib.loads(after)
-        assert "alloy" in parsed_after.get("mcp_servers", {}), "Updated TOML missing mcp_servers.alloy"
-        plan.write(config_path, after)
-        return {"client": "codex-mcp"}
-
     def inspect(self, ctx: InspectContext) -> dict[str, Any]:
         binary, version = self._resolve_binary_and_version(ctx)
         cfg_path = self.config_path()
         profile_path = self.profile_path()
         default_model = None
-        mcp_registered = False
         if cfg_path.is_file():
             raw_codex = cfg_path.read_text(encoding="utf-8", errors="replace")
-            mcp_registered = bool(re.search(r"^\s*\[mcp_servers\.alloy\]", raw_codex, flags=re.MULTILINE))
             for line in raw_codex.splitlines():
                 m = re.match(r'^\s*model\s*=\s*"([^"]+)"', line)
                 if m:
@@ -293,9 +243,6 @@ class CodexHarness(Harness):
             "current_default": default_model,
             "drift": None,
             "catalog_drift": catalog_drift,
-            "mcp_registered": mcp_registered,
-            "mcp_config_path": str(cfg_path),
-            "mcp_supports_auto": True,
             "note": "Launch-scoped via `omlx launch codex` or `~/.codex/omlx.config.toml` — never modifies your cloud ~/.codex/config.toml default.",
         }
 
