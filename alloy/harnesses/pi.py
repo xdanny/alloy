@@ -38,39 +38,42 @@ def _pi_model_entry(info: dict[str, Any]) -> dict[str, Any]:
     }
     if info["supports_reasoning"]:
         levels_set = {lvl.lower() for lvl in info.get("reasoning_levels", [])}
-        if "qwen4" in slug.lower():
-            thinking_map: dict[str, str | None] = {
-                "off": "off",
-                "minimal": None,
-                "low": "low",
-                "medium": "medium",
-                "high": "high",
-                "xhigh": "xhigh",
-                "max": None,
+        non_off_levels = levels_set - {"off", "none"}
+        thinking_format = info.get("thinking_format") or (
+            "openai" if ("inkling" in slug.lower()) else "chat-template"
+        )
+        off_value = "none" if (thinking_format == "openai" or "none" in levels_set) else "off"
+        has_explicit_levels = bool(non_off_levels)
+        thinking_map: dict[str, str | None] = {
+            "off": off_value,
+            "minimal": "minimal" if "minimal" in levels_set else None,
+            "low": "low" if ("low" in levels_set or not has_explicit_levels) else None,
+            "medium": "medium" if ("medium" in levels_set or not has_explicit_levels) else None,
+            "high": "high" if ("high" in levels_set or not has_explicit_levels) else None,
+            "xhigh": "xhigh" if "xhigh" in levels_set else None,
+            "max": "max" if "max" in levels_set else None,
+        }
+        entry["thinkingLevelMap"] = thinking_map
+        if thinking_format == "openai":
+            entry["compat"] = {
+                "supportsReasoningEffort": True,
+                "thinkingFormat": "openai",
             }
         else:
-            thinking_map = {
-                "off": "off",
-                "minimal": "minimal" if "minimal" in levels_set else None,
-                "low": "low" if ("low" in levels_set or not levels_set) else None,
-                "medium": "medium" if ("medium" in levels_set or not levels_set) else None,
-                "high": "high" if ("high" in levels_set or not levels_set) else None,
-                "xhigh": "xhigh" if "xhigh" in levels_set else None,
-                "max": "max" if "max" in levels_set else None,
+            uses_enable = info.get("uses_enable_thinking", True)
+            uses_effort = bool(info.get("uses_reasoning_effort") or has_explicit_levels)
+            kwargs_block: dict[str, Any] = {}
+            if uses_enable:
+                kwargs_block["enable_thinking"] = {"$var": "thinking.enabled"}
+            if uses_effort:
+                kwargs_block["reasoning_effort"] = {"$var": "thinking.effort", "omitWhenOff": True}
+            if info.get("preserve_thinking"):
+                kwargs_block["preserve_thinking"] = True
+            entry["compat"] = {
+                "supportsReasoningEffort": uses_effort,
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": kwargs_block,
             }
-        kwargs_block: dict[str, Any] = {
-            "enable_thinking": {"$var": "thinking.enabled"},
-        }
-        if levels_set or "qwen4" in slug.lower():
-            kwargs_block["reasoning_effort"] = {"$var": "thinking.effort", "omitWhenOff": True}
-        if info.get("preserve_thinking"):
-            kwargs_block["preserve_thinking"] = True
-        entry["thinkingLevelMap"] = thinking_map
-        entry["compat"] = {
-            "supportsReasoningEffort": bool(levels_set or "qwen4" in slug.lower()),
-            "thinkingFormat": "chat-template",
-            "chatTemplateKwargs": kwargs_block,
-        }
     return entry
 
 

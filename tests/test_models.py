@@ -165,7 +165,27 @@ class ModelOpsTests(unittest.TestCase):
             guide = models.speculative_guidance("qwen4-35b-oq6e-mtp", meta, guard_gb=48.0, drafts_dir=drafts)
             self.assertTrue(guide["known_draft"]["installed"])
             self.assertGreaterEqual(len(guide["tuning_candidates"]), 5)
-            self.assertEqual(guide["tuning_candidates"][0]["settings"]["dflash_block_size"], 6)
+            self.assertIsNone(guide["tuning_candidates"][0]["settings"]["dflash_block_size"])
+            self.assertEqual(guide["tuning_candidates"][0]["settings"]["dflash_verify_mode"], "adaptive")
+            self.assertEqual(guide["tuning_candidates"][1]["settings"]["dflash_block_size"], 6)
+
+    def test_suggested_specs_for_inkling_and_qwen4_8bit_mxfp8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            drafts = Path(tmp)
+            ink = models.suggested_specs_for("inkling-2-mini-native", guard_gb=52.0, drafts_dir=drafts)
+            self.assertIsNotNone(ink)
+            assert ink is not None
+            self.assertEqual(ink["thinking_budget_tokens"], 6144)
+            self.assertEqual(ink["top_p"], 1.0)
+            self.assertEqual(ink["top_k"], 0)
+
+            for slug in ("qwen4-35b-oq8e-mtp", "qwen4-35b-mxfp8"):
+                q = models.suggested_specs_for(slug, guard_gb=52.0, drafts_dir=drafts)
+                self.assertIsNotNone(q)
+                assert q is not None
+                self.assertTrue(q["qwen4_ple_ssd_offload"])
+                self.assertFalse(q["thinking_budget_enabled"])
+                self.assertTrue(q["preserve_thinking"])
 
 
 if __name__ == "__main__":

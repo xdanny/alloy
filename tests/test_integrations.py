@@ -58,6 +58,7 @@ class HarnessIntegrationTests(unittest.TestCase):
                 q6 = models_by_id["qwen4-35b-oq6e-mtp"]
                 self.assertEqual(q6["thinkingLevelMap"]["xhigh"], "xhigh")
                 self.assertIsNone(q6["thinkingLevelMap"]["minimal"])
+                self.assertIsNone(q6["thinkingLevelMap"]["medium"])
                 self.assertEqual(q6["compat"]["thinkingFormat"], "chat-template")
                 self.assertTrue(q6["compat"]["chatTemplateKwargs"]["preserve_thinking"])
 
@@ -76,6 +77,77 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertEqual(s_def["defaultProvider"], "omlx")
                 self.assertEqual(s_def["defaultModel"], "qwen4-35b-oq5e-mtp")
                 self.assertEqual(s_def["defaultThinkingLevel"], "xhigh")
+
+                harnesses.configure_harness(
+                    MANIFEST, client="pi", model="inkling-2-mini-native", thinking="high", make_default=False, dry_run=False,
+                )
+                ink_by_id = {m["id"]: m for m in json.loads(models_path.read_text())["providers"]["omlx"]["models"]}
+                ink = ink_by_id["inkling-2-mini-native"]
+                self.assertEqual(ink["compat"], {"supportsReasoningEffort": True, "thinkingFormat": "openai"})
+                self.assertEqual(ink["thinkingLevelMap"], {
+                    "off": "none",
+                    "minimal": "minimal",
+                    "low": "low",
+                    "medium": "medium",
+                    "high": "high",
+                    "xhigh": "xhigh",
+                    "max": None,
+                })
+
+    def test_per_model_chat_template_isolation_no_cross_model_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            # 1. Qwen4-style model with tokenizer-compat/chat_template.jinja
+            q4_dir = models_dir / "custom-q4"
+            (q4_dir / "tokenizer-compat").mkdir(parents=True)
+            (q4_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "max_position_embeddings": 1048576}))
+            (q4_dir / "tokenizer-compat" / "chat_template.jinja").write_text(
+                "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+                "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}\n"
+                "{%- set preserve_thinking = preserve_thinking | default(true) -%}\n"
+            )
+            # 2. Inkling-style model using effort_map only (no enable_thinking, no preserve_thinking)
+            ink_dir = models_dir / "custom-loop"
+            ink_dir.mkdir(parents=True)
+            (ink_dir / "config.json").write_text(json.dumps({"model_type": "inkling2_loop", "max_position_embeddings": 1010000}))
+            (ink_dir / "chat_template.jinja").write_text(
+                '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}\n'
+                "{%- set eff = reasoning_effort -%}\n"
+            )
+            # 3. Pure enable_thinking model (no reasoning_effort, no preserve_thinking)
+            q35_dir = models_dir / "custom-toggle"
+            q35_dir.mkdir(parents=True)
+            (q35_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "max_position_embeddings": 262144}))
+            (q35_dir / "chat_template.jinja").write_text("{%- if enable_thinking -%}<think>{%- endif -%}\n")
+
+            disc = omlx.discover_models_from_disk(models_dir, base_path=root)
+            by_id = {m["id"]: m for m in disc}
+
+            pi_dir = root / "pi-agent"
+            pi_dir.mkdir()
+            with (
+                patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(pi_dir)}, clear=False),
+                patch.object(omlx, "discover_models", return_value={"source": "disk", "models": disc}),
+            ):
+                harnesses.sync_harnesses(MANIFEST, clients=["pi"], dry_run=False)
+
+            saved = {m["id"]: m for m in json.loads((pi_dir / "models.json").read_text())["providers"]["omlx"]["models"]}
+            # Qwen4: chat-template with exact 4 efforts (no medium), preserve_thinking=True
+            self.assertEqual(saved["custom-q4"]["compat"]["thinkingFormat"], "chat-template")
+            self.assertIsNone(saved["custom-q4"]["thinkingLevelMap"]["medium"])
+            self.assertEqual(saved["custom-q4"]["thinkingLevelMap"]["xhigh"], "xhigh")
+            self.assertTrue(saved["custom-q4"]["compat"]["chatTemplateKwargs"]["preserve_thinking"])
+            # Inkling: openai format, no chatTemplateKwargs, off->none, minimal->minimal, max deduplicated
+            self.assertEqual(saved["custom-loop"]["compat"], {"supportsReasoningEffort": True, "thinkingFormat": "openai"})
+            self.assertEqual(saved["custom-loop"]["thinkingLevelMap"]["off"], "none")
+            self.assertEqual(saved["custom-loop"]["thinkingLevelMap"]["minimal"], "minimal")
+            self.assertIsNone(saved["custom-loop"]["thinkingLevelMap"]["max"])
+            # Toggle-only model: enable_thinking only, no reasoning_effort or preserve_thinking leaked
+            self.assertEqual(saved["custom-toggle"]["compat"]["thinkingFormat"], "chat-template")
+            self.assertFalse(saved["custom-toggle"]["compat"]["supportsReasoningEffort"])
+            self.assertEqual(saved["custom-toggle"]["compat"]["chatTemplateKwargs"], {"enable_thinking": {"$var": "thinking.enabled"}})
+            self.assertEqual(by_id["custom-q4"]["reasoning_levels"], ["off", "low", "high", "xhigh"])
 
     def test_opencode_and_codex_config_preserve_cloud_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
