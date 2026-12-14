@@ -97,16 +97,20 @@ def suggested_specs_for(
             "mtp_enabled": False,
             "turboquant_kv_enabled": False,
             "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0,
             "thinking_budget_enabled": True,
-            "thinking_budget_tokens": 2048,
+            "thinking_budget_tokens": 6144,
         }
         if (draft / "config.json").is_file():
             specs.update({
                 "dflash_enabled": True,
                 "dflash_draft_model": str(draft),
                 "dflash_draft_quant_enabled": True,
-                "dflash_draft_quant_weight_bits": 4,
-                "dflash_block_size": 8,
+                "dflash_block_size": None,
                 "dflash_verify_mode": "adaptive",
             })
         return specs
@@ -130,11 +134,12 @@ def suggested_specs_for(
     if "qwen4" in low:
         resident_bytes = int((model_meta or {}).get("qwen4_ple_resident_bytes") or 0)
         guard_bytes = int(guard_gb * (1024**3))
+        high_bit = any(tag in low for tag in ("oq8e", "mxfp8", "8bit", "oq6e", "oq5e", "6bit"))
         if resident_bytes > 0 and guard_bytes > 0:
             needs_ssd = resident_bytes > int(guard_bytes * 0.84)
         else:
-            needs_ssd = (guard_gb < 34.0) or ("oq6e" in low) or ("oq5e" in low)
-        block = 6 if ("oq6e" in low or "oq5e" in low) else 4
+            needs_ssd = (guard_gb < 34.0) or high_bit
+        block = 6 if high_bit else 4
         draft = resolved_drafts / "qwen4-35b-dflash2"
         specs = {
             "max_context_window": 1_048_576,
@@ -150,6 +155,7 @@ def suggested_specs_for(
             "presence_penalty": 0.0,
             "repetition_penalty": 1.0,
             "preserve_thinking": True,
+            "thinking_budget_enabled": False,
         }
         if _needs_trust_remote_code(model_id, model_meta):
             specs["trust_remote_code"] = True
@@ -158,9 +164,8 @@ def suggested_specs_for(
                 "dflash_enabled": True,
                 "dflash_draft_model": str(draft),
                 "dflash_draft_quant_enabled": True,
-                "dflash_draft_quant_weight_bits": 4,
-                "dflash_block_size": block,
-                "dflash_verify_mode": "adaptive" if needs_ssd else "dflash",
+                "dflash_block_size": None,
+                "dflash_verify_mode": "adaptive",
             })
         return specs
 
@@ -185,7 +190,7 @@ def speculative_guidance(
 
     known_draft: dict[str, Any] | None = None
     if is_qwen4:
-        known_draft = {"slug": "qwen4-35b-dflash2", "repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "disk_gib": 0.74}
+        known_draft = {"slug": "qwen4-35b-dflash2", "repo": "incoai/Qwen4-35B-A3B-DFlash2", "disk_gib": 0.74}
     elif is_inkling:
         known_draft = {"slug": "inkling-2-mini-dflash2", "repo": "incoai/Inkling-2-Mini-DFlash2", "disk_gib": 0.92}
 
@@ -214,7 +219,8 @@ def speculative_guidance(
 
     candidates: list[dict[str, Any]] = []
     if dflash_ok and matched_draft:
-        rec_block = 8 if is_inkling else (6 if ("oq6e" in low or "oq5e" in low) else 4)
+        high_bit = any(tag in low for tag in ("oq8e", "8bit", "ud-q8", "q8_0", "oq6e", "6bit", "ud-q6", "oq5e"))
+        rec_block = 8 if is_inkling else (6 if high_bit else 4)
         alt_block = 6 if is_inkling else (4 if rec_block == 6 else 6)
         primary_verify = "adaptive" if (is_inkling or ple_ssd) else "dflash"
         alt_verify = "dflash" if primary_verify == "adaptive" else "adaptive"
@@ -223,10 +229,10 @@ def speculative_guidance(
             "mtp_enabled": False,
             "dflash_draft_model": matched_draft["path"],
             "dflash_draft_quant_enabled": True,
-            "dflash_draft_quant_weight_bits": 4,
         }
         candidates.extend([
-            {"label": f"DFlash2 Q4 {primary_verify} b{rec_block} (recommended start)", "settings": {**base_dflash, "dflash_block_size": rec_block, "dflash_verify_mode": primary_verify}},
+            {"label": "DFlash2 Q4 auto confidence-sized (recommended)", "settings": {**base_dflash, "dflash_block_size": None, "dflash_verify_mode": "adaptive"}},
+            {"label": f"DFlash2 Q4 {primary_verify} b{rec_block}", "settings": {**base_dflash, "dflash_block_size": rec_block, "dflash_verify_mode": primary_verify}},
             {"label": f"DFlash2 Q4 {primary_verify} b{alt_block}", "settings": {**base_dflash, "dflash_block_size": alt_block, "dflash_verify_mode": primary_verify}},
             {"label": f"DFlash2 Q4 {alt_verify} b{rec_block}", "settings": {**base_dflash, "dflash_block_size": rec_block, "dflash_verify_mode": alt_verify}},
         ])
@@ -369,9 +375,9 @@ def speed_check(
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
+        "reasoning_effort": "none",
         "stream": True,
         "stream_options": {"include_usage": True},
-        "chat_template_kwargs": {"enable_thinking": False},
     }
     root = (base_url or omlx.resolve_base_url()).rstrip("/").removesuffix("/v1")
     req = Request(
@@ -481,12 +487,15 @@ def quick_test(
     thinking: bool = False,
     base_url: str | None = None,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "model": model_id,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": int(max_tokens),
-        "chat_template_kwargs": {"enable_thinking": bool(thinking)},
     }
+    if not thinking:
+        payload["reasoning_effort"] = "none"
+    else:
+        payload["reasoning_effort"] = "high"
     t0 = time.monotonic()
     res = request_json("POST", "/v1/chat/completions", payload, base_url=base_url, timeout=180)
     msg = (res.get("choices") or [{}])[0].get("message") or {}

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import secrets
 import shutil
 import subprocess
@@ -412,6 +413,105 @@ def manifest_index(manifest: Mapping[str, Any] | None) -> dict[str, dict[str, An
     return {m["slug"]: m for m in manifest.get("models", []) if isinstance(m, dict) and m.get("slug")}
 
 
+_CANONICAL_EFFORTS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_LIST_RE = re.compile(
+    r"(?:reasoning_effort\s*(?:not\s+in|in)\s*[\(\[]|SUPPORTED_REASONING_EFFORTS\s*=\s*[\(\[])([^\)\]]+)[\)\]]"
+)
+_EFFORT_MAP_RE = re.compile(r"effort_map\s*=\s*\{([^}]+)\}")
+_QUOTED_TOKEN_RE = re.compile(r"""['"]([a-zA-Z0-9_-]+)['"]""")
+_EFFORT_MAP_ENTRY_RE = re.compile(r"""['"]([a-zA-Z0-9_-]+)['"]\s*:\s*([0-9.]+)""")
+
+
+def _read_model_template_text(model_dir: Path | None) -> str:
+    """Read a model's own chat template (never shared across models)."""
+    if model_dir is None or not model_dir.is_dir():
+        return ""
+    for candidate in (
+        model_dir / "chat_template.jinja",
+        model_dir / "tokenizer-compat" / "chat_template.jinja",
+    ):
+        if candidate.is_file():
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="replace")
+                if text.strip():
+                    return text
+            except OSError:
+                pass
+    tok_cfg = model_dir / "tokenizer_config.json"
+    if tok_cfg.is_file():
+        try:
+            raw = _read_json(tok_cfg).get("chat_template")
+            if isinstance(raw, str) and raw.strip():
+                return raw
+        except (OSError, ValueError):
+            pass
+    for enc in sorted(model_dir.glob("encoding_*.py")):
+        try:
+            text = enc.read_text(encoding="utf-8", errors="replace")
+            if text.strip():
+                return text
+        except OSError:
+            pass
+    return ""
+
+
+def inspect_model_chat_template(model_dir: Path | None) -> dict[str, Any]:
+    """Inspect a single model's own chat template for thinking protocol & effort levels."""
+    tpl = _read_model_template_text(model_dir)
+    if not tpl:
+        return {
+            "has_template": False,
+            "has_thinking": False,
+            "uses_enable_thinking": False,
+            "uses_reasoning_effort": False,
+            "uses_preserve_thinking": False,
+            "efforts": [],
+            "thinking_format": None,
+        }
+
+    uses_enable = "enable_thinking" in tpl
+    uses_effort = "reasoning_effort" in tpl or "SUPPORTED_REASONING_EFFORTS" in tpl
+    uses_preserve = "preserve_thinking" in tpl
+
+    efforts: list[str] = []
+    seen_values: dict[str, str] = {}
+    if map_match := _EFFORT_MAP_RE.search(tpl):
+        raw_pairs = _EFFORT_MAP_ENTRY_RE.findall(map_match.group(1))
+        for key, val in raw_pairs:
+            k = key.lower()
+            if k in _CANONICAL_EFFORTS and k not in efforts:
+                # Skip alias duplicates like "max": 0.99 when "xhigh": 0.99 already appeared.
+                if k == "max" and val in seen_values.values():
+                    continue
+                efforts.append(k)
+                seen_values[k] = val
+    if not efforts:
+        found_tokens: set[str] = set()
+        for m in _EFFORT_LIST_RE.finditer(tpl):
+            for tok in _QUOTED_TOKEN_RE.findall(m.group(1)):
+                low = tok.lower()
+                if low in _CANONICAL_EFFORTS:
+                    found_tokens.add(low)
+        efforts = [lvl for lvl in _CANONICAL_EFFORTS if lvl in found_tokens]
+
+    if uses_enable or uses_preserve:
+        thinking_format: str | None = "chat-template"
+    elif uses_effort:
+        thinking_format = "openai"
+    else:
+        thinking_format = None
+
+    return {
+        "has_template": True,
+        "has_thinking": bool(uses_enable or uses_effort or "<think>" in tpl),
+        "uses_enable_thinking": uses_enable,
+        "uses_reasoning_effort": uses_effort,
+        "uses_preserve_thinking": uses_preserve,
+        "efforts": efforts,
+        "thinking_format": thinking_format,
+    }
+
+
 def normalize_discovered_model(
     model_id: str,
     *,
@@ -423,6 +523,9 @@ def normalize_discovered_model(
     reasoning_levels: list[str] | None = None,
     thinking_modes: list[str] | None = None,
     preserve_thinking: bool = False,
+    thinking_format: str | None = None,
+    uses_enable_thinking: bool | None = None,
+    uses_reasoning_effort: bool | None = None,
     loaded: bool = False,
     is_default: bool = False,
     config_model_type: str = "",
@@ -434,16 +537,36 @@ def normalize_discovered_model(
     out_max = min(out_max, ctx)
     levels = [lvl for lvl in (reasoning_levels or []) if isinstance(lvl, str) and lvl]
     modes = [m for m in (thinking_modes or []) if isinstance(m, str) and m]
+    is_reasoning = bool(supports_reasoning or levels or modes)
+    resolved_format = thinking_format
+    if resolved_format is None and is_reasoning:
+        low = model_id.lower()
+        cfg_low = config_model_type.lower()
+        if preserve_thinking or "qwen" in low or "qwen" in cfg_low:
+            resolved_format = "chat-template"
+        elif "inkling" in low or "inkling" in cfg_low or (levels and not uses_enable_thinking):
+            resolved_format = "openai"
+        else:
+            resolved_format = "chat-template"
+    resolved_enable = bool(uses_enable_thinking) if uses_enable_thinking is not None else (resolved_format == "chat-template")
+    resolved_effort = (
+        bool(uses_reasoning_effort)
+        if uses_reasoning_effort is not None
+        else bool(set(lvl.lower() for lvl in levels) - {"off", "none"})
+    )
     return {
         "id": model_id,
         "display_name": display_name or model_id,
         "context_window": ctx,
         "max_tokens": out_max,
         "supports_images": bool(supports_images),
-        "supports_reasoning": bool(supports_reasoning or levels or modes),
+        "supports_reasoning": is_reasoning,
         "reasoning_levels": levels,
         "thinking_modes": modes,
         "preserve_thinking": bool(preserve_thinking),
+        "thinking_format": resolved_format,
+        "uses_enable_thinking": resolved_enable,
+        "uses_reasoning_effort": resolved_effort,
         "loaded": bool(loaded),
         "is_default": bool(is_default),
         "config_model_type": config_model_type,
@@ -467,11 +590,26 @@ def model_entry_fallback(
     )
     is_vlm = is_qwen4 or is_inkling or is_qwen35 or ("-vl" in low) or ("vlm" in low) or ("vision" in low)
     ctx = context_window or m_entry.get("context_window") or (1_048_576 if (is_qwen4 or is_inkling) else 262_144)
-    levels = ["off", "low", "medium", "high", "xhigh"] if is_qwen4 else (
-        ["low", "medium", "high", "xhigh", "max"] if is_inkling else (
-            ["low", "medium", "high"] if is_known_reasoning else []
-        )
-    )
+    if is_qwen4:
+        levels = ["off", "low", "high", "xhigh"]
+        t_fmt: str | None = "chat-template"
+        u_enable, u_effort = True, True
+    elif is_inkling:
+        levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+        t_fmt = "openai"
+        u_enable, u_effort = False, True
+    elif is_qwen35:
+        levels = []
+        t_fmt = "chat-template"
+        u_enable, u_effort = True, False
+    elif is_known_reasoning:
+        levels = ["low", "medium", "high"]
+        t_fmt = "openai"
+        u_enable, u_effort = False, True
+    else:
+        levels = []
+        t_fmt = None
+        u_enable, u_effort = False, False
     return normalize_discovered_model(
         slug,
         context_window=ctx,
@@ -480,6 +618,9 @@ def model_entry_fallback(
         reasoning_levels=levels,
         thinking_modes=["auto", "on_unlimit", "on_limit", "off"] if is_known_reasoning else [],
         preserve_thinking=is_qwen4,
+        thinking_format=t_fmt,
+        uses_enable_thinking=u_enable,
+        uses_reasoning_effort=u_effort,
     )
 
 
@@ -536,21 +677,7 @@ def discover_models_from_disk(
         if any(bad in model_type for bad in NON_CHAT_MODEL_TYPES):
             continue
 
-        tok_cfg_path = model_dir / "tokenizer_config.json"
-        tok_cfg: dict[str, Any] = {}
-        if tok_cfg_path.is_file():
-            try:
-                tok_cfg = _read_json(tok_cfg_path)
-            except (OSError, ValueError):
-                pass
-        chat_tpl = str(tok_cfg.get("chat_template") or "")
-        jinja_file = model_dir / "chat_template.jinja"
-        if not chat_tpl and jinja_file.is_file():
-            try:
-                chat_tpl = jinja_file.read_text(encoding="utf-8", errors="replace")[:8000]
-            except OSError:
-                pass
-
+        tpl_info = inspect_model_chat_template(model_dir)
         ms = saved_settings.get(slug, {}) if isinstance(saved_settings.get(slug), dict) else {}
         text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
         cfg_ctx = (
@@ -571,25 +698,36 @@ def discover_models_from_disk(
             or "qwen4" in low
             or "inkling" in low
         )
-        has_think_tpl = any(k in chat_tpl for k in ("enable_thinking", "reasoning_effort", "<think>"))
+        is_qwen4 = "qwen4" in low or "qwen4" in model_type
+        is_inkling = "inkling" in low or "inkling" in model_type
+        is_qwen35 = "qwen3.5" in low or "qwen3_5" in low or "qwen3_5" in model_type
         supports_reasoning = bool(
-            has_think_tpl
-            or "qwen4" in low
-            or "inkling" in low
-            or "qwen3.5" in low
-            or "qwen3_5" in low
+            tpl_info["has_thinking"]
+            or is_qwen4
+            or is_inkling
+            or is_qwen35
             or "qwen3" in model_type
             or ("deepseek" in low and "r1" in low)
             or "qwq" in low
         )
-        is_qwen4 = "qwen4" in low or "qwen4" in model_type
-        is_inkling = "inkling" in low or "inkling" in model_type
-        levels = ["off", "low", "medium", "high", "xhigh"] if is_qwen4 else (
-            ["low", "medium", "high", "xhigh", "max"] if is_inkling else (
-                ["low", "medium", "high"] if "reasoning_effort" in chat_tpl else []
-            )
+        if tpl_info["efforts"]:
+            levels = list(tpl_info["efforts"])
+        elif is_qwen4:
+            levels = ["off", "low", "high", "xhigh"]
+        elif is_inkling:
+            levels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+        elif tpl_info["uses_reasoning_effort"]:
+            levels = ["low", "medium", "high"]
+        else:
+            levels = []
+        preserve_thinking = bool(
+            ms.get("preserve_thinking")
+            if ms.get("preserve_thinking") is not None
+            else (tpl_info["uses_preserve_thinking"] or is_qwen4)
         )
-        preserve_thinking = bool(ms.get("preserve_thinking") or is_qwen4 or "preserve_thinking" in chat_tpl)
+        t_fmt = tpl_info["thinking_format"]
+        if t_fmt is None and supports_reasoning:
+            t_fmt = "openai" if is_inkling else "chat-template"
         out.append(normalize_discovered_model(
             slug,
             context_window=int(cfg_ctx),
@@ -599,6 +737,9 @@ def discover_models_from_disk(
             reasoning_levels=levels,
             thinking_modes=["auto", "on_unlimit", "on_limit", "off"] if supports_reasoning else [],
             preserve_thinking=preserve_thinking,
+            thinking_format=t_fmt,
+            uses_enable_thinking=tpl_info["uses_enable_thinking"] if tpl_info["has_template"] else None,
+            uses_reasoning_effort=tpl_info["uses_reasoning_effort"] if tpl_info["has_template"] else None,
             is_default=bool(ms.get("is_default", False)),
             config_model_type=model_type,
         ))
@@ -642,10 +783,14 @@ def discover_models(
                 or 262_144
             )
             thinking_modes = list(m.get("thinking_modes") or [])
-            reasoning_levels = list(m.get("reasoning_levels") or m.get("reasoning_effort_options") or m.get("reasoning_efforts") or [])
+            raw_path = m.get("model_path")
+            tpl_info = inspect_model_chat_template(Path(str(raw_path)).expanduser()) if raw_path else {"has_template": False}
+            api_levels = list(m.get("reasoning_levels") or m.get("reasoning_effort_options") or m.get("reasoning_efforts") or [])
+            reasoning_levels = list(tpl_info["efforts"]) if tpl_info.get("efforts") else api_levels
             supports_reasoning = bool(
                 thinking_modes
                 or reasoning_levels
+                or tpl_info.get("has_thinking")
                 or m.get("thinking_default") is not None
                 or m.get("thinking_forced")
             )
@@ -653,7 +798,11 @@ def discover_models(
             preserve_thinking = bool(
                 settings.get("preserve_thinking")
                 if settings.get("preserve_thinking") is not None
-                else (m.get("preserve_thinking_default") or ("qwen4" in slug.lower()))
+                else (
+                    tpl_info.get("uses_preserve_thinking")
+                    if tpl_info.get("has_template")
+                    else (m.get("preserve_thinking_default") or ("qwen4" in slug.lower()))
+                )
             )
             live_out.append(normalize_discovered_model(
                 slug,
@@ -665,6 +814,9 @@ def discover_models(
                 reasoning_levels=reasoning_levels,
                 thinking_modes=thinking_modes,
                 preserve_thinking=preserve_thinking,
+                thinking_format=tpl_info.get("thinking_format"),
+                uses_enable_thinking=tpl_info.get("uses_enable_thinking") if tpl_info.get("has_template") else None,
+                uses_reasoning_effort=tpl_info.get("uses_reasoning_effort") if tpl_info.get("has_template") else None,
                 loaded=bool(m.get("loaded", False)),
                 is_default=bool(m.get("is_default", False)),
                 config_model_type=str(m.get("config_model_type") or ""),
