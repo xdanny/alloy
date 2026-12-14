@@ -1541,6 +1541,8 @@ PI_TOOLS = [
 AGENT_TASKS: list[dict[str, Any]] = [
     {
         "id": "agent_multifile_bugfix",
+        "immutable_files": ("test_metrics.py",),
+        "public_verify_cmd": [sys.executable, "test_metrics.py"],
         "prompt": (
             "You are in a Python workspace with `ring.py`, `metrics.py`, and `test_metrics.py`. "
             "Run `python3 test_metrics.py`, diagnose ALL bugs across the files, fix them using `edit`, "
@@ -1652,6 +1654,8 @@ AGENT_TASKS: list[dict[str, Any]] = [
     {
         "id": "agent_ts_deep_merge",
         "kind": "node",
+        "immutable_files": ("merge.test.mjs",),
+        "public_verify_cmd": ["node", "--test", "merge.test.mjs"],
         "prompt": (
             "You are in a Node.js ESM workspace with `merge.mjs` and `merge.test.mjs`. "
             "Run `node --test merge.test.mjs`, fix all failing behavior in `merge.mjs` "
@@ -1789,6 +1793,8 @@ AGENT_TASKS: list[dict[str, Any]] = [
     },
     {
         "id": "agent_sqlite_job_queue",
+        "immutable_files": ("test_queue.py",),
+        "public_verify_cmd": [sys.executable, "test_queue.py"],
         "prompt": (
             "You are in a Python workspace with `queue_db.py` and `test_queue.py`. "
             "Run `python3 test_queue.py`, inspect `queue_db.py`, fix the bugs causing job lease/retry failures "
@@ -1950,6 +1956,8 @@ AGENT_TASKS: list[dict[str, Any]] = [
     },
     {
         "id": "agent_tool_error_recovery",
+        "immutable_files": ("config.json", "cli.py"),
+        "public_verify_cmd": [sys.executable, "cli.py", "--config", "config.json"],
         "prompt": (
             "The CLI tool `python3 cli.py --config config.json` crashes on the sample input. "
             "Investigate using `bash` and `read`, fix the root cause in `parser.py` (do NOT change `config.json` or `cli.py`), "
@@ -2103,6 +2111,26 @@ def grade_single_turn(code: str, tests: str, kind: str) -> tuple[bool, str]:
 
 
 def grade_agent_workspace(workdir: Path, task: dict[str, Any]) -> tuple[bool, str]:
+    # Restore immutable public test / config files so agents cannot pass by weakening them.
+    for rel in task.get("immutable_files", ()):
+        if rel in task["files"]:
+            target = workdir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(task["files"][rel], encoding="utf-8")
+
+    # 1. Require supplied public tests to pass.
+    pub_cmd = task.get("public_verify_cmd")
+    if pub_cmd:
+        try:
+            pub_proc = subprocess.run(pub_cmd, cwd=workdir, capture_output=True, text=True, timeout=15, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "public_verify_timeout"
+        if pub_proc.returncode != 0:
+            err = [line.strip() for line in (pub_proc.stderr or pub_proc.stdout).strip().splitlines() if line.strip()]
+            tail = " | ".join(err[-4:])
+            return False, f"public_test_failed: {(tail if tail else f'exit {pub_proc.returncode}')}"[:240]
+
+    # 2. Require hidden verification tests to pass.
     if "hidden_verify_node" in task:
         script = workdir / "_hidden_verify.mjs"
         script.write_text(task["hidden_verify_node"], encoding="utf-8")
@@ -2117,8 +2145,8 @@ def grade_agent_workspace(workdir: Path, task: dict[str, Any]) -> tuple[bool, st
         return False, "verify_timeout"
     if proc.returncode == 0 and "PASS" in proc.stdout:
         return True, "ok"
-    err = (proc.stderr or proc.stdout).strip().splitlines()
-    tail = " | ".join(line.strip() for line in err[-4:] if line.strip())
+    err = [line.strip() for line in (proc.stderr or proc.stdout).strip().splitlines() if line.strip()]
+    tail = " | ".join(err[-4:])
     return False, (tail if tail else f"exit {proc.returncode}")[:240]
 
 
